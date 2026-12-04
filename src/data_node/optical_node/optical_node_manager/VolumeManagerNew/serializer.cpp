@@ -5,8 +5,7 @@
 
 namespace volumemanager {
 
-// 卷镜像元数据固定大小：56字节
-constexpr uint32_t VOLUME_METADATA_SIZE = 56;
+// 卷镜像头/文件条目固定大小由 volume_metadata.h 统一定义
 
 template <typename T>
 void AppendValue(const T& value, std::vector<uint8_t>& output) {
@@ -58,13 +57,13 @@ ErrorCode Serializer::SerializeVolumeMetadata(const VolumeMetadata& metadata,
     std::memcpy(ptr, &metadata.directory_size, sizeof(uint32_t));
     ptr += sizeof(uint32_t);
 
-    // 写入用户数据区偏移（4字节）
-    std::memcpy(ptr, &metadata.user_data_offset, sizeof(uint32_t));
-    ptr += sizeof(uint32_t);
+    // 写入用户数据区偏移（8字节）
+    std::memcpy(ptr, &metadata.user_data_offset, sizeof(uint64_t));
+    ptr += sizeof(uint64_t);
 
-    // 写入用户数据区大小（4字节）
-    std::memcpy(ptr, &metadata.user_data_size, sizeof(uint32_t));
-    ptr += sizeof(uint32_t);
+    // 写入用户数据区大小（8字节）
+    std::memcpy(ptr, &metadata.user_data_size, sizeof(uint64_t));
+    ptr += sizeof(uint64_t);
 
     // 写入文件数量（4字节）
     std::memcpy(ptr, &metadata.file_count, sizeof(uint32_t));
@@ -112,13 +111,13 @@ ErrorCode Serializer::DeserializeVolumeMetadata(const std::vector<uint8_t>& inpu
     std::memcpy(&metadata.directory_size, ptr, sizeof(uint32_t));
     ptr += sizeof(uint32_t);
 
-    // 读取用户数据区偏移（4字节）
-    std::memcpy(&metadata.user_data_offset, ptr, sizeof(uint32_t));
-    ptr += sizeof(uint32_t);
+    // 读取用户数据区偏移（8字节）
+    std::memcpy(&metadata.user_data_offset, ptr, sizeof(uint64_t));
+    ptr += sizeof(uint64_t);
 
-    // 读取用户数据区大小（4字节）
-    std::memcpy(&metadata.user_data_size, ptr, sizeof(uint32_t));
-    ptr += sizeof(uint32_t);
+    // 读取用户数据区大小（8字节）
+    std::memcpy(&metadata.user_data_size, ptr, sizeof(uint64_t));
+    ptr += sizeof(uint64_t);
 
     // 读取文件数量（4字节）
     std::memcpy(&metadata.file_count, ptr, sizeof(uint32_t));
@@ -166,10 +165,10 @@ ErrorCode Serializer::ReadString(const std::vector<uint8_t>& input,
 ErrorCode Serializer::SerializeFileMetadata(const FileMetadata& metadata,
                                               std::vector<uint8_t>& output) {
     // 固定部分：inode_id(8) + file_size(8) + compressed_size(8) + volume_id(8) +
-    //              offset_in_volume(4) + file_mode(4) + last_modified(8) +
+    //              offset_in_volume(8) + file_mode(4) + last_modified(8) +
     //              flags/algorithm(3) + total_file_size(8) + chunk_index/count(8)
-    //              + next_volume_id/next_inode_id(16) = 83字节
-    constexpr uint32_t FIXED_SIZE = 83;
+    //              + next_volume_id/next_inode_id(16) = 87字节
+    constexpr uint32_t FIXED_SIZE = FILE_METADATA_FIXED_SIZE;
     output.clear();
     output.reserve(FIXED_SIZE);
 
@@ -190,9 +189,9 @@ ErrorCode Serializer::SerializeFileMetadata(const FileMetadata& metadata,
     // std::cout << "序列化的volume_id" << metadata.volume_id << std::endl;
     output.insert(output.end(), ptr, ptr + sizeof(uint64_t));
 
-    // 写入offset_in_volume（4字节）
+    // 写入offset_in_volume（8字节）
     ptr = reinterpret_cast<const uint8_t*>(&metadata.offset_in_volume);
-    output.insert(output.end(), ptr, ptr + sizeof(uint32_t));
+    output.insert(output.end(), ptr, ptr + sizeof(uint64_t));
 
     // 写入file_mode（4字节）
     ptr = reinterpret_cast<const uint8_t*>(&metadata.file_mode);
@@ -228,7 +227,7 @@ ErrorCode Serializer::SerializeFileMetadata(const FileMetadata& metadata,
 
 ErrorCode Serializer::DeserializeFileMetadata(const std::vector<uint8_t>& input,
                                               FileMetadata& metadata) {
-    constexpr uint32_t FIXED_SIZE = 83;
+    constexpr uint32_t FIXED_SIZE = FILE_METADATA_FIXED_SIZE;
 
     if (input.size() < FIXED_SIZE) {
         return ErrorCode::SERIALIZATION_ERROR;
@@ -257,10 +256,10 @@ ErrorCode Serializer::DeserializeFileMetadata(const std::vector<uint8_t>& input,
     ptr += sizeof(uint64_t);
     offset += sizeof(uint64_t);
 
-    // 读取offset_in_volume（4字节）
-    std::memcpy(&metadata.offset_in_volume, ptr, sizeof(uint32_t));
-    ptr += sizeof(uint32_t);
-    offset += sizeof(uint32_t);
+    // 读取offset_in_volume（8字节）
+    std::memcpy(&metadata.offset_in_volume, ptr, sizeof(uint64_t));
+    ptr += sizeof(uint64_t);
+    offset += sizeof(uint64_t);
 
     // 读取file_mode（4字节）
     std::memcpy(&metadata.file_mode, ptr, sizeof(uint32_t));
@@ -318,7 +317,7 @@ bool Serializer::ValidateVolumeMetadata(const VolumeMetadata& metadata) {
     }
 
     // 验证各区域偏移和大小的合法性
-    // 元数据区偏移应该大于等于56（卷镜像头大小）
+    // 元数据区偏移应该大于等于卷镜像头大小（VOLUME_METADATA_SIZE）
     if (metadata.metadata_offset < VOLUME_METADATA_SIZE) {
         return false;
     }
@@ -335,9 +334,9 @@ bool Serializer::ValidateVolumeMetadata(const VolumeMetadata& metadata) {
         return false;
     }
 
-    // 用户数据区结束位置应该不超过卷镜像总大小
-    uint64_t user_data_end = static_cast<uint64_t>(metadata.user_data_offset) + metadata.user_data_size;
-    if (user_data_end > metadata.volume_size || user_data_end > UINT32_MAX) {
+    // 用户数据区结束位置应该不超过卷镜像总大小（64 位运算，避免溢出）
+    if (metadata.user_data_offset > metadata.volume_size ||
+        metadata.user_data_size > metadata.volume_size - metadata.user_data_offset) {
         return false;
     }
 

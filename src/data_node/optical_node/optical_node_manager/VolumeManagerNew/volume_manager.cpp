@@ -123,7 +123,7 @@ ErrorCode VolumeManager::PackVolumeInternal(PackTrigger trigger, std::string& ou
     volume_meta.file_count = static_cast<uint32_t>(pending_files_.size());
 
     // 计算各数据区大小
-    uint32_t metadata_offset = 56; // 卷镜像头固定大小56字节
+    uint32_t metadata_offset = VOLUME_METADATA_SIZE; // 卷镜像头固定大小（v4 为 64 字节）
     uint64_t metadata_size = 0;
 
     // 计算元数据区大小
@@ -137,14 +137,16 @@ ErrorCode VolumeManager::PackVolumeInternal(PackTrigger trigger, std::string& ou
         metadata_size += serialized.size();
     }
 
-    if (metadata_size > UINT32_MAX || metadata_offset + metadata_size > volume_size_ ||
+    // metadata_offset/metadata_size/directory_offset 仍是 32 位字段，元数据区必须放得下
+    if (metadata_size > UINT32_MAX ||
+        metadata_offset + metadata_size > volume_size_ ||
         metadata_offset + metadata_size > UINT32_MAX) {
         return ErrorCode::VOLUME_FULL;
     }
 
-    uint32_t directory_offset = metadata_offset + metadata_size;
+    uint32_t directory_offset = static_cast<uint32_t>(metadata_offset + metadata_size);
     uint32_t directory_size = 0; // 暂不处理目录数据
-    uint32_t user_data_offset = directory_offset + directory_size;
+    uint64_t user_data_offset = static_cast<uint64_t>(directory_offset) + directory_size;
     uint64_t user_data_size = 0;
 
     // 计算用户数据区大小并设置偏移（使用压缩后大小）
@@ -153,14 +155,15 @@ ErrorCode VolumeManager::PackVolumeInternal(PackTrigger trigger, std::string& ou
         user_data_size += file_meta.compressed_size;
     }
 
-    if (user_data_offset + user_data_size > volume_size_ ||
-        user_data_offset + user_data_size > UINT32_MAX) {
+    // 用户数据区用 64 位偏移，只需保证不越过卷容量（减法写法避免加法溢出）
+    if (user_data_offset > volume_size_ ||
+        user_data_size > volume_size_ - user_data_offset) {
         return ErrorCode::VOLUME_FULL;
     }
 
     // 设置卷镜像元数据
     volume_meta.metadata_offset = metadata_offset;
-    volume_meta.metadata_size = metadata_size;
+    volume_meta.metadata_size = static_cast<uint32_t>(metadata_size);
     volume_meta.directory_offset = directory_offset;
     volume_meta.directory_size = directory_size;
     volume_meta.user_data_offset = user_data_offset;
@@ -204,62 +207,38 @@ ErrorCode VolumeManager::PackVolumeInternal(PackTrigger trigger, std::string& ou
         file_metadata_cache_[{volume_meta.volume_id, file_meta.inode_id}] = file_meta;
     }
 
-    // 读取临时压缩文件，使用线程池并行读取
-    struct TempReadResult {
-        ErrorCode code = ErrorCode::SUCCESS;
-        std::vector<uint8_t> data;
-        std::string temp_path;
-        uint64_t offset = 0;
-        uint64_t inode_id = 0;
-    };
-
-    // 读取临时压缩文件
-    std::vector<std::future<TempReadResult>> read_tasks;
-    read_tasks.reserve(pending_files_.size());
+    // 逐文件流式拷贝：每个任务从临时压缩文件按固定块直接写入卷镜像数据区，
+    // 峰值内存只与线程池并发数有关，与卷大小无关。
+    std::vector<std::future<ErrorCode>> copy_tasks;
+    copy_tasks.reserve(pending_files_.size());
     for (const auto& file_meta : pending_files_) {
-        std::string temp_compressed_path =
+        const std::string temp_compressed_path =
             temp_dir_ + "temp_" + std::to_string(file_meta.inode_id) + ".zst";
-        read_tasks.push_back(thread_pool_.Enqueue(
-            [temp_compressed_path, file_meta]() {
-                TempReadResult result;
-                result.temp_path = temp_compressed_path;
-                result.offset = file_meta.offset_in_volume;
-                result.inode_id = file_meta.inode_id;
-                result.code = AsyncReadAll(temp_compressed_path, result.data);
-                return result;
+        const uint64_t dst_offset = file_meta.offset_in_volume;
+        const uint64_t copy_size = file_meta.compressed_size;
+        copy_tasks.push_back(thread_pool_.Enqueue(
+            [temp_compressed_path, output_path, dst_offset, copy_size]() {
+                return CopyFileAt(temp_compressed_path, output_path, dst_offset, copy_size);
             }));
     }
 
-    std::vector<TempReadResult> read_results;
-    read_results.reserve(read_tasks.size());
-    for (auto& task : read_tasks) {
-        TempReadResult result = task.get();
-        if (result.code != ErrorCode::SUCCESS) {
-            return result.code;
+    // 必须等全部任务结束再判定：提前返回会让仍在运行的任务继续写同一个卷镜像，
+    // 后续清理半成品时会被 O_CREAT 重新创建。
+    ErrorCode copy_error = ErrorCode::SUCCESS;
+    for (auto& task : copy_tasks) {
+        const ErrorCode code = task.get();
+        if (code != ErrorCode::SUCCESS && copy_error == ErrorCode::SUCCESS) {
+            copy_error = code;
         }
-        read_results.push_back(std::move(result));
     }
-
-    // 写入用户数据区，使用线程池并行写入
-    std::vector<std::future<ErrorCode>> write_tasks;
-    write_tasks.reserve(read_results.size());
-    for (const auto& result : read_results) {
-        write_tasks.push_back(thread_pool_.Enqueue(
-            [output_path, result]() {
-                return AsyncWriteAt(output_path, result.offset, result.data);
-            }));
-    }
-
-    for (auto& task : write_tasks) {
-        ret = task.get();
-        if (ret != ErrorCode::SUCCESS) {
-            return ret;
-        }
+    if (copy_error != ErrorCode::SUCCESS) {
+        AsyncDeleteFile(output_path);
+        return copy_error;
     }
 
     // 删除临时压缩文件
-    for (const auto& result : read_results) {
-        AsyncDeleteFile(result.temp_path);
+    for (const auto& file_meta : pending_files_) {
+        AsyncDeleteFile(temp_dir_ + "temp_" + std::to_string(file_meta.inode_id) + ".zst");
     }
 
     // 挂载新创建的卷镜像
@@ -528,7 +507,8 @@ ErrorCode VolumeManager::AddFileToCollect(const std::string& file_path, uint64_t
     std::vector<uint8_t> size_probe;
     Serializer::SerializeFileMetadata(metadata, size_probe);
     if (metadata.file_size > 64ULL * 1024 * 1024 ||
-        ZSTD_compressBound(metadata.file_size) + 56 + size_probe.size() > volume_size_) {
+        ZSTD_compressBound(metadata.file_size) + VOLUME_METADATA_SIZE + size_probe.size() >
+            volume_size_) {
         return AddLargeFile(full_path, metadata);
     }
 
@@ -711,11 +691,12 @@ ErrorCode VolumeManager::AddLargeFile(const std::string& full_path, FileMetadata
 
     std::vector<uint8_t> encoded_meta;
     Serializer::SerializeFileMetadata(metadata, encoded_meta);
-    const uint64_t effective_capacity = std::min<uint64_t>(volume_size_, UINT32_MAX);
-    if (effective_capacity <= 56 + encoded_meta.size()) {
+    const uint64_t effective_capacity = volume_size_;
+    if (effective_capacity <= VOLUME_METADATA_SIZE + encoded_meta.size()) {
         return ErrorCode::VOLUME_FULL;
     }
-    const uint64_t payload_capacity = effective_capacity - 56 - encoded_meta.size();
+    const uint64_t payload_capacity =
+        effective_capacity - VOLUME_METADATA_SIZE - encoded_meta.size();
     uint64_t raw_chunk_size = std::min<uint64_t>(64ULL * 1024 * 1024, payload_capacity);
     while (raw_chunk_size > 1 && ZSTD_compressBound(raw_chunk_size) > payload_capacity) {
         raw_chunk_size /= 2;
@@ -796,25 +777,29 @@ ErrorCode VolumeManager::AddLargeFile(const std::string& full_path, FileMetadata
             chunk.next_volume_id = volume_ids[i + 1];
             chunk.next_inode_id = chunk.inode_id;
         }
-        std::vector<uint8_t> file_data, compressed, header;
+        std::vector<uint8_t> file_data, header;
         Serializer::SerializeFileMetadata(chunk, file_data);
-        chunk.offset_in_volume = static_cast<uint32_t>(56 + file_data.size());
+        chunk.offset_in_volume =
+            static_cast<uint64_t>(VOLUME_METADATA_SIZE) + file_data.size();
         Serializer::SerializeFileMetadata(chunk, file_data);
         VolumeMetadata volume;
         volume.volume_id = chunk.volume_id;
         volume.volume_size = volume_size_;
         volume.file_count = 1;
-        volume.metadata_offset = 56;
+        volume.metadata_offset = VOLUME_METADATA_SIZE;
         volume.metadata_size = static_cast<uint32_t>(file_data.size());
-        volume.directory_offset = chunk.offset_in_volume;
+        // directory_offset 仍是 32 位字段；单条记录偏移很小，显式转换即可
+        volume.directory_offset = static_cast<uint32_t>(chunk.offset_in_volume);
         volume.user_data_offset = chunk.offset_in_volume;
-        volume.user_data_size = static_cast<uint32_t>(chunk.compressed_size);
+        volume.user_data_size = chunk.compressed_size;
         const std::string volume_path = temp_dir_ + "volume_" + std::to_string(chunk.volume_id) + ".vimg";
-        ErrorCode ret = AsyncReadAll(staged_paths[i], compressed);
-        if (ret == ErrorCode::SUCCESS) ret = Serializer::SerializeVolumeMetadata(volume, header);
+        ErrorCode ret = Serializer::SerializeVolumeMetadata(volume, header);
         if (ret == ErrorCode::SUCCESS) ret = AsyncWriteAll(volume_path, header);
-        if (ret == ErrorCode::SUCCESS) ret = AsyncWriteAt(volume_path, 56, file_data);
-        if (ret == ErrorCode::SUCCESS) ret = AsyncWriteAt(volume_path, chunk.offset_in_volume, compressed);
+        if (ret == ErrorCode::SUCCESS)
+            ret = AsyncWriteAt(volume_path, VOLUME_METADATA_SIZE, file_data);
+        if (ret == ErrorCode::SUCCESS)
+            ret = CopyFileAt(staged_paths[i], volume_path,
+                             chunk.offset_in_volume, chunk.compressed_size);
         if (ret != ErrorCode::SUCCESS) {
             AsyncDeleteFile(volume_path);
             for (const auto& path : written_volumes) AsyncDeleteFile(path);
@@ -877,7 +862,7 @@ ErrorCode VolumeManager::AddFilesToCollect(const std::vector<std::string>& file_
         Serializer::SerializeFileMetadata(probe, encoded);
         const uint64_t size = GetFileSize(full_path);
         if (size > 64ULL * 1024 * 1024 ||
-            ZSTD_compressBound(size) + 56 + encoded.size() > volume_size_) {
+            ZSTD_compressBound(size) + VOLUME_METADATA_SIZE + encoded.size() > volume_size_) {
             for (size_t i = 0; i < file_paths.size(); ++i) {
                 ErrorCode ret = AddFileToCollect(file_paths[i], inode_ids[i]);
                 if (ret != ErrorCode::SUCCESS) return ret;
@@ -1151,8 +1136,8 @@ ErrorCode VolumeManager::MountVolume(const std::string& volume_path) {
     }
 
     // 读取卷镜像头
-    std::vector<uint8_t> header_data(56);
-    file.read(reinterpret_cast<char*>(header_data.data()), 56);
+    std::vector<uint8_t> header_data(VOLUME_METADATA_SIZE);
+    file.read(reinterpret_cast<char*>(header_data.data()), VOLUME_METADATA_SIZE);
 
     if (!file.good()) {
         file.close();
@@ -1174,8 +1159,8 @@ ErrorCode VolumeManager::MountVolume(const std::string& volume_path) {
     }
     file.seekg(0, std::ios::end);
     const uint64_t actual_size = static_cast<uint64_t>(file.tellg());
-    if (actual_size < static_cast<uint64_t>(volume_meta.user_data_offset) +
-                          volume_meta.user_data_size) {
+    if (volume_meta.user_data_offset > actual_size ||
+        volume_meta.user_data_size > actual_size - volume_meta.user_data_offset) {
         return ErrorCode::INVALID_VOLUME_FORMAT;
     }
 
@@ -1187,7 +1172,7 @@ ErrorCode VolumeManager::MountVolume(const std::string& volume_path) {
 
     // 读取文件元数据区
     file.seekg(volume_meta.metadata_offset);
-    constexpr uint32_t file_meta_fixed_size = 83;
+    constexpr uint32_t file_meta_fixed_size = FILE_METADATA_FIXED_SIZE;
     const uint64_t metadata_end = static_cast<uint64_t>(volume_meta.metadata_offset) + volume_meta.metadata_size;
     std::vector<FileMetadata> parsed_files;
     for (uint32_t i = 0; i < volume_meta.file_count; ++i) {
@@ -1274,8 +1259,11 @@ ErrorCode VolumeManager::MountVolume(const std::string& volume_path) {
             file_meta.total_file_size < file_meta.file_size ||
             file_meta.compression_algorithm != CompressionAlgorithm::ZSTD ||
             file_meta.offset_in_volume < volume_meta.user_data_offset ||
-            static_cast<uint64_t>(file_meta.offset_in_volume) + file_meta.compressed_size >
-                static_cast<uint64_t>(volume_meta.user_data_offset) + volume_meta.user_data_size) {
+            file_meta.offset_in_volume - volume_meta.user_data_offset >
+                volume_meta.user_data_size ||
+            file_meta.compressed_size >
+                volume_meta.user_data_size -
+                    (file_meta.offset_in_volume - volume_meta.user_data_offset)) {
             return ErrorCode::INVALID_VOLUME_FORMAT;
         }
         for (const auto& existing : parsed_files) {

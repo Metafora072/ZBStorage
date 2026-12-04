@@ -7,6 +7,7 @@
 
 #include <cstring>
 #include <new>
+#include <algorithm>
 
 namespace volumemanager {
 
@@ -161,6 +162,70 @@ ErrorCode AsyncWriteAt(const std::string& path,
     }
 
     close(fd);
+    return ret;
+}
+
+ErrorCode CopyFileAt(const std::string& src_path,
+                     const std::string& dst_path,
+                     uint64_t dst_offset,
+                     uint64_t size) {
+    int src_fd = open(src_path.c_str(), O_RDONLY);
+    if (src_fd < 0) {
+        return ErrorCode::FILE_NOT_FOUND;
+    }
+
+    struct stat src_stat;
+    if (fstat(src_fd, &src_stat) != 0 ||
+        !S_ISREG(src_stat.st_mode) ||
+        static_cast<uint64_t>(src_stat.st_size) != size) {
+        close(src_fd);
+        return ErrorCode::IO_ERROR;
+    }
+
+    if (size == 0) {
+        close(src_fd);
+        return ErrorCode::SUCCESS;
+    }
+
+    if (!EnsureParentDirectory(dst_path)) {
+        close(src_fd);
+        return ErrorCode::IO_ERROR;
+    }
+
+    int dst_fd = open(dst_path.c_str(), O_WRONLY | O_CREAT, 0644);
+    if (dst_fd < 0) {
+        close(src_fd);
+        return ErrorCode::IO_ERROR;
+    }
+
+    // 固定 1 MiB 块：峰值内存只与并发任务数有关，与文件大小无关。
+    constexpr uint64_t kCopyBlockSize = 1024 * 1024;
+    std::vector<uint8_t> buffer;
+    try {
+        buffer.resize(static_cast<size_t>(kCopyBlockSize));
+    } catch (const std::bad_alloc&) {
+        close(dst_fd);
+        close(src_fd);
+        return ErrorCode::OUT_OF_MEMORY;
+    }
+
+    ErrorCode ret = ErrorCode::SUCCESS;
+    uint64_t done = 0;
+    while (done < size) {
+        const uint64_t chunk = std::min<uint64_t>(kCopyBlockSize, size - done);
+        ret = ReadExact(src_fd, done, buffer.data(), chunk);
+        if (ret != ErrorCode::SUCCESS) {
+            break;
+        }
+        ret = WriteExact(dst_fd, dst_offset + done, buffer.data(), chunk);
+        if (ret != ErrorCode::SUCCESS) {
+            break;
+        }
+        done += chunk;
+    }
+
+    close(dst_fd);
+    close(src_fd);
     return ret;
 }
 

@@ -56,6 +56,23 @@ ErrorCode AsyncWriteAt(const std::string& path,
                        const std::vector<uint8_t>& content);
 
 /**
+ * @brief 将源文件的前 size 字节流式拷贝到目标文件的指定偏移
+ *
+ * 以固定大小块循环 pread/pwrite，内存占用与 size 无关；
+ * 不截断目标文件，目标文件须已存在（通常由先写入卷头创建）。
+ *
+ * @param src_path 源文件路径
+ * @param dst_path 目标文件路径
+ * @param dst_offset 目标文件写入偏移
+ * @param size 拷贝字节数（必须等于源文件实际大小）
+ * @return ErrorCode 操作结果
+ */
+ErrorCode CopyFileAt(const std::string& src_path,
+                     const std::string& dst_path,
+                     uint64_t dst_offset,
+                     uint64_t size);
+
+/**
  * @brief 删除文件
  * @param path 文件路径
  * @return ErrorCode 操作结果

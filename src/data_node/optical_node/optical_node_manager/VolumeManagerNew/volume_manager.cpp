@@ -1,4 +1,5 @@
 #include "volume_manager.h"
+#include "pack_selector.h"
 #include "serializer.h"
 #include "compression_utils.h"
 #include <sys/stat.h>
@@ -19,6 +20,7 @@ namespace volumemanager {
 uint64_t GenerateUniqueId();
 bool FileExists(const std::string& path);
 uint64_t GetFileSize(const std::string& path);
+uint64_t GetFreeBytes(const std::string& path);
 bool IsDirectory(const std::string& path);
 std::string GetFileName(const std::string& path);
 uint32_t GetFileMode(const std::string& path);
@@ -45,26 +47,31 @@ private:
 } // namespace
 
 
-VolumeManager::VolumeManager(uint64_t volume_size, double size_threshold)
+VolumeManager::VolumeManager(uint64_t volume_size, uint64_t pack_factor)
     : base_path_("./")
     , temp_dir_("/tmp/volume_manager/")
-    , pending_size_(0)
-    , volume_size_(volume_size)
-    , size_threshold_(size_threshold)
     , raw_cache_size_(0)
+    , volume_size_(volume_size)
+    , pack_factor_(pack_factor == 0 ? 3 : pack_factor)
     , max_raw_cache_size_(256 * 1024 * 1024)
     , cache_enabled_(true) {
 
-    // 限制阈值在合理范围内
-    if (size_threshold_ <= 0.0 || size_threshold_ > 1.0) {
-        size_threshold_ = 0.9;
-    }
+    temp_budget_ = volume_size_ * pack_factor_;
 
     // 初始化临时目录
     InitializeTempDir();
 }
 
 VolumeManager::~VolumeManager() {
+    {
+        std::lock_guard<std::mutex> lock(packer_mutex_);
+        packer_stop_ = true;
+    }
+    packer_cv_.notify_all();
+    if (packer_thread_.joinable()) {
+        packer_thread_.join();
+    }
+
     // 卸载所有卷镜像
     for (auto& volume_pair : mounted_volumes_) {
         // 清理相关的中间文件
@@ -77,7 +84,91 @@ VolumeManager::~VolumeManager() {
 }
 
 void VolumeManager::SetPackReporter(IPackReporter* reporter) {
-    pack_reporter_ = reporter;
+    pack_reporter_.store(reporter);
+}
+
+uint64_t VolumeManager::CostOf(const FileMetadata& metadata) const {
+    // 固定段 + 两个 uint32 长度前缀 + 两个文件名字符串
+    return metadata.compressed_size + FILE_METADATA_FIXED_SIZE + 2 * sizeof(uint32_t) +
+           metadata.file_name.size() + metadata.compressed_file_name.size();
+}
+
+uint64_t VolumeManager::TempBytes() const {
+    return pool_bytes_ + inflight_bytes_ + image_bytes_ + reserved_image_ +
+           staging_bytes_ + read_cache_.GetStats().volume_bytes;
+}
+
+void VolumeManager::ReleaseStaging(uint64_t bytes) {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    staging_bytes_ = staging_bytes_ >= bytes ? staging_bytes_ - bytes : 0;
+}
+
+uint64_t VolumeManager::HighWater() const {
+    // 池的实际上限：预算扣除已封镜像、read_cache 与下一卷目标镜像的瞬时头寸
+    const uint64_t used = image_bytes_ + read_cache_.GetStats().volume_bytes + volume_size_;
+    return temp_budget_ > used ? temp_budget_ - used : 0;
+}
+
+uint64_t VolumeManager::LowWater() const {
+    return HighWater() * 8 / 10;
+}
+
+bool VolumeManager::OverLowWater() const {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    return pool_bytes_ > LowWater();
+}
+
+void VolumeManager::NotifyPacker() {
+    // 首次使用时才启动后台线程，保证 base_path_ / temp_dir_ 已完成配置
+    std::call_once(packer_start_once_, [this]() {
+        packer_thread_ = std::thread([this]() { PackerLoop(); });
+    });
+    std::lock_guard<std::mutex> lock(packer_mutex_);
+    packer_cv_.notify_one();
+}
+
+void VolumeManager::SetPoolFactor(uint64_t factor) {
+    if (factor == 0) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    pack_factor_ = factor;
+    temp_budget_ = volume_size_ * pack_factor_;
+}
+
+uint64_t VolumeManager::GetPoolBytes() const {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    return pool_bytes_;
+}
+
+uint64_t VolumeManager::GetTempBytes() const {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    return TempBytes();
+}
+
+size_t VolumeManager::GetMountedVolumeCount() const {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    return mounted_volumes_.size();
+}
+
+std::vector<uint64_t> VolumeManager::GetMountedVolumeIds() const {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    std::vector<uint64_t> ids;
+    ids.reserve(mounted_volumes_.size());
+    for (const auto& kv : mounted_volumes_) {
+        ids.push_back(kv.first);
+    }
+    return ids;
+}
+
+size_t VolumeManager::GetInflightCount() const {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    return inflight_.size();
+}
+
+uint64_t VolumeManager::GetReservedImageBytes() const {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    return reserved_image_;
 }
 
 void VolumeManager::SetReadCacheCapacity(uint64_t raw_bytes,
@@ -95,184 +186,379 @@ ReadCacheStats VolumeManager::GetReadCacheStats() const {
 }
 
 ErrorCode VolumeManager::FlushPendingFiles(std::string& output_path) {
-    return PackVolumeInternal(PackTrigger::Manual, output_path);
+    // 旧接口语义：手动封装；卷路径经回调上报
+    output_path.clear();
+    return ForceSealInternal(PackTrigger::Manual);
 }
 
-ErrorCode VolumeManager::PackVolumeInternal(PackTrigger trigger, std::string& output_path)
-{
-    std::lock_guard<std::mutex> pack_guard(pack_mutex_);
+ErrorCode VolumeManager::PackOne(PackTrigger trigger, PackReport& report) {
+    report = PackReport{};
+    report.trigger = trigger;
 
-    // 自动刷新缓存：确保所有 compressed_size 已知、临时文件已就位
+    // ① 锁内：选批、预留整卷、摘除并标记 in-flight
+    std::vector<PackEntry> batch;
+    uint64_t volume_id = INVALID_VOLUME_ID;
     {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+
+        if (pack_pool_.empty()) {
+            return ErrorCode::INVALID_PARAMETER;
+        }
+        if (TempBytes() + volume_size_ > temp_budget_) {
+            report.result = ErrorCode::TEMP_QUOTA_EXCEEDED;
+            return ErrorCode::TEMP_QUOTA_EXCEEDED;
+        }
+
+        std::vector<Candidate> candidates;
+        candidates.reserve(pack_pool_.size());
+        for (const auto& kv : pack_pool_) {
+            const PackEntry& entry = kv.second;
+            candidates.push_back(Candidate{entry.metadata.inode_id,
+                                           entry.cost,
+                                           entry.cost - entry.metadata.compressed_size,
+                                           entry.first_round,
+                                           entry.seq});
+        }
+
+        const Batch selected = SelectBatch(candidates, volume_size_,
+                                           VOLUME_METADATA_SIZE, 2);
+        if (selected.ids.empty()) {
+            report.result = ErrorCode::VOLUME_FULL;
+            return ErrorCode::VOLUME_FULL;
+        }
+
+        volume_id = GenerateVolumeId();
+        reserved_image_ += volume_size_;
+
+        batch.reserve(selected.ids.size());
+        for (uint64_t inode_id : selected.ids) {
+            auto it = pack_pool_.find(inode_id);
+            if (it == pack_pool_.end()) {
+                continue;   // 同一临界区内不应发生，防御性跳过
+            }
+            batch.push_back(it->second);
+            pool_bytes_ -= it->second.cost;
+            inflight_bytes_ += it->second.cost;
+            inflight_[inode_id] = it->second;
+            pack_pool_.erase(it);
+        }
+
+        if (batch.empty()) {
+            reserved_image_ -= volume_size_;
+            report.result = ErrorCode::VOLUME_FULL;
+            return ErrorCode::VOLUME_FULL;
+        }
+    }
+
+    // ② 锁外：写卷（含 fsync），不动池、不动映射
+    WriteResult result = WriteVolume(volume_id, batch);
+
+    // ③ 锁内：提交或原样返还
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        reserved_image_ -= volume_size_;
+
+        if (result.code == ErrorCode::SUCCESS) {
+            for (const auto& entry : batch) {
+                // 保留态内删除，避免 inode 复用后误删新 temp
+                AsyncDeleteFile(entry.staging_path);
+                inflight_bytes_ -= entry.cost;
+                inflight_.erase(entry.metadata.inode_id);
+                pending_inode_ids_.erase(entry.metadata.inode_id);
+            }
+            for (const auto& file_meta : result.files) {
+                file_metadata_cache_[{volume_id, file_meta.inode_id}] = file_meta;
+            }
+            mounted_volumes_[volume_id] = result.volume;
+            mounted_volume_paths_[volume_id] = result.image_path;
+            image_bytes_ += result.image_size;   // 变长镜像按实际长度计量
+            accounted_volume_ids_.insert(volume_id);
+            ++round_;
+        } else {
+            AsyncDeleteFile(result.image_path);  // 半成品镜像必须删除
+            for (const auto& entry : batch) {
+                // 原样返还：first_round / seq 不变，避免饥饿
+                pack_pool_[entry.metadata.inode_id] = entry;
+                pool_bytes_ += entry.cost;
+                inflight_bytes_ -= entry.cost;
+                inflight_.erase(entry.metadata.inode_id);
+            }
+        }
+    }
+
+    // ④ 填充上报内容，回调由调用方在全部锁释放后执行
+    report.result = result.code;
+    report.volume_id = (result.code == ErrorCode::SUCCESS) ? volume_id
+                                                          : INVALID_VOLUME_ID;
+    report.file_count = static_cast<uint32_t>(
+        result.code == ErrorCode::SUCCESS ? result.files.size() : batch.size());
+    report.user_data_size = (result.code == ErrorCode::SUCCESS) ? result.user_data_size : 0;
+    if (result.code == ErrorCode::SUCCESS) {
+        report.volume_path = result.image_path;
+        report.inode_ids.reserve(result.files.size());
+        for (const auto& file_meta : result.files) {
+            report.inode_ids.push_back(file_meta.inode_id);
+            report.fragments.push_back(file_meta);
+        }
+    } else {
+        report.inode_ids.reserve(batch.size());
+        for (const auto& entry : batch) {
+            report.inode_ids.push_back(entry.metadata.inode_id);
+            report.fragments.push_back(entry.metadata);
+        }
+    }
+
+    return result.code;
+}
+
+void VolumeManager::PackerLoop() {
+    std::unique_lock<std::mutex> wait_lock(packer_mutex_);
+    while (!packer_stop_) {
+        packer_cv_.wait(wait_lock, [this]() {
+            return packer_stop_ || OverLowWater();
+        });
+        if (packer_stop_) {
+            break;
+        }
+        wait_lock.unlock();
+
+        while (OverLowWater()) {
+            // 抢不到 pack_mutex_ 说明已有打包在跑，交给它继续判断
+            std::unique_lock<std::mutex> pack_lock(pack_mutex_, std::try_to_lock);
+            if (!pack_lock.owns_lock()) {
+                break;
+            }
+            PackReport report;
+            ErrorCode ret = PackOne(PackTrigger::PoolHighWater, report);
+            pack_lock.unlock();
+            if (ret != ErrorCode::INVALID_PARAMETER) {
+                IPackReporter* reporter = pack_reporter_.load();
+                if (reporter) {
+                    reporter->OnPackFinished(report);
+                }
+            }
+            if (ret != ErrorCode::SUCCESS) {
+                break;
+            }
+        }
+
+        wait_lock.lock();
+    }
+}
+
+ErrorCode VolumeManager::ForceSeal() {
+    return ForceSealInternal(PackTrigger::ForceSeal);
+}
+
+ErrorCode VolumeManager::ForceSealInternal(PackTrigger trigger) {
+    std::vector<PackReport> reports;
+    ErrorCode result = ErrorCode::SUCCESS;
+    {
+        std::lock_guard<std::mutex> pack_guard(pack_mutex_);
+
         ErrorCode flush_ret = FlushCache();
-        if (flush_ret != ErrorCode::SUCCESS) {
+        if (flush_ret != ErrorCode::SUCCESS &&
+            flush_ret != ErrorCode::TEMP_QUOTA_EXCEEDED) {
             return flush_ret;
         }
-    }
 
-    std::lock_guard<std::mutex> state_guard(state_mutex_);
+        while (true) {
+            bool pool_empty = false;
+            bool raw_empty = false;
+            {
+                std::lock_guard<std::mutex> lock(state_mutex_);
+                pool_empty = pack_pool_.empty();
+                raw_empty = raw_pending_files_.empty();
+            }
 
-    if (pending_files_.empty()) {
-        return ErrorCode::INVALID_PARAMETER;
-    }
+            if (pool_empty) {
+                if (raw_empty) {
+                    result = ErrorCode::SUCCESS;
+                    break;
+                }
+                // 仍有 raw：再试一次 Flush，预算不足会直接返回
+                ErrorCode retry = FlushCache();
+                if (retry != ErrorCode::SUCCESS) {
+                    result = retry;
+                    break;
+                }
+                continue;
+            }
 
-    // 准备卷镜像元数据
-    VolumeMetadata volume_meta;
-    volume_meta.volume_id = GenerateVolumeId();
-    volume_meta.volume_size = volume_size_;
-    volume_meta.file_count = static_cast<uint32_t>(pending_files_.size());
-
-    // 计算各数据区大小
-    uint32_t metadata_offset = VOLUME_METADATA_SIZE; // 卷镜像头固定大小（v4 为 64 字节）
-    uint64_t metadata_size = 0;
-
-    // 计算元数据区大小
-    for (auto& file_meta : pending_files_) {
-        std::vector<uint8_t> serialized;
-        file_meta.volume_id = volume_meta.volume_id;
-        ErrorCode ret = Serializer::SerializeFileMetadata(file_meta, serialized);
-        if (ret != ErrorCode::SUCCESS) {
-            return ret;
+            PackReport report;
+            ErrorCode ret = PackOne(trigger, report);
+            if (ret != ErrorCode::INVALID_PARAMETER) {
+                reports.push_back(std::move(report));
+            }
+            if (ret != ErrorCode::SUCCESS) {
+                result = ret;
+                break;
+            }
         }
-        metadata_size += serialized.size();
     }
 
-    // metadata_offset/metadata_size/directory_offset 仍是 32 位字段，元数据区必须放得下
-    if (metadata_size > UINT32_MAX ||
-        metadata_offset + metadata_size > volume_size_ ||
-        metadata_offset + metadata_size > UINT32_MAX) {
-        return ErrorCode::VOLUME_FULL;
+    IPackReporter* reporter = pack_reporter_.load();
+    if (reporter) {
+        for (const auto& report : reports) {
+            reporter->OnPackFinished(report);
+        }
+    }
+    return result;
+}
+
+ErrorCode VolumeManager::ReleaseVolumeImage(uint64_t volume_id) {
+    std::string image_path;
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        auto it = mounted_volumes_.find(volume_id);
+        if (it == mounted_volumes_.end()) {
+            return ErrorCode::VOLUME_NOT_FOUND;
+        }
+        auto path_it = mounted_volume_paths_.find(volume_id);
+        if (path_it != mounted_volume_paths_.end()) {
+            image_path = path_it->second;
+        }
     }
 
-    uint32_t directory_offset = static_cast<uint32_t>(metadata_offset + metadata_size);
-    uint32_t directory_size = 0; // 暂不处理目录数据
-    uint64_t user_data_offset = static_cast<uint64_t>(directory_offset) + directory_size;
+    // UnmountVolume 负责归还 image_bytes_ 额度
+    ErrorCode ret = UnmountVolume(volume_id);
+    if (!image_path.empty()) {
+        AsyncDeleteFile(image_path);
+    }
+
+    NotifyPacker();
+    return ret;
+}
+
+VolumeManager::WriteResult VolumeManager::WriteVolume(uint64_t volume_id,
+                                                      const std::vector<PackEntry>& batch) {
+    WriteResult result;
+    result.volume_id = volume_id;
+
+    // 元数据副本：填好 volume_id，并累计元数据区大小
+    std::vector<FileMetadata> files;
+    files.reserve(batch.size());
+    uint64_t metadata_size = 0;
+    for (const auto& entry : batch) {
+        FileMetadata file_meta = entry.metadata;
+        file_meta.volume_id = volume_id;
+        metadata_size += FILE_METADATA_FIXED_SIZE + 2 * sizeof(uint32_t) +
+                         file_meta.file_name.size() +
+                         file_meta.compressed_file_name.size();
+        files.push_back(std::move(file_meta));
+    }
+
+    const uint64_t metadata_offset = VOLUME_METADATA_SIZE;
+    const uint64_t user_data_offset = metadata_offset + metadata_size;
     uint64_t user_data_size = 0;
-
-    // 计算用户数据区大小并设置偏移（使用压缩后大小）
-    for (auto& file_meta : pending_files_) {
+    for (auto& file_meta : files) {
         file_meta.offset_in_volume = user_data_offset + user_data_size;
         user_data_size += file_meta.compressed_size;
     }
 
-    // 用户数据区用 64 位偏移，只需保证不越过卷容量（减法写法避免加法溢出）
-    if (user_data_offset > volume_size_ ||
+    // 元数据区仍是 32 位字段；用户数据区用 64 位偏移，减法避免加法溢出
+    if (metadata_size > UINT32_MAX ||
+        user_data_offset > UINT32_MAX ||
+        user_data_offset > volume_size_ ||
         user_data_size > volume_size_ - user_data_offset) {
-        return ErrorCode::VOLUME_FULL;
+        result.code = ErrorCode::VOLUME_FULL;
+        return result;
     }
 
-    // 设置卷镜像元数据
-    volume_meta.metadata_offset = metadata_offset;
+    VolumeMetadata volume_meta;
+    volume_meta.volume_id = volume_id;
+    volume_meta.volume_size = volume_size_;
+    volume_meta.file_count = static_cast<uint32_t>(files.size());
+    volume_meta.metadata_offset = static_cast<uint32_t>(metadata_offset);
     volume_meta.metadata_size = static_cast<uint32_t>(metadata_size);
-    volume_meta.directory_offset = directory_offset;
-    volume_meta.directory_size = directory_size;
+    volume_meta.directory_offset = static_cast<uint32_t>(user_data_offset);
+    volume_meta.directory_size = 0;
     volume_meta.user_data_offset = user_data_offset;
     volume_meta.user_data_size = user_data_size;
 
-    // 生成卷镜像文件路径
-    output_path = temp_dir_ + "volume_" + std::to_string(volume_meta.volume_id) + ".vimg";
+    result.image_path = temp_dir_ + "volume_" + std::to_string(volume_id) + ".vimg";
+    result.image_size = user_data_offset + user_data_size;
+    result.user_data_size = user_data_size;
 
-    // 序列化并写入卷镜像头
-    std::vector<uint8_t> volume_data;
-    ErrorCode ret = Serializer::SerializeVolumeMetadata(volume_meta, volume_data);
+    // 卷头 + 元数据区一次性序列化、单次写入
+    std::vector<uint8_t> header;
+    ErrorCode ret = Serializer::SerializeVolumeMetadata(volume_meta, header);
     if (ret != ErrorCode::SUCCESS) {
-        return ret;
+        result.code = ret;
+        return result;
     }
-    ret = AsyncWriteAll(output_path, volume_data);
+
+    std::vector<uint8_t> header_and_meta;
+    header_and_meta.reserve(VOLUME_METADATA_SIZE + metadata_size);
+    header_and_meta.insert(header_and_meta.end(), header.begin(), header.end());
+    for (const auto& file_meta : files) {
+        std::vector<uint8_t> serialized;
+        ret = Serializer::SerializeFileMetadata(file_meta, serialized);
+        if (ret != ErrorCode::SUCCESS) {
+            result.code = ret;
+            return result;
+        }
+        header_and_meta.insert(header_and_meta.end(),
+                               serialized.begin(), serialized.end());
+    }
+    // 预算的元数据大小必须与实际序列化长度一致，否则卷内偏移会错位
+    if (header_and_meta.size() != VOLUME_METADATA_SIZE + metadata_size) {
+        result.code = ErrorCode::SERIALIZATION_ERROR;
+        return result;
+    }
+
+    ret = AsyncWriteAll(result.image_path, header_and_meta);
     if (ret != ErrorCode::SUCCESS) {
-        return ret;
+        AsyncDeleteFile(result.image_path);
+        result.code = ret;
+        return result;
     }
 
-    // 先把文件元数据区写入到卷镜像中
-    uint64_t metadata_write_offset = metadata_offset;
-    for (const auto& file_meta : pending_files_) {
-        std::vector<uint8_t> file_data;
-        ret = Serializer::SerializeFileMetadata(file_meta, file_data);
-        if (ret != ErrorCode::SUCCESS) {
-            return ret;
+    // 逐文件流式拷贝：分批提交，避免压缩任务排在整卷拷贝之后
+    const size_t workers = std::max<size_t>(1, thread_pool_.Size());
+    for (size_t begin = 0; begin < files.size(); begin += workers) {
+        const size_t end = std::min(files.size(), begin + workers);
+        std::vector<std::future<ErrorCode>> tasks;
+        tasks.reserve(end - begin);
+        for (size_t i = begin; i < end; ++i) {
+            std::string staging_path = batch[i].staging_path;
+            if (staging_path.empty()) {
+                staging_path = temp_dir_ + "temp_" +
+                               std::to_string(files[i].inode_id) + ".zst";
+            }
+            const uint64_t dst_offset = files[i].offset_in_volume;
+            const uint64_t copy_size = files[i].compressed_size;
+            const std::string image_path = result.image_path;
+            tasks.push_back(thread_pool_.Enqueue(
+                [staging_path, image_path, dst_offset, copy_size]() {
+                    return CopyFileAt(staging_path, image_path, dst_offset, copy_size);
+                }));
         }
-
-        ret = AsyncWriteAt(output_path, metadata_write_offset, file_data);
-        if (ret != ErrorCode::SUCCESS) {
-            return ret;
+        ErrorCode batch_error = ErrorCode::SUCCESS;
+        for (auto& task : tasks) {
+            const ErrorCode code = task.get();
+            if (code != ErrorCode::SUCCESS && batch_error == ErrorCode::SUCCESS) {
+                batch_error = code;
+            }
         }
-
-        metadata_write_offset += file_data.size();
-
-        // 以真实卷 ID 登记文件元数据（volume_id 和 offset）
-        file_metadata_cache_[{volume_meta.volume_id, file_meta.inode_id}] = file_meta;
-    }
-
-    // 逐文件流式拷贝：每个任务从临时压缩文件按固定块直接写入卷镜像数据区，
-    // 峰值内存只与线程池并发数有关，与卷大小无关。
-    std::vector<std::future<ErrorCode>> copy_tasks;
-    copy_tasks.reserve(pending_files_.size());
-    for (const auto& file_meta : pending_files_) {
-        const std::string temp_compressed_path =
-            temp_dir_ + "temp_" + std::to_string(file_meta.inode_id) + ".zst";
-        const uint64_t dst_offset = file_meta.offset_in_volume;
-        const uint64_t copy_size = file_meta.compressed_size;
-        copy_tasks.push_back(thread_pool_.Enqueue(
-            [temp_compressed_path, output_path, dst_offset, copy_size]() {
-                return CopyFileAt(temp_compressed_path, output_path, dst_offset, copy_size);
-            }));
-    }
-
-    // 必须等全部任务结束再判定：提前返回会让仍在运行的任务继续写同一个卷镜像，
-    // 后续清理半成品时会被 O_CREAT 重新创建。
-    ErrorCode copy_error = ErrorCode::SUCCESS;
-    for (auto& task : copy_tasks) {
-        const ErrorCode code = task.get();
-        if (code != ErrorCode::SUCCESS && copy_error == ErrorCode::SUCCESS) {
-            copy_error = code;
-        }
-    }
-    if (copy_error != ErrorCode::SUCCESS) {
-        AsyncDeleteFile(output_path);
-        return copy_error;
-    }
-
-    // 删除临时压缩文件
-    for (const auto& file_meta : pending_files_) {
-        AsyncDeleteFile(temp_dir_ + "temp_" + std::to_string(file_meta.inode_id) + ".zst");
-    }
-
-    // 挂载新创建的卷镜像
-    mounted_volumes_[volume_meta.volume_id] = volume_meta;
-    mounted_volume_paths_[volume_meta.volume_id] = output_path;
-
-    // 防御性清理：正常路径下 FlushCache 已把条目移出缓存
-    for (const auto& file_meta : pending_files_) {
-        auto cache_it = raw_file_cache_.find(file_meta.inode_id);
-        if (cache_it != raw_file_cache_.end()) {
-            raw_cache_size_ -= cache_it->second.size();
-            raw_file_cache_.erase(cache_it);
+        if (batch_error != ErrorCode::SUCCESS) {
+            AsyncDeleteFile(result.image_path);
+            result.code = batch_error;
+            return result;
         }
     }
 
-    // 上报打包结果（需在清空待封装文件集之前收集本次打包的 inode 列表）
-    if (pack_reporter_) {
-        PackReport report;
-        report.trigger = trigger;
-        report.result = ErrorCode::SUCCESS;
-        report.volume_id = volume_meta.volume_id;
-        report.volume_path = output_path;
-        report.file_count = volume_meta.file_count;
-        report.user_data_size = volume_meta.user_data_size;
-        report.inode_ids.reserve(pending_files_.size());
-        for (const auto& file_meta : pending_files_) {
-            report.inode_ids.push_back(file_meta.inode_id);
-            report.fragments.push_back(file_meta);
-        }
-        pack_reporter_->OnPackFinished(report);
+    ret = SyncFile(result.image_path);
+    if (ret != ErrorCode::SUCCESS) {
+        AsyncDeleteFile(result.image_path);
+        result.code = ret;
+        return result;
     }
 
-    // 清空待封装文件集
-    pending_files_.clear();
-    pending_size_ = 0;
-    pending_inode_ids_.clear();
-
-    return ErrorCode::SUCCESS;
+    result.volume = volume_meta;
+    result.files = std::move(files);
+    result.code = ErrorCode::SUCCESS;
+    return result;
 }
 
 ErrorCode VolumeManager::InitializeTempDir() {
@@ -301,16 +587,6 @@ uint64_t VolumeManager::GenerateVolumeId() {
     return id;
 }
 
-bool VolumeManager::ShouldPackVolume() const {
-    std::lock_guard<std::mutex> lock(state_mutex_);
-    if (pending_files_.empty()) {
-        return false;
-    }
-
-    double threshold = static_cast<double>(pending_size_) / static_cast<double>(volume_size_);
-    return threshold >= size_threshold_;
-}
-
 // ========================================================================
 // 缓存层 API 实现
 // ========================================================================
@@ -321,7 +597,7 @@ void VolumeManager::SetMaxCacheSize(uint64_t max_size) {
         std::lock_guard<std::mutex> lock(state_mutex_);
         max_raw_cache_size_ = max_size;
         cache_enabled_ = (max_size > 0);
-        need_flush = (!cache_enabled_ && !raw_file_cache_.empty());
+        need_flush = (!cache_enabled_ && !raw_pending_files_.empty());
     }
     if (need_flush) {
         FlushCache();
@@ -335,7 +611,7 @@ uint64_t VolumeManager::GetCacheSize() const {
 
 size_t VolumeManager::GetCacheFileCount() const {
     std::lock_guard<std::mutex> lock(state_mutex_);
-    return raw_file_cache_.size();
+    return raw_pending_files_.size();
 }
 
 ErrorCode VolumeManager::FlushCache() {
@@ -343,20 +619,29 @@ ErrorCode VolumeManager::FlushCache() {
     // 避免并发写同一 temp_<inode>.zst，以及互相 erase 导致对方的 raw_data 指针失效。
     std::lock_guard<std::mutex> flush_guard(flush_mutex_);
 
-    // Step 1: 快照全部待压缩条目（持锁）。
-    // unordered_map 节点稳定，锁外可安全持有 raw_data 指针。
-    std::vector<std::pair<uint64_t, const std::vector<uint8_t>*>> snapshot;
+    // Step 1: 快照全部未压缩条目（持锁）。
+    // unordered_map 节点稳定，锁外可安全持有 data 指针。
+    std::vector<std::pair<uint64_t, const RawEntry*>> snapshot;
     {
         std::lock_guard<std::mutex> lock(state_mutex_);
-        if (raw_file_cache_.empty()) {
+        if (raw_pending_files_.empty()) {
             return ErrorCode::SUCCESS;
         }
-        snapshot.reserve(raw_file_cache_.size());
-        for (const auto& kv : raw_file_cache_) {
+        snapshot.reserve(raw_pending_files_.size());
+        for (const auto& kv : raw_pending_files_) {
             snapshot.emplace_back(kv.first, &kv.second);
         }
     }
     // state_mutex_ 释放，压缩和 I/O 在锁外执行
+
+    // 剩余空间兜底：本批压缩产物估算（用原始大小上界）+ 一个卷容量
+    uint64_t batch_raw_bytes = 0;
+    for (const auto& entry : snapshot) {
+        batch_raw_bytes += entry.second->data.size();
+    }
+    if (GetFreeBytes(temp_dir_) < batch_raw_bytes + volume_size_) {
+        return ErrorCode::IO_ERROR;
+    }
 
     // Step 2: 线程池并行压缩 + 写临时文件
     struct FlushTaskResult {
@@ -369,7 +654,7 @@ ErrorCode VolumeManager::FlushCache() {
     futures.reserve(snapshot.size());
     for (const auto& entry : snapshot) {
         const uint64_t inode_id = entry.first;
-        const std::vector<uint8_t>* raw_data = entry.second;
+        const std::vector<uint8_t>* raw_data = &entry.second->data;
         const std::string temp_path = temp_dir_ + "temp_" + std::to_string(inode_id) + ".zst";
 
         futures.push_back(thread_pool_.Enqueue(
@@ -412,36 +697,65 @@ ErrorCode VolumeManager::FlushCache() {
         done.push_back({result.inode_id, result.compressed_size});
     }
 
-    // Step 4: 短暂持锁提交（条目出表、回填 compressed_size、重算 pending_size_）
+    // Step 4: 短暂持锁提交：raw 条目出表，转入 pack_pool_
+    // 按条推进，绝不中途返回：单条失败只影响该条，其余照常提交
+    ErrorCode commit_result = ErrorCode::SUCCESS;
     {
         std::lock_guard<std::mutex> lock(state_mutex_);
 
         for (const auto& result : done) {
-            // 压缩产物已落盘，内存副本不再保留；
-            // 并发 Flush 时条目可能已被另一路移除，跳过扣减即可。
-            auto cache_it = raw_file_cache_.find(result.inode_id);
-            if (cache_it != raw_file_cache_.end()) {
-                raw_cache_size_ -= cache_it->second.size();
-                raw_file_cache_.erase(cache_it);
+            // 并发 Flush 时条目可能已被另一路移除，跳过即可
+            auto raw_it = raw_pending_files_.find(result.inode_id);
+            if (raw_it == raw_pending_files_.end()) {
+                continue;
             }
 
-            // 更新 pending_files_ 中的 compressed_size
-            for (auto& pending : pending_files_) {
-                if (pending.inode_id == result.inode_id) {
-                    pending.compressed_size = result.compressed_size;
-                    break;
+            FileMetadata metadata = raw_it->second.metadata;
+            metadata.compressed_size = result.compressed_size;
+            const uint64_t cost = CostOf(metadata);
+            const std::string temp_path = temp_dir_ + "temp_" +
+                                          std::to_string(result.inode_id) + ".zst";
+
+            // 单条目超单卷：丢弃该条并释放保留
+            if (cost + VOLUME_METADATA_SIZE > volume_size_) {
+                AsyncDeleteFile(temp_path);
+                raw_cache_size_ -= raw_it->second.data.size();
+                raw_pending_files_.erase(raw_it);
+                pending_inode_ids_.erase(result.inode_id);
+                if (commit_result == ErrorCode::SUCCESS) {
+                    commit_result = ErrorCode::VOLUME_FULL;
                 }
+                continue;
             }
-        }
 
-        // 重算 pending_size_（使用实际的压缩后大小）
-        pending_size_ = 0;
-        for (const auto& pending : pending_files_) {
-            pending_size_ += pending.compressed_size;
+            // 预算不足：保留 raw 条目等待重试，删除 temp 避免无主文件。
+            // 未在打包时保留一个卷容量的头寸，保证选批预留后不越预算。
+            const uint64_t headroom = (reserved_image_ > 0) ? 0 : volume_size_;
+            if (TempBytes() + cost + headroom > temp_budget_) {
+                AsyncDeleteFile(temp_path);
+                if (commit_result == ErrorCode::SUCCESS) {
+                    commit_result = ErrorCode::TEMP_QUOTA_EXCEEDED;
+                }
+                continue;
+            }
+
+            PackEntry entry;
+            entry.metadata = metadata;
+            entry.staging_path = temp_path;
+            entry.cost = cost;
+            entry.first_round = round_;
+            entry.seq = next_seq_++;
+
+            raw_cache_size_ -= raw_it->second.data.size();
+            raw_pending_files_.erase(raw_it);
+
+            pack_pool_[metadata.inode_id] = std::move(entry);
+            pool_bytes_ += cost;
         }
     }
 
-    return ErrorCode::SUCCESS;
+    NotifyPacker();
+    return commit_result;
 }
 
 ErrorCode VolumeManager::AddFileToCollect(const std::string& file_path, uint64_t inode_id) {
@@ -516,22 +830,22 @@ ErrorCode VolumeManager::AddFileToCollect(const std::string& file_path, uint64_t
     }
 
     if (use_cache) {
-        // ====== 缓存路径：暂存原始数据，延迟压缩 ======
-        uint64_t raw_size = original_content.size();
-        uint64_t pending_estimate = raw_size;  // 默认保守估计
+        // ====== 缓存路径：原始数据暂存 raw_pending_files_，Flush 后转 pool ======
+        const uint64_t raw_size = original_content.size();
 
-        // 单文件容量检查（在插入缓存前做，此时 original_content 仍有效）
+        // 单文件容量检查（在插入前做，此时 original_content 仍有效）
         if (raw_size > volume_size_) {
             // raw_size 是保守估计，内联压缩确认实际大小
             std::vector<uint8_t> test_compressed;
             ErrorCode comp_ret = CompressionUtils::CompressDataZstd(
                 original_content, test_compressed);
-            if (comp_ret != ErrorCode::SUCCESS || test_compressed.size() > volume_size_) {
+            if (comp_ret != ErrorCode::SUCCESS) {
+                return comp_ret;
+            }
+            metadata.compressed_size = test_compressed.size();
+            if (CostOf(metadata) + VOLUME_METADATA_SIZE > volume_size_) {
                 return ErrorCode::VOLUME_FULL;
             }
-            // 压缩后能放下，使用实际 compressed_size
-            metadata.compressed_size = test_compressed.size();
-            pending_estimate = test_compressed.size();
         } else {
             metadata.compressed_size = 0;  // 占位，FlushCache 后更新
         }
@@ -539,69 +853,28 @@ ErrorCode VolumeManager::AddFileToCollect(const std::string& file_path, uint64_t
         bool need_flush = false;
         {
             std::lock_guard<std::mutex> lock(state_mutex_);
-            if (raw_cache_size_ + raw_size > max_raw_cache_size_) {
-                need_flush = true;
-            }
-            if (!need_flush) {
-                raw_cache_size_ += raw_size;
-                raw_file_cache_[metadata.inode_id] = std::move(original_content);
-            }
+            need_flush = (raw_cache_size_ + raw_size > max_raw_cache_size_);
         }
-
         if (need_flush) {
             ret = FlushCache();
             if (ret != ErrorCode::SUCCESS) {
                 return ret;
             }
-            {
-                std::lock_guard<std::mutex> lock(state_mutex_);
-                raw_cache_size_ += raw_size;
-                raw_file_cache_[metadata.inode_id] = std::move(original_content);
-            }
         }
 
-        bool need_pack_overflow = false;
+        // 加入未压缩集合，由后台打包线程按水位决定何时封卷
         {
             std::lock_guard<std::mutex> lock(state_mutex_);
-            if (pending_size_ + pending_estimate > volume_size_) {
-                need_pack_overflow = true;
-            }
-        }
-
-        if (need_pack_overflow) {
-            ret = FlushCache();
-            if (ret != ErrorCode::SUCCESS) {
-                return ret;
-            }
-            std::string volume_path;
-            ret = PackVolumeInternal(PackTrigger::AutoOverflow, volume_path);
-            if (ret != ErrorCode::SUCCESS) {
-                return ret;
-            }
-        }
-
-        // 加入待封装集合
-        bool need_pack_threshold = false;
-        {
-            std::lock_guard<std::mutex> lock(state_mutex_);
-            pending_files_.push_back(metadata);
-            pending_size_ += pending_estimate;
+            RawEntry entry;
+            entry.metadata = metadata;
+            entry.data = std::move(original_content);
+            raw_cache_size_ += raw_size;
             pending_inode_ids_.insert(metadata.inode_id);
-
-            double threshold = static_cast<double>(pending_size_) / static_cast<double>(volume_size_);
-            need_pack_threshold = (threshold >= size_threshold_);
+            raw_pending_files_[metadata.inode_id] = std::move(entry);
         }
-
-        if (need_pack_threshold) {
-            ret = FlushCache();
-            if (ret != ErrorCode::SUCCESS) {
-                return ret;
-            }
-            std::string volume_path;
-            return PackVolumeInternal(PackTrigger::AutoThreshold, volume_path);
-        }
+        NotifyPacker();
     } else {
-        // ====== 旧路径：立即压缩 + 写临时文件 ======
+        // ====== 无缓存路径：立即压缩 + 写临时文件，直接入池 ======
         std::vector<uint8_t> compressed_content;
         ret = CompressionUtils::CompressDataZstd(original_content, compressed_content);
         if (ret != ErrorCode::SUCCESS) {
@@ -617,46 +890,28 @@ ErrorCode VolumeManager::AddFileToCollect(const std::string& file_path, uint64_t
             return ret;
         }
 
-        // 检查单个文件是否超过卷镜像大小限制（使用压缩后大小）
-        if (metadata.compressed_size > volume_size_) {
+        // 检查单个文件是否超过卷镜像大小限制（含元数据）
+        if (CostOf(metadata) + VOLUME_METADATA_SIZE > volume_size_) {
+            AsyncDeleteFile(temp_compressed_path);
             return ErrorCode::VOLUME_FULL;
         }
 
-        // 检查添加后是否会超过卷镜像大小限制（使用压缩后大小）
-        bool need_pack_overflow = false;
-        bool need_pack_threshold = false;
+        // 直接入池，由后台打包线程按水位决定何时封卷
         {
             std::lock_guard<std::mutex> lock(state_mutex_);
-            if (pending_size_ + metadata.compressed_size > volume_size_) {
-                need_pack_overflow = true;
-            }
-        }
+            PackEntry entry;
+            entry.metadata = metadata;
+            entry.staging_path = temp_compressed_path;
+            entry.cost = CostOf(metadata);
+            entry.first_round = round_;
+            entry.seq = next_seq_++;
+            const uint64_t cost = entry.cost;
 
-        if (need_pack_overflow) {
-            // 先封装当前待封装文件集
-            std::string volume_path;
-            ret = PackVolumeInternal(PackTrigger::AutoOverflow, volume_path);
-            if (ret != ErrorCode::SUCCESS) {
-                return ret;
-            }
-        }
-
-        // 添加到待封装文件集
-        {
-            std::lock_guard<std::mutex> lock(state_mutex_);
-            pending_files_.push_back(metadata);
-            pending_size_ += metadata.compressed_size;
             pending_inode_ids_.insert(metadata.inode_id);
-
-            double threshold = static_cast<double>(pending_size_) / static_cast<double>(volume_size_);
-            need_pack_threshold = (threshold >= size_threshold_);
+            pack_pool_[metadata.inode_id] = std::move(entry);
+            pool_bytes_ += cost;
         }
-
-        // 检查是否需要封装卷镜像
-        if (need_pack_threshold) {
-            std::string volume_path;
-            return PackVolumeInternal(PackTrigger::AutoThreshold, volume_path);
-        }
+        NotifyPacker();
     }
 
     return ErrorCode::SUCCESS;
@@ -720,24 +975,46 @@ ErrorCode VolumeManager::AddLargeFile(const std::string& full_path, FileMetadata
         return ErrorCode::VOLUME_FULL;
     }
 
+    // 分片卷直接写入 temp_dir_，必须先占用预算；staging 与目标镜像会同时存在
+    uint64_t total_image_bytes = 0;
+    uint64_t staged_bytes = 0;
+    for (const auto& chunk : chunks) {
+        staged_bytes += chunk.compressed_size;
+        total_image_bytes += VOLUME_METADATA_SIZE + FILE_METADATA_FIXED_SIZE +
+                             2 * sizeof(uint32_t) + chunk.file_name.size() +
+                             chunk.compressed_file_name.size() + chunk.compressed_size;
+    }
+    // staging 与目标镜像会同时存在：先把 staging 计入 TempBytes，供并发 Flush 准入看到
+    bool quota_exceeded = false;
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        staging_bytes_ += staged_bytes;
+        quota_exceeded = (TempBytes() + total_image_bytes > temp_budget_);
+    }
+    if (quota_exceeded) {
+        ReleaseStaging(staged_bytes);
+        cleanup();
+        return ErrorCode::TEMP_QUOTA_EXCEEDED;
+    }
+
     // 保持现有待打包顺序；大文件的每片单独占一个卷。
     {
         bool has_pending;
         {
             std::lock_guard<std::mutex> lock(state_mutex_);
-            has_pending = !pending_files_.empty();
+            has_pending = !pack_pool_.empty() || !raw_pending_files_.empty();
         }
         if (has_pending) {
-            std::string ignored;
-            ErrorCode ret = PackVolumeInternal(PackTrigger::AutoOverflow, ignored);
+            ErrorCode ret = ForceSeal();
             if (ret != ErrorCode::SUCCESS) {
+                ReleaseStaging(staged_bytes);
                 cleanup();
                 return ret;
             }
         }
     }
 
-    std::lock_guard<std::mutex> pack_guard(pack_mutex_);
+    std::unique_lock<std::mutex> pack_guard(pack_mutex_);
     std::vector<uint64_t> volume_ids(chunks.size());
     {
         std::lock_guard<std::mutex> lock(state_mutex_);
@@ -751,6 +1028,7 @@ ErrorCode VolumeManager::AddLargeFile(const std::string& full_path, FileMetadata
 
     std::vector<std::string> written_volumes;
     std::vector<VolumeMetadata> written_metadata;
+    uint64_t written_image_bytes = 0;
     for (size_t i = 0; i < chunks.size(); ++i) {
         FileMetadata& chunk = chunks[i];
         chunk.volume_id = volume_ids[i];
@@ -782,38 +1060,68 @@ ErrorCode VolumeManager::AddLargeFile(const std::string& full_path, FileMetadata
         if (ret == ErrorCode::SUCCESS)
             ret = CopyFileAt(staged_paths[i], volume_path,
                              chunk.offset_in_volume, chunk.compressed_size);
+        if (ret == ErrorCode::SUCCESS) ret = SyncFile(volume_path);
         if (ret != ErrorCode::SUCCESS) {
             AsyncDeleteFile(volume_path);
             for (const auto& path : written_volumes) AsyncDeleteFile(path);
+            // 回滚已记账的镜像额度
+            {
+                std::lock_guard<std::mutex> lock(state_mutex_);
+                image_bytes_ = image_bytes_ >= written_image_bytes
+                                   ? image_bytes_ - written_image_bytes
+                                   : 0;
+                for (const auto& written : written_metadata) {
+                    accounted_volume_ids_.erase(written.volume_id);
+                }
+            }
+            ReleaseStaging(staged_bytes);
             cleanup();
             return ret;
         }
+
+        const uint64_t this_image_size = volume.user_data_offset + volume.user_data_size;
         written_volumes.push_back(volume_path);
         written_metadata.push_back(volume);
-    }
-    for (size_t i = 0; i < chunks.size(); ++i) {
-        const FileMetadata& chunk = chunks[i];
-        const VolumeMetadata& volume = written_metadata[i];
-        const std::string& volume_path = written_volumes[i];
+        written_image_bytes += this_image_size;
         {
+            // 每写完一卷立即计入预算，避免并发 Flush 超额准入
             std::lock_guard<std::mutex> lock(state_mutex_);
+            image_bytes_ += this_image_size;
+            accounted_volume_ids_.insert(volume.volume_id);
+        }
+    }
+
+    // 登记映射，全部完成后释放 pack_mutex_ 再回调
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        for (size_t i = 0; i < chunks.size(); ++i) {
+            const FileMetadata& chunk = chunks[i];
+            const VolumeMetadata& volume = written_metadata[i];
             mounted_volumes_[volume.volume_id] = volume;
-            mounted_volume_paths_[volume.volume_id] = volume_path;
+            mounted_volume_paths_[volume.volume_id] = written_volumes[i];
             file_metadata_cache_[{chunk.volume_id, chunk.inode_id}] = chunk;
         }
-        if (pack_reporter_) {
+    }
+    pack_guard.unlock();
+
+    IPackReporter* reporter = pack_reporter_.load();
+    if (reporter) {
+        for (size_t i = 0; i < chunks.size(); ++i) {
+            const FileMetadata& chunk = chunks[i];
+            const VolumeMetadata& volume = written_metadata[i];
             PackReport report;
             report.trigger = PackTrigger::AutoOverflow;
             report.result = ErrorCode::SUCCESS;
             report.volume_id = volume.volume_id;
-            report.volume_path = volume_path;
+            report.volume_path = written_volumes[i];
             report.file_count = 1;
             report.user_data_size = volume.user_data_size;
             report.inode_ids.push_back(chunk.inode_id);
             report.fragments.push_back(chunk);
-            pack_reporter_->OnPackFinished(report);
+            reporter->OnPackFinished(report);
         }
     }
+    ReleaseStaging(staged_bytes);
     cleanup();
     return ErrorCode::SUCCESS;
 }
@@ -1005,7 +1313,7 @@ ErrorCode VolumeManager::AddFilesToCollect(const std::vector<std::string>& file_
     }
 
     // ========================================================================
-    // Step 3b（缓存模式）: 插入缓存，必要时先刷新
+    // Step 3b: 按缓存状态写入 raw 段或直接入池
     // ========================================================================
     if (use_cache) {
         bool need_flush = false;
@@ -1020,83 +1328,50 @@ ErrorCode VolumeManager::AddFilesToCollect(const std::vector<std::string>& file_
             }
         }
 
-        {
-            std::lock_guard<std::mutex> lock(state_mutex_);
-            for (auto& task : tasks_ex) {
-                raw_cache_size_ += task.raw_data.size();
-                raw_file_cache_[task.metadata.inode_id] = std::move(task.raw_data);
-            }
-        }
-    }
-
-    // ========================================================================
-    // Step 4: 加入待封装集合并检查是否需要触发打包
-    // ========================================================================
-    bool need_pack_overflow = false;
-    {
         std::lock_guard<std::mutex> lock(state_mutex_);
         for (auto& task : tasks_ex) {
-            uint64_t size_for_check = use_cache
-                ? task.metadata.file_size    // 缓存模式：用原始大小保守估计
-                : task.metadata.compressed_size;
-            if (pending_size_ + size_for_check > volume_size_) {
-                need_pack_overflow = true;
-                break;
-            }
+            RawEntry entry;
+            entry.metadata = task.metadata;
+            entry.data = std::move(task.raw_data);
+            raw_cache_size_ += entry.data.size();
+            pending_inode_ids_.insert(task.metadata.inode_id);
+            raw_pending_files_[task.metadata.inode_id] = std::move(entry);
         }
-    }
-
-    if (need_pack_overflow) {
-        if (use_cache) {
-            ErrorCode flush_ret = FlushCache();
-            if (flush_ret != ErrorCode::SUCCESS) {
-                return flush_ret;
-            }
-        }
-        std::string volume_path;
-        ErrorCode ret = PackVolumeInternal(PackTrigger::AutoOverflow, volume_path);
-        if (ret != ErrorCode::SUCCESS) {
-            return ret;
-        }
-    }
-
-    bool need_pack_threshold = false;
-    {
+    } else {
         std::lock_guard<std::mutex> lock(state_mutex_);
-        for (auto& task : tasks_ex) {
-            uint64_t single_size = use_cache
-                ? task.metadata.file_size
-                : task.metadata.compressed_size;
-            if (single_size > volume_size_) {
+        for (const auto& task : tasks_ex) {
+            if (CostOf(task.metadata) + VOLUME_METADATA_SIZE > volume_size_) {
                 return ErrorCode::VOLUME_FULL;
             }
+        }
+        for (auto& task : tasks_ex) {
+            PackEntry entry;
+            entry.metadata = task.metadata;
+            entry.staging_path = temp_dir_ + "temp_" +
+                                 std::to_string(task.metadata.inode_id) + ".zst";
+            entry.cost = CostOf(task.metadata);
+            entry.first_round = round_;
+            entry.seq = next_seq_++;
+            const uint64_t cost = entry.cost;
 
-            pending_files_.push_back(task.metadata);
-            pending_size_ += single_size;
             pending_inode_ids_.insert(task.metadata.inode_id);
+            pack_pool_[task.metadata.inode_id] = std::move(entry);
+            pool_bytes_ += cost;
         }
-
-        double threshold = static_cast<double>(pending_size_) /
-                          static_cast<double>(volume_size_);
-        need_pack_threshold = (threshold >= size_threshold_);
     }
 
-    if (need_pack_threshold) {
-        if (use_cache) {
-            ErrorCode flush_ret = FlushCache();
-            if (flush_ret != ErrorCode::SUCCESS) {
-                return flush_ret;
-            }
-        }
-        std::string volume_path;
-        return PackVolumeInternal(PackTrigger::AutoThreshold, volume_path);
-    }
+    // ========================================================================
+    // Step 4: 交给后台打包线程按水位决定何时封卷
+    // ========================================================================
+    NotifyPacker();
 
     return ErrorCode::SUCCESS;
 }
 
 ErrorCode VolumeManager::PackVolume(std::string& output_path) {
-    return PackVolumeInternal(PackTrigger::Manual, output_path);
+    // 旧接口语义：手动封装；卷路径经回调上报
+    output_path.clear();
+    return ForceSealInternal(PackTrigger::Manual);
 }
 
 ErrorCode VolumeManager::MountVolume(const std::string& volume_path) {
@@ -1279,6 +1554,12 @@ ErrorCode VolumeManager::UnmountVolume(uint64_t volume_id) {
         } else {
             ++cache_it;
         }
+    }
+
+    // 只归还由本模块写入的镜像额度；外部 MountVolume 的镜像不计账
+    if (accounted_volume_ids_.erase(volume_id) > 0) {
+        const uint64_t image_size = it->second.user_data_offset + it->second.user_data_size;
+        image_bytes_ = image_bytes_ >= image_size ? image_bytes_ - image_size : 0;
     }
 
     // 从已挂载列表中移除

@@ -28,6 +28,8 @@ const char* GetErrorMessage(ErrorCode code) {
             return "无效的卷镜像ID";
         case ErrorCode::INVALID_PARAMETER:
             return "无效参数";
+        case ErrorCode::TEMP_QUOTA_EXCEEDED:
+            return "临时盘预算不足";
         default:
             return "未知错误";
     }

@@ -2,6 +2,7 @@
 #include "error_codes.h"
 #include "serializer.h"
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <unistd.h>
 #include <fstream>
 #include <random>
@@ -9,6 +10,15 @@
 #include <cstring>
 
 namespace volumemanager {
+
+// 工具函数：获取指定路径所在文件系统的可用字节数（失败返回 0）
+uint64_t GetFreeBytes(const std::string& path) {
+    struct statvfs info;
+    if (statvfs(path.c_str(), &info) != 0) {
+        return 0;
+    }
+    return static_cast<uint64_t>(info.f_bavail) * info.f_frsize;
+}
 
 // 工具函数：生成唯一ID（使用时间戳+随机数）
 uint64_t GenerateUniqueId() {

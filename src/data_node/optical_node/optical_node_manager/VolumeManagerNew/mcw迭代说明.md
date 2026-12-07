@@ -13,6 +13,20 @@
 
 3.FlushCache 增加 flush_mutex_ 串行化（锁序 pack→flush→state），压缩结果改为锁外收齐、持锁仅做提交
 
+### 打包机制更新
+
+1.压缩与定卷解耦：未压缩条目暂存`raw_pending_files_`，压缩产物落盘后才进入`pack_pool_`；打包改为「锁内选批、锁外写卷、锁内提交」，回调在全部锁释放后上报
+
+2.按卷内实际占用（元数据+压缩后大小）选批：按轮次分组、组内 cost 降序贪心并补洞，一次只装一卷，`best_pair` 默认关闭
+
+3.临时盘硬预算`temp_budget_ = Z*单卷容量`（Z=3），覆盖池、in-flight、已封未归档镜像、打包预留与 read_cache；入池与选批按预算准入，不足返回`TEMP_QUOTA_EXCEEDED`
+
+4.后台打包线程按高/低水位自动封卷；`ForceSeal` 先 Flush 再排空池（允许末卷不满），`ReleaseVolumeImage` 在归档后归还额度并删除镜像
+
+5.写卷完成先 fsync 再提交映射；失败删除半成品、条目按原年龄返还；压缩临时文件在 inode 保留释放前删除；大文件分片卷逐卷记账并 fsync
+
+6.锁序固定 `pack_mutex_ → flush_mutex_ → state_mutex_`：`FlushCache` 不触发打包，回调指针原子化，打包线程首次使用时启动；read_cache 卷副本保持关闭
+
 ## 未完成
 
 ### 超大文件压缩方案一
@@ -41,95 +55,26 @@
 
 4.若压缩后总大小依然超过单卷镜像大小，则需要跨卷存储分片，具体是，从后往前遍历分片，选取多个分片以
 
-### 打包机制更新
-
-为尽可能使用每个卷的空间，现对打包机制做出如下更改
-
-1.在压缩时，不为压缩的文件固定卷，只是将其加入pending_files中
-
-2.设置一个数值倍率Z，代表pending_files可容纳的总大小（按压缩后实际大小计算）为Z*单卷容量大小
-
-3.当超过该阈值时，自动触发封装打包，使用选择算法，在pending_files中选取合适的文件进行打包，以最大化利用每卷空间，一次只封装一卷
-
-4.选择算法采用本节末尾伪代码
-
-5.由分片机制（暂未实现）保证单文件大小不超过单卷镜像大小，且现在默认所有文件都为小于64MB的小文件，之后大文件支持将在分片机制实现时一并调整
-
-6.打包流程改为「锁内选批、锁外写卷、锁内提交」：锁内基于pending快照完成选择，选中项立即从pending摘除并标记in-flight；写卷、临时文件拷贝等耗时操作全部在锁外执行；完成后锁内提交卷元数据和文件映射，失败时pending与映射保持不变（以选中副本打包）；回调在全部锁释放后执行，成功和失败都要上报
-
-7.缓存：FlushCache将压缩结果写入temp_<inode>.zst后立即移除缓存条目并释放内存；pending文件不提供读取（刻盘前不可读），pending占用Z*单卷容量大小的临时盘属于可接受的代价
-
-8.光盘节点存在强制封卷机制，由上层手动触发，此模式下需要将所有pending文件全部打包，无视小盘问题
-
-9.在本次修改的范围中，所提到的文件大小，均以元数据+压缩后大小计算
-
-```cpp
-const auto C = 10_GB, limit = 5 * C;
-// 条目的卷内占用 = 压缩后大小 + 该条目的序列化元数据大小（固定段 + 两个文件名长度前缀）
-auto cost = [](const File& f) { return f.compressed_size + meta_bytes(f); };
-const auto HEADER = VOLUME_METADATA_SIZE;   // 卷头每个卷只计一次
-
-uint64_t next_seq = 0;
-int round = 0;
-FileSet pool;                                // 只在 state_mutex_ 内增删
-
-// 一次封装一卷：锁内选批 → 锁外写卷 → 锁内提交。
-// 选不出任何条目时返回 false（并发下 pool 可能已被其它线程降到阈值以下），不写空卷。
-bool pack(PackTrigger trigger) {
-    Batch batch;
-    // ① 锁内：取快照、选批、摘除并标记 in-flight
-    {
-        lock_guard lock(state_mutex_);
-        if (pool.empty()) return false;
-        auto groups = groups_by_round(pool); // 副本；组间按 first_round 升序，年龄只决定组间优先级
-        for (auto& g : groups) {
-            auto free = C - HEADER - batch.bytes();
-            if (free < min_cost(g)) continue;        // 本组放不下，交给后面更小的组，别浪费剩余空间
-            auto a = fill(g, free);                   // 组内按 cost 降序贪心，O(n log n)
-            auto b = fill(g, free, best_pair(g, free)); // 先钉住“和最大且不超 free”的一对（双指针 O(n)）再贪心
-            batch.add_all(bytes(a) >= bytes(b) ? a : b);
-        }
-        batch.add_all(patch_holes(groups, C - HEADER - batch.bytes(), 2)); // 收尾补洞，最多两轮
-        if (batch.empty()) return false;
-        for (auto& f : batch.items) {
-            pool.erase(f.id);                     // 按唯一 id 摘除，保留 first_round / seq
-            inflight_[f.id] = f;                  // in-flight 必须进快照，否则崩溃窗口丢索引
-        }
-    }
-    // ② 锁外：写卷。成功失败都不动 pool、不动文件映射、不删临时文件
-    auto result = write_volume(batch);
-
-    // ③ 锁内：提交或原样返还
-    {
-        lock_guard lock(state_mutex_);
-        if (result.ok) {
-            commit_volume(result.volume_id, batch);   // 卷元数据 + 文件映射 + 上报用的 inode 列表
-            for (auto& f : batch.items) inflight_.erase(f.id);
-            ++round;
-        } else {
-            for (auto& f : batch.items) { pool.insert(f); inflight_.erase(f.id); } // 年龄不变，避免饥饿
-        }
-    }
-    report(result, batch, trigger);               // 双锁都已释放后上报，成功和失败都要报
-    return result.ok;
-}
-
-for (auto f : input) {
-    if (cost(f) + HEADER > C) return VOLUME_FULL; // 单条目超单卷：入池前拒绝，别让选择器每轮都选它
-    f.first_round = round;
-    f.seq = next_seq++;
-    pool.insert(f);
-    while (pool_bytes() > limit) {                // 阈值判断在锁内重算，避免并发多封一卷
-        if (!pack(PackTrigger::PoolHighWater)) break;
-    }
-}
-while (!pool.empty()) {                           // 强制封卷：全部打完，允许末卷不满
-    if (!pack(PackTrigger::ForceSeal)) break;
-}
-```
-
 ## 后续考量，目前不考虑
 
 1.超大文件压缩成的*.compress在打包前临时存储占用问题，可以采用刻录时在写入光盘的方式，打包只占用一次image_dir_镜像计数和元数据的修改
 
 2.打包过程中的重启重建问题
+
+3.ForceSeal可能失败：预算被未归档镜像占满时只能先归档，调用方需处理该错误。
+
+4.彻底移除 no-cache 路径
+
+## 遗留问题
+
+1.`SelectBatch` 在 `state_mutex_` 内执行；池条目达到几十万时可能短暂阻塞 Flush/Add，后续可把排序选择移到锁外
+
+2.`AddFileToCollect` 缓存路径对 `raw_size <= C` 的文件不做压缩后预算预检；不可压缩且接近 C 的文件会在 Flush 阶段被判 `VOLUME_FULL` 并丢弃（<64MB 假设下不可达）
+
+3.`AddFilesToCollect` 无缓存分支在单条超限时直接返回，已写出的 temp 文件未清理（既有问题）
+
+4.直接 `UnmountVolume` 不删文件，镜像会留在临时目录且不再计账；标准出口应使用 `ReleaseVolumeImage`
+
+5.`SetPoolFactor` 调小预算可低于当前占用，此时打包会等待归档
+
+6.析构不清理已写镜像与残留 temp，重启清理仍不在本轮范围

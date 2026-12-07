@@ -73,6 +73,13 @@ ErrorCode CopyFileAt(const std::string& src_path,
                      uint64_t size);
 
 /**
+ * @brief 将文件数据刷到存储设备
+ * @param path 文件路径
+ * @return ErrorCode 操作结果
+ */
+ErrorCode SyncFile(const std::string& path);
+
+/**
  * @brief 删除文件
  * @param path 文件路径
  * @return ErrorCode 操作结果

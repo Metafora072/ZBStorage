@@ -22,7 +22,8 @@ enum class ErrorCode {
     IO_ERROR,              // IO错误
     OUT_OF_MEMORY,         // 内存不足
     INVALID_VOLUME_ID,     // 无效的卷镜像ID
-    INVALID_PARAMETER      // 无效参数
+    INVALID_PARAMETER,     // 无效参数
+    TEMP_QUOTA_EXCEEDED    // 临时盘预算不足，条目保留在 raw 段等待重试
 };
 
 /**

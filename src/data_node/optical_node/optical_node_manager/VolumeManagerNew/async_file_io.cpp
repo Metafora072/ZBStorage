@@ -229,6 +229,16 @@ ErrorCode CopyFileAt(const std::string& src_path,
     return ret;
 }
 
+ErrorCode SyncFile(const std::string& path) {
+    int fd = open(path.c_str(), O_RDONLY);
+    if (fd < 0) {
+        return ErrorCode::IO_ERROR;
+    }
+    const ErrorCode ret = (fsync(fd) == 0) ? ErrorCode::SUCCESS : ErrorCode::IO_ERROR;
+    close(fd);
+    return ret;
+}
+
 ErrorCode AsyncDeleteFile(const std::string& path) {
     if (unlink(path.c_str()) != 0) {
         if (errno == ENOENT) {

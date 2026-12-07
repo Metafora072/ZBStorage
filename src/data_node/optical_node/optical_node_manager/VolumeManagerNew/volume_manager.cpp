@@ -199,11 +199,7 @@ ErrorCode VolumeManager::PackVolumeInternal(PackTrigger trigger, std::string& ou
 
         metadata_write_offset += file_data.size();
 
-        // 更新缓存中的文件元数据（volume_id和offset）
-        auto cache_it = file_metadata_cache_.find({INVALID_VOLUME_ID, file_meta.inode_id});
-        if (cache_it != file_metadata_cache_.end()) {
-            file_metadata_cache_.erase(cache_it);
-        }
+        // 以真实卷 ID 登记文件元数据（volume_id 和 offset）
         file_metadata_cache_[{volume_meta.volume_id, file_meta.inode_id}] = file_meta;
     }
 
@@ -245,11 +241,11 @@ ErrorCode VolumeManager::PackVolumeInternal(PackTrigger trigger, std::string& ou
     mounted_volumes_[volume_meta.volume_id] = volume_meta;
     mounted_volume_paths_[volume_meta.volume_id] = output_path;
 
-    // 清理缓存中已完成打包的条目
+    // 防御性清理：正常路径下 FlushCache 已把条目移出缓存
     for (const auto& file_meta : pending_files_) {
         auto cache_it = raw_file_cache_.find(file_meta.inode_id);
         if (cache_it != raw_file_cache_.end()) {
-            raw_cache_size_ -= cache_it->second.MemoryFootprint();
+            raw_cache_size_ -= cache_it->second.size();
             raw_file_cache_.erase(cache_it);
         }
     }
@@ -274,6 +270,7 @@ ErrorCode VolumeManager::PackVolumeInternal(PackTrigger trigger, std::string& ou
     // 清空待封装文件集
     pending_files_.clear();
     pending_size_ = 0;
+    pending_inode_ids_.clear();
 
     return ErrorCode::SUCCESS;
 }
@@ -342,21 +339,21 @@ size_t VolumeManager::GetCacheFileCount() const {
 }
 
 ErrorCode VolumeManager::FlushCache() {
-    // Step 1: 快照缓存中所有未压缩条目（持锁）
-    std::vector<std::pair<uint64_t, RawFileCacheEntry*>> snapshot;
+    // 串行化：同一时刻只允许一路 Flush 压缩/写临时文件，
+    // 避免并发写同一 temp_<inode>.zst，以及互相 erase 导致对方的 raw_data 指针失效。
+    std::lock_guard<std::mutex> flush_guard(flush_mutex_);
+
+    // Step 1: 快照全部待压缩条目（持锁）。
+    // unordered_map 节点稳定，锁外可安全持有 raw_data 指针。
+    std::vector<std::pair<uint64_t, const std::vector<uint8_t>*>> snapshot;
     {
         std::lock_guard<std::mutex> lock(state_mutex_);
         if (raw_file_cache_.empty()) {
             return ErrorCode::SUCCESS;
         }
         snapshot.reserve(raw_file_cache_.size());
-        for (auto& kv : raw_file_cache_) {
-            if (!kv.second.is_compressed) {
-                snapshot.emplace_back(kv.first, &kv.second);
-            }
-        }
-        if (snapshot.empty()) {
-            return ErrorCode::SUCCESS;
+        for (const auto& kv : raw_file_cache_) {
+            snapshot.emplace_back(kv.first, &kv.second);
         }
     }
     // state_mutex_ 释放，压缩和 I/O 在锁外执行
@@ -365,35 +362,32 @@ ErrorCode VolumeManager::FlushCache() {
     struct FlushTaskResult {
         ErrorCode code = ErrorCode::SUCCESS;
         uint64_t inode_id = 0;
-        std::vector<uint8_t> compressed_data;
         uint64_t compressed_size = 0;
-        std::string temp_path;
     };
 
     std::vector<std::future<FlushTaskResult>> futures;
     futures.reserve(snapshot.size());
     for (const auto& entry : snapshot) {
-        uint64_t inode_id = entry.first;
-        const RawFileCacheEntry* cache_entry = entry.second;
-        std::string temp_path = temp_dir_ + "temp_" + std::to_string(inode_id) + ".zst";
+        const uint64_t inode_id = entry.first;
+        const std::vector<uint8_t>* raw_data = entry.second;
+        const std::string temp_path = temp_dir_ + "temp_" + std::to_string(inode_id) + ".zst";
 
         futures.push_back(thread_pool_.Enqueue(
-            [inode_id, temp_path, cache_entry]() -> FlushTaskResult {
+            [inode_id, temp_path, raw_data]() -> FlushTaskResult {
                 FlushTaskResult result;
                 result.inode_id = inode_id;
-                result.temp_path = temp_path;
 
                 // zstd 压缩
-                ErrorCode ret = CompressionUtils::CompressDataZstd(
-                    cache_entry->raw_data, result.compressed_data);
+                std::vector<uint8_t> compressed_data;
+                ErrorCode ret = CompressionUtils::CompressDataZstd(*raw_data, compressed_data);
                 if (ret != ErrorCode::SUCCESS) {
                     result.code = ret;
                     return result;
                 }
-                result.compressed_size = result.compressed_data.size();
+                result.compressed_size = compressed_data.size();
 
-                // 写入临时压缩文件
-                ret = AsyncWriteAll(temp_path, result.compressed_data);
+                // 写入临时压缩文件（打包的唯一数据源）
+                ret = AsyncWriteAll(temp_path, compressed_data);
                 if (ret != ErrorCode::SUCCESS) {
                     result.code = ret;
                     return result;
@@ -403,28 +397,32 @@ ErrorCode VolumeManager::FlushCache() {
             }));
     }
 
-    // Step 3: 收集结果，更新缓存和 pending 元数据（持锁）
+    // Step 3: 锁外收齐全部结果，避免压缩等待期间占用 state_mutex_
+    struct FlushDone {
+        uint64_t inode_id;
+        uint64_t compressed_size;
+    };
+    std::vector<FlushDone> done;
+    done.reserve(futures.size());
+    for (auto& f : futures) {
+        FlushTaskResult result = f.get();
+        if (result.code != ErrorCode::SUCCESS) {
+            return result.code;
+        }
+        done.push_back({result.inode_id, result.compressed_size});
+    }
+
+    // Step 4: 短暂持锁提交（条目出表、回填 compressed_size、重算 pending_size_）
     {
         std::lock_guard<std::mutex> lock(state_mutex_);
 
-        uint64_t old_cache_bytes = 0;
-        uint64_t new_cache_bytes = 0;
-
-        for (auto& f : futures) {
-            FlushTaskResult result = f.get();
-            if (result.code != ErrorCode::SUCCESS) {
-                return result.code;
-            }
-
-            // 更新缓存条目：保留 compressed_data，释放 raw_data
+        for (const auto& result : done) {
+            // 压缩产物已落盘，内存副本不再保留；
+            // 并发 Flush 时条目可能已被另一路移除，跳过扣减即可。
             auto cache_it = raw_file_cache_.find(result.inode_id);
             if (cache_it != raw_file_cache_.end()) {
-                old_cache_bytes += cache_it->second.raw_data.size();
-                cache_it->second.compressed_data = std::move(result.compressed_data);
-                cache_it->second.is_compressed = true;
-                cache_it->second.raw_data.clear();
-                cache_it->second.raw_data.shrink_to_fit();
-                new_cache_bytes += cache_it->second.compressed_data.size();
+                raw_cache_size_ -= cache_it->second.size();
+                raw_file_cache_.erase(cache_it);
             }
 
             // 更新 pending_files_ 中的 compressed_size
@@ -434,12 +432,6 @@ ErrorCode VolumeManager::FlushCache() {
                     break;
                 }
             }
-
-            // 更新 file_metadata_cache_ 中的 compressed_size
-            auto meta_it = file_metadata_cache_.find({INVALID_VOLUME_ID, result.inode_id});
-            if (meta_it != file_metadata_cache_.end()) {
-                meta_it->second.compressed_size = result.compressed_size;
-            }
         }
 
         // 重算 pending_size_（使用实际的压缩后大小）
@@ -447,9 +439,6 @@ ErrorCode VolumeManager::FlushCache() {
         for (const auto& pending : pending_files_) {
             pending_size_ += pending.compressed_size;
         }
-
-        // 更新缓存大小追踪
-        raw_cache_size_ = raw_cache_size_ - old_cache_bytes + new_cache_bytes;
     }
 
     return ErrorCode::SUCCESS;
@@ -496,7 +485,7 @@ ErrorCode VolumeManager::AddFileToCollect(const std::string& file_path, uint64_t
     {
         std::lock_guard<std::mutex> lock(state_mutex_);
         if (collecting_inode_ids_.count(inode_id) ||
-            file_metadata_cache_.count({INVALID_VOLUME_ID, inode_id})) {
+            pending_inode_ids_.count(inode_id)) {
             return ErrorCode::INVALID_PARAMETER;
         }
         collecting_inode_ids_.insert(inode_id);
@@ -547,11 +536,6 @@ ErrorCode VolumeManager::AddFileToCollect(const std::string& file_path, uint64_t
             metadata.compressed_size = 0;  // 占位，FlushCache 后更新
         }
 
-        RawFileCacheEntry cache_entry;
-        cache_entry.metadata = metadata;
-        cache_entry.raw_data = std::move(original_content);
-        cache_entry.is_compressed = false;
-
         bool need_flush = false;
         {
             std::lock_guard<std::mutex> lock(state_mutex_);
@@ -560,7 +544,7 @@ ErrorCode VolumeManager::AddFileToCollect(const std::string& file_path, uint64_t
             }
             if (!need_flush) {
                 raw_cache_size_ += raw_size;
-                raw_file_cache_[metadata.inode_id] = std::move(cache_entry);
+                raw_file_cache_[metadata.inode_id] = std::move(original_content);
             }
         }
 
@@ -572,7 +556,7 @@ ErrorCode VolumeManager::AddFileToCollect(const std::string& file_path, uint64_t
             {
                 std::lock_guard<std::mutex> lock(state_mutex_);
                 raw_cache_size_ += raw_size;
-                raw_file_cache_[metadata.inode_id] = std::move(cache_entry);
+                raw_file_cache_[metadata.inode_id] = std::move(original_content);
             }
         }
 
@@ -602,7 +586,7 @@ ErrorCode VolumeManager::AddFileToCollect(const std::string& file_path, uint64_t
             std::lock_guard<std::mutex> lock(state_mutex_);
             pending_files_.push_back(metadata);
             pending_size_ += pending_estimate;
-            file_metadata_cache_[{INVALID_VOLUME_ID, metadata.inode_id}] = metadata;
+            pending_inode_ids_.insert(metadata.inode_id);
 
             double threshold = static_cast<double>(pending_size_) / static_cast<double>(volume_size_);
             need_pack_threshold = (threshold >= size_threshold_);
@@ -662,9 +646,7 @@ ErrorCode VolumeManager::AddFileToCollect(const std::string& file_path, uint64_t
             std::lock_guard<std::mutex> lock(state_mutex_);
             pending_files_.push_back(metadata);
             pending_size_ += metadata.compressed_size;
-
-            // 缓存文件元数据（用于后续读取）
-            file_metadata_cache_[{INVALID_VOLUME_ID, metadata.inode_id}] = metadata;
+            pending_inode_ids_.insert(metadata.inode_id);
 
             double threshold = static_cast<double>(pending_size_) / static_cast<double>(volume_size_);
             need_pack_threshold = (threshold >= size_threshold_);
@@ -917,7 +899,7 @@ ErrorCode VolumeManager::AddFilesToCollect(const std::vector<std::string>& file_
         }
         for (uint64_t id : inode_ids) {
             if (collecting_inode_ids_.count(id) ||
-                file_metadata_cache_.count({INVALID_VOLUME_ID, id})) {
+                pending_inode_ids_.count(id)) {
                 return ErrorCode::INVALID_PARAMETER;
             }
         }
@@ -939,7 +921,6 @@ ErrorCode VolumeManager::AddFilesToCollect(const std::vector<std::string>& file_
         std::string full_path;
         FileMetadata metadata;
         std::vector<uint8_t> raw_data;       // 缓存模式使用
-        bool cache_inserted = false;          // 是否已插入缓存
     };
     std::vector<FileTaskEx> tasks_ex;
     tasks_ex.reserve(tasks.size());
@@ -1042,13 +1023,8 @@ ErrorCode VolumeManager::AddFilesToCollect(const std::vector<std::string>& file_
         {
             std::lock_guard<std::mutex> lock(state_mutex_);
             for (auto& task : tasks_ex) {
-                RawFileCacheEntry entry;
-                entry.metadata = task.metadata;
-                entry.raw_data = std::move(task.raw_data);
-                entry.is_compressed = false;
-                raw_cache_size_ += entry.raw_data.size();
-                raw_file_cache_[task.metadata.inode_id] = std::move(entry);
-                task.cache_inserted = true;
+                raw_cache_size_ += task.raw_data.size();
+                raw_file_cache_[task.metadata.inode_id] = std::move(task.raw_data);
             }
         }
     }
@@ -1097,7 +1073,7 @@ ErrorCode VolumeManager::AddFilesToCollect(const std::vector<std::string>& file_
 
             pending_files_.push_back(task.metadata);
             pending_size_ += single_size;
-            file_metadata_cache_[{INVALID_VOLUME_ID, task.metadata.inode_id}] = task.metadata;
+            pending_inode_ids_.insert(task.metadata.inode_id);
         }
 
         double threshold = static_cast<double>(pending_size_) /
@@ -1314,8 +1290,13 @@ ErrorCode VolumeManager::UnmountVolume(uint64_t volume_id) {
 }
 
 ErrorCode VolumeManager::ReadFile(uint64_t volume_id, uint64_t inode_id, std::string& output_path) {
-    // 已打包文件：锁内拷贝字段后在锁外执行 I/O；
-    // 未打包（pending）文件：全程持锁执行（防止与打包流程删临时文件/擦缓存竞争）
+    // 仅服务已打包并挂载的卷。未打包（pending）文件不提供读取：
+    // MDS 保证文件刻入光盘前不会把访问请求路由到光盘节点。
+    if (volume_id == INVALID_VOLUME_ID) {
+        return ErrorCode::INVALID_VOLUME_ID;
+    }
+
+    // 锁内拷贝 I/O 所需字段，实际 I/O 在锁外执行
     uint64_t offset_in_volume;
     uint64_t compressed_size;
     std::string file_name;
@@ -1332,49 +1313,6 @@ ErrorCode VolumeManager::ReadFile(uint64_t volume_id, uint64_t inode_id, std::st
 
         const FileMetadata& file_meta = it->second;
         expected_size = file_meta.file_size;
-
-        // 未打包文件：数据在 raw 缓存（原始/压缩副本）或临时压缩文件中
-        if (volume_id == INVALID_VOLUME_ID) {
-            output_path = temp_dir_ + "file_" + std::to_string(inode_id) + "_" + file_meta.file_name;
-
-            auto cache_it = raw_file_cache_.find(inode_id);
-            if (cache_it != raw_file_cache_.end()) {
-                const RawFileCacheEntry& entry = cache_it->second;
-
-                // 未 FlushCache：原始数据在内存
-                if (!entry.is_compressed) {
-                    if (entry.raw_data.empty() && file_meta.file_size > 0) {
-                        return ErrorCode::IO_ERROR; // 防御：内存副本丢失（理论不可达）
-                    }
-                    return AsyncWriteAll(output_path, entry.raw_data);
-                }
-
-                // 已 FlushCache：压缩数据在内存（空文件 compressed_data 为空但 file_size==0）
-                if (!entry.compressed_data.empty() || file_meta.file_size == 0) {
-                    std::vector<uint8_t> decompressed;
-                    ErrorCode ret = CompressionUtils::DecompressDataZstd(entry.compressed_data, decompressed);
-                    if (ret != ErrorCode::SUCCESS) {
-                        return ret;
-                    }
-                    return AsyncWriteAll(output_path, decompressed);
-                }
-                // 防御：内存压缩副本缺失且 file_size>0，降级到临时文件
-            }
-
-            // 缓存禁用模式或内存副本缺失：读临时压缩文件
-            std::string temp_path = temp_dir_ + "temp_" + std::to_string(inode_id) + ".zst";
-            std::vector<uint8_t> compressed;
-            ErrorCode ret = AsyncReadAll(temp_path, compressed);
-            if (ret != ErrorCode::SUCCESS) {
-                return ErrorCode::IO_ERROR; // 数据源（内存+临时文件）全部缺失
-            }
-            std::vector<uint8_t> decompressed;
-            ret = CompressionUtils::DecompressDataZstd(compressed, decompressed);
-            if (ret != ErrorCode::SUCCESS) {
-                return ret;
-            }
-            return AsyncWriteAll(output_path, decompressed);
-        }
 
         auto volume_it = mounted_volumes_.find(file_meta.volume_id);
         if (volume_it == mounted_volumes_.end()) {

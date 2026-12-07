@@ -120,25 +120,4 @@ struct VolumeInodeKeyHash {
     }
 };
 
-/**
- * @brief 原始文件缓存条目
- *
- * 在缓存模式下，AddFileToCollect 读取文件后不立即压缩，
- * 而是将原始数据暂存于此。FlushCache 时批量压缩所有条目。
- */
-struct RawFileCacheEntry {
-    FileMetadata metadata;               // 文件元数据（compressed_size 在压缩前为 0）
-    std::vector<uint8_t> raw_data;       // 原始未压缩文件内容
-    std::vector<uint8_t> compressed_data; // 压缩后内容（FlushCache 后填充）
-    bool is_compressed;                   // true 表示已压缩，compressed_data 有效
-
-    RawFileCacheEntry()
-        : is_compressed(false) {}
-
-    /// 返回当前占用的内存字节数
-    uint64_t MemoryFootprint() const {
-        return is_compressed ? compressed_data.size() : raw_data.size();
-    }
-};
-
 } // namespace volumemanager

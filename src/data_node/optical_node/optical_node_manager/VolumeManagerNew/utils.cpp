@@ -30,8 +30,7 @@ uint64_t GenerateUniqueId() {
     );
 
     // 生成随机数
-    static std::random_device rd;
-    static std::mt19937_64 gen(rd());
+    thread_local std::mt19937_64 gen(std::random_device{}());
     std::uniform_int_distribution<uint64_t> dist(0, UINT64_MAX);
     uint64_t random_num = dist(gen);
 

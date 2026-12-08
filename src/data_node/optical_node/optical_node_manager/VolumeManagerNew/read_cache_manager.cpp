@@ -1,9 +1,8 @@
 #include "read_cache_manager.h"
 #include "async_file_io.h"
+#include <filesystem>
 
 namespace volumemanager {
-
-ErrorCode CreateDirectories(const std::string& path);
 
 ReadCacheManager::ReadCacheManager()
     : raw_capacity_(256 * 1024 * 1024)
@@ -75,16 +74,25 @@ void ReadCacheManager::Clear() {
     }
 }
 
-bool ReadCacheManager::GetRaw(const VolumeInodeKey& key, std::vector<uint8_t>& data) {
+bool ReadCacheManager::CanCacheRaw(uint64_t size) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return raw_capacity_ && size <= raw_capacity_;
+}
+
+bool ReadCacheManager::GetRaw(const VolumeInodeKey& key, std::vector<uint8_t>& data,
+                              FrameDecodeResult* verified) {
     std::lock_guard<std::mutex> lock(mutex_);
     const bool hit = GetData(key, data, raw_entries_, raw_lru_);
+    if (hit && verified) *verified = raw_entries_.at(key).verified;
     hit ? ++raw_hits_ : ++raw_misses_;
     return hit;
 }
 
-void ReadCacheManager::PutRaw(const VolumeInodeKey& key, const std::vector<uint8_t>& data) {
+void ReadCacheManager::PutRaw(const VolumeInodeKey& key, const std::vector<uint8_t>& data,
+                              const FrameDecodeResult& verified) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (PutData(key, data, raw_capacity_, raw_bytes_, raw_entries_, raw_lru_, raw_evictions_)) {
+        raw_entries_.at(key).verified = verified;
         ++raw_refills_;
     }
 }
@@ -123,19 +131,18 @@ ErrorCode ReadCacheManager::CacheVolumeImage(uint64_t volume_id,
         if (volume_capacity_ == 0) return ErrorCode::SUCCESS;
     }
 
-    std::vector<uint8_t> image_data;
-    ErrorCode ret = AsyncReadAll(source_path, image_data);
-    if (ret != ErrorCode::SUCCESS) return ret;
-
-    if (image_data.size() > volume_capacity_) {
-        return ErrorCode::SUCCESS;
+    std::error_code error;
+    const auto image_size = std::filesystem::file_size(source_path, error);
+    if (error) {
+        return error == std::errc::no_such_file_or_directory ? ErrorCode::FILE_NOT_FOUND : ErrorCode::IO_ERROR;
+    }
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (image_size > volume_capacity_) return ErrorCode::SUCCESS;
     }
 
-    ret = CreateDirectories(cache_dir);
-    if (ret != ErrorCode::SUCCESS) return ret;
-
     const std::string path = BuildVolumeCachePath(cache_dir, volume_id);
-    ret = AsyncWriteAll(path, image_data);
+    ErrorCode ret = CopyFileAtomically(source_path, path, image_size);
     if (ret != ErrorCode::SUCCESS) return ret;
 
     std::vector<std::string> evicted_paths;
@@ -155,7 +162,7 @@ ErrorCode ReadCacheManager::CacheVolumeImage(uint64_t volume_id,
         volume_lru_.push_front(volume_id);
         VolumeEntry entry;
         entry.path = path;
-        entry.size = static_cast<uint64_t>(image_data.size());
+        entry.size = image_size;
         entry.lru_it = volume_lru_.begin();
         volume_bytes_ += entry.size;
         volume_entries_[volume_id] = entry;

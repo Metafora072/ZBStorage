@@ -2,6 +2,7 @@
 
 #include "error_codes.h"
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -15,6 +16,12 @@ namespace volumemanager {
 /// @brief 压缩算法枚举
 enum class CompressionAlgorithm : uint8_t {
     ZSTD = 0,  ///< zstd 压缩
+};
+
+struct FrameDecodeResult {
+    uint64_t compressed_bytes = 0;
+    uint64_t frame_count = 0;
+    uint64_t output_bytes = 0;
 };
 
 /**
@@ -37,14 +44,33 @@ public:
                                        std::vector<uint8_t>& output,
                                        int compression_level = 3);
 
+    // 偏移相对于当前记录。调用方保证读取范围落在记录内。
+    using FrameReader = std::function<ErrorCode(uint64_t, uint8_t*, size_t)>;
+    static ErrorCode FindFrameSize(const FrameReader& read, uint64_t offset,
+                                   uint64_t remaining, uint64_t& length);
+    static ErrorCode DecodeFrameToFile(const FrameReader& read, uint64_t offset, uint64_t length,
+                                       uint64_t output_limit, const std::string& path,
+                                       FrameDecodeResult& result);
+
     /**
-     * @brief zstd 解压数据（自动从帧头提取原始大小）
+     * @brief 解压连续的完整 zstd 帧
      * @param input 输入压缩数据
      * @param output 输出解压数据
      * @return ErrorCode 操作结果
      */
     static ErrorCode DecompressDataZstd(const std::vector<uint8_t>& input,
                                          std::vector<uint8_t>& output);
+
+    // 精确消费输入并校验解压总长。仅成功时发布输出和统计。
+    static ErrorCode DecompressFramesToMemory(const std::vector<uint8_t>& input,
+                                              uint64_t expected_size,
+                                              std::vector<uint8_t>& output,
+                                              FrameDecodeResult& result);
+    static ErrorCode DecompressFramesToFile(const std::string& input_path,
+                                            uint64_t offset, uint64_t compressed_size,
+                                            uint64_t expected_size,
+                                            const std::string& output_path,
+                                            FrameDecodeResult& result);
 
     /**
      * @brief zstd 压缩文件

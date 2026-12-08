@@ -1,4 +1,5 @@
 #include "serializer.h"
+#include "slice_volume_planner.h"
 #include <cstring>
 #include <stdexcept>
 #include <iostream>
@@ -151,7 +152,7 @@ ErrorCode Serializer::ReadString(const std::vector<uint8_t>& input,
     std::memcpy(&length, input.data() + offset, sizeof(uint32_t));
     offset += sizeof(uint32_t);
 
-    if (offset + length > input.size()) {
+    if (length > input.size() - offset) {
         return ErrorCode::SERIALIZATION_ERROR;
     }
 
@@ -164,13 +165,13 @@ ErrorCode Serializer::ReadString(const std::vector<uint8_t>& input,
 
 ErrorCode Serializer::SerializeFileMetadata(const FileMetadata& metadata,
                                               std::vector<uint8_t>& output) {
-    // 固定部分：inode_id(8) + file_size(8) + compressed_size(8) + volume_id(8) +
-    //              offset_in_volume(8) + file_mode(4) + last_modified(8) +
-    //              flags/algorithm(3) + total_file_size(8) + chunk_index/count(8)
-    //              + next_volume_id/next_inode_id(16) = 87字节
-    constexpr uint32_t FIXED_SIZE = FILE_METADATA_FIXED_SIZE;
+    uint32_t bytes;
+    if (metadata.volume_table.size() > MAX_VOLUMES_PER_FILE ||
+        SliceRecordMetadataSize(metadata.file_name.size(), metadata.compressed_file_name.size(),
+                                metadata.volume_table.size(), bytes) != ErrorCode::SUCCESS)
+        return ErrorCode::VOLUME_FULL;
     output.clear();
-    output.reserve(FIXED_SIZE);
+    output.reserve(bytes);
 
     // 写入inode_id（8字节）
     const uint8_t* ptr = reinterpret_cast<const uint8_t*>(&metadata.inode_id);
@@ -211,16 +212,16 @@ ErrorCode Serializer::SerializeFileMetadata(const FileMetadata& metadata,
     output.push_back(static_cast<uint8_t>(metadata.compression_algorithm));
 
     AppendValue(metadata.total_file_size, output);
-    AppendValue(metadata.chunk_index, output);
-    AppendValue(metadata.chunk_count, output);
-    AppendValue(metadata.next_volume_id, output);
-    AppendValue(metadata.next_inode_id, output);
+    AppendValue(metadata.slice_start, output);
+    AppendValue(metadata.slice_end, output);
 
     // 写入file_name（字符串）
     WriteString(metadata.file_name, output);
 
     // 写入compressed_file_name（字符串）
     WriteString(metadata.compressed_file_name, output);
+    AppendValue(static_cast<uint32_t>(metadata.volume_table.size() * sizeof(uint64_t)), output);
+    for (uint64_t id : metadata.volume_table) AppendValue(id, output);
 
     return ErrorCode::SUCCESS;
 }
@@ -229,7 +230,7 @@ ErrorCode Serializer::DeserializeFileMetadata(const std::vector<uint8_t>& input,
                                               FileMetadata& metadata) {
     constexpr uint32_t FIXED_SIZE = FILE_METADATA_FIXED_SIZE;
 
-    if (input.size() < FIXED_SIZE) {
+    if (input.size() < FIXED_SIZE || input.size() > UINT32_MAX) {
         return ErrorCode::SERIALIZATION_ERROR;
     }
 
@@ -284,10 +285,8 @@ ErrorCode Serializer::DeserializeFileMetadata(const std::vector<uint8_t>& input,
     offset += 1;
 
     ReadValue(input, offset, metadata.total_file_size);
-    ReadValue(input, offset, metadata.chunk_index);
-    ReadValue(input, offset, metadata.chunk_count);
-    ReadValue(input, offset, metadata.next_volume_id);
-    ReadValue(input, offset, metadata.next_inode_id);
+    ReadValue(input, offset, metadata.slice_start);
+    ReadValue(input, offset, metadata.slice_end);
 
     // 读取file_name（字符串）
     ErrorCode ret = ReadString(input, offset, metadata.file_name);
@@ -296,7 +295,16 @@ ErrorCode Serializer::DeserializeFileMetadata(const std::vector<uint8_t>& input,
     }
 
     // 读取compressed_file_name（字符串）
-    return ReadString(input, offset, metadata.compressed_file_name);
+    ret = ReadString(input, offset, metadata.compressed_file_name);
+    if (ret != ErrorCode::SUCCESS || input.size() - offset < sizeof(uint32_t))
+        return ErrorCode::SERIALIZATION_ERROR;
+    uint32_t length;
+    ReadValue(input, offset, length);
+    if (length != input.size() - offset || length % sizeof(uint64_t) ||
+        length / sizeof(uint64_t) > MAX_VOLUMES_PER_FILE) return ErrorCode::SERIALIZATION_ERROR;
+    metadata.volume_table.resize(length / sizeof(uint64_t));
+    for (auto& id : metadata.volume_table) ReadValue(input, offset, id);
+    return ErrorCode::SUCCESS;
 }
 
 

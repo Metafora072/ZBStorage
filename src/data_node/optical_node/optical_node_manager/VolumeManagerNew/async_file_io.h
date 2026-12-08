@@ -2,6 +2,8 @@
 
 #include "error_codes.h"
 #include <cstdint>
+#include <cstdio>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -14,6 +16,8 @@
  */
 
 namespace volumemanager {
+
+ErrorCode ReadExactAt(int fd, uint64_t offset, uint8_t* buffer, uint64_t size);
 
 /**
  * @brief 读取整个文件内容到内存
@@ -44,6 +48,17 @@ ErrorCode AsyncReadAt(const std::string& path,
  */
 ErrorCode AsyncWriteAll(const std::string& path, const std::vector<uint8_t>& content);
 
+/// 独占创建并写入；created 表示调用者已拥有该路径，写入失败时由调用者清理。
+ErrorCode WriteNewFile(const std::string& path, const std::vector<uint8_t>& data, bool& created,
+                       ErrorCode collision_error = ErrorCode::IO_ERROR);
+
+/// 独占创建镜像并写入首段。路径冲突返回 INVALID_VOLUME_ID。
+ErrorCode CreateVolumeFile(const std::string& path, const std::vector<uint8_t>& header);
+
+/// 在同目录临时文件中写入，写入和关闭均成功后原子替换目标。
+ErrorCode WriteFileAtomically(const std::string& path,
+                              const std::function<ErrorCode(std::FILE*)>& write_content);
+
 /**
  * @brief 将内存数据写入文件指定偏移
  * @param path 文件路径
@@ -71,6 +86,9 @@ ErrorCode CopyFileAt(const std::string& src_path,
                      const std::string& dst_path,
                      uint64_t dst_offset,
                      uint64_t size);
+
+/// 分块复制 size 字节并原子替换目标文件。
+ErrorCode CopyFileAtomically(const std::string& src_path, const std::string& dst_path, uint64_t size);
 
 /**
  * @brief 将文件数据刷到存储设备

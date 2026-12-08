@@ -41,8 +41,11 @@ public:
                      uint64_t volume_capacity);
     void Clear();
 
-    bool GetRaw(const VolumeInodeKey& key, std::vector<uint8_t>& data);
-    void PutRaw(const VolumeInodeKey& key, const std::vector<uint8_t>& data);
+    bool CanCacheRaw(uint64_t size) const;
+    bool GetRaw(const VolumeInodeKey& key, std::vector<uint8_t>& data,
+                FrameDecodeResult* verified = nullptr);
+    void PutRaw(const VolumeInodeKey& key, const std::vector<uint8_t>& data,
+                const FrameDecodeResult& verified = {});
 
     bool GetCompressed(const VolumeInodeKey& key, std::vector<uint8_t>& data);
     void PutCompressed(const VolumeInodeKey& key, const std::vector<uint8_t>& data);
@@ -58,6 +61,7 @@ public:
 
 private:
     struct DataEntry {
+        FrameDecodeResult verified{};
         std::vector<uint8_t> data;
         std::list<VolumeInodeKey>::iterator lru_it;
     };

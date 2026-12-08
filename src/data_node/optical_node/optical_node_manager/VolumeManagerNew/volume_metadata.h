@@ -5,6 +5,7 @@
 #include <ctime>
 #include <string>
 #include <functional>
+#include <vector>
 
 /**
  * @file volume_metadata.h
@@ -21,7 +22,7 @@ constexpr uint32_t CURRENT_VERSION = 4;
 constexpr uint32_t VOLUME_METADATA_SIZE = 8 + 4 + 8 + 8 + 4 + 4 + 4 + 4 + 8 + 8 + 4;
 // 文件元数据固定部分大小（字节），即两个字符串之前的定长字段
 constexpr uint32_t FILE_METADATA_FIXED_SIZE =
-    8 + 8 + 8 + 8 + 8 + 4 + sizeof(time_t) + 1 + 1 + 1 + 8 + 4 + 4 + 8 + 8;
+    8 + 8 + 8 + 8 + 8 + 4 + sizeof(time_t) + 1 + 1 + 1 + 8 + 4 + 4;
 // 非法卷镜像ID
 constexpr uint64_t INVALID_VOLUME_ID = 0ULL;
 // 非法inode ID
@@ -77,10 +78,9 @@ struct FileMetadata {
     bool is_compressed;              // 是否为压缩文件
     CompressionAlgorithm compression_algorithm;  // 压缩算法
     uint64_t total_file_size;        // 完整逻辑文件大小
-    uint32_t chunk_index;            // 从 0 开始的分片序号
-    uint32_t chunk_count;            // 分片总数
-    uint64_t next_volume_id;         // 下一片所在卷；0 表示最后一片
-    uint64_t next_inode_id;          // 下一片卷内 inode；0 表示最后一片
+    uint32_t slice_start = 0;
+    uint32_t slice_end = 0;          // 排他上界
+    std::vector<uint64_t> volume_table; // 跨卷尾部按文件顺序保存全部卷号
 
     /**
      * @brief 构造函数，初始化默认值
@@ -96,11 +96,7 @@ struct FileMetadata {
         , is_directory(false)
         , is_compressed(false)
         , compression_algorithm(CompressionAlgorithm::ZSTD)
-        , total_file_size(0)
-        , chunk_index(0)
-        , chunk_count(1)
-        , next_volume_id(INVALID_VOLUME_ID)
-        , next_inode_id(INVALID_INODE_ID) {}
+        , total_file_size(0) {}
 };
 
 struct VolumeInodeKey {

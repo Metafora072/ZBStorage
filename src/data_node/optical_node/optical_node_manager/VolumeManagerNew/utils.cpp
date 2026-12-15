@@ -44,15 +44,6 @@ bool FileExists(const std::string& path) {
     return (stat(path.c_str(), &buffer) == 0);
 }
 
-// 工具函数：获取文件大小
-uint64_t GetFileSize(const std::string& path) {
-    struct stat buffer;
-    if (stat(path.c_str(), &buffer) != 0) {
-        return 0;
-    }
-    return static_cast<uint64_t>(buffer.st_size);
-}
-
 // 工具函数：检查是否为目录
 bool IsDirectory(const std::string& path) {
     struct stat buffer;
@@ -60,33 +51,6 @@ bool IsDirectory(const std::string& path) {
         return false;
     }
     return S_ISDIR(buffer.st_mode);
-}
-
-// 工具函数：从完整路径提取文件名
-std::string GetFileName(const std::string& path) {
-    size_t pos = path.find_last_of("/\\");
-    if (pos == std::string::npos) {
-        return path;
-    }
-    return path.substr(pos + 1);
-}
-
-// 工具函数：获取文件权限和类型信息
-uint32_t GetFileMode(const std::string& path) {
-    struct stat buffer;
-    if (stat(path.c_str(), &buffer) != 0) {
-        return 0;
-    }
-    return static_cast<uint32_t>(buffer.st_mode);
-}
-
-// 工具函数：获取文件最后修改时间
-time_t GetFileLastModified(const std::string& path) {
-    struct stat buffer;
-    if (stat(path.c_str(), &buffer) != 0) {
-        return 0;
-    }
-    return buffer.st_mtime;
 }
 
 // 工具函数：创建目录

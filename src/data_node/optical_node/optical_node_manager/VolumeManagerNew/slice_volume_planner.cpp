@@ -3,33 +3,25 @@
 
 namespace volumemanager {
 
-ErrorCode SliceRecordMetadataSize(size_t file_name_bytes, size_t compressed_name_bytes,
-                                  uint32_t table_entries, uint32_t& metadata_size) {
-    if (file_name_bytes > UINT32_MAX || compressed_name_bytes > UINT32_MAX ||
-        table_entries > MAX_VOLUMES_PER_FILE) {
+ErrorCode SliceRecordMetadataSize(size_t global_bytes, size_t table_entries, uint32_t& metadata_size) {
+    if (global_bytes > UINT32_MAX || table_entries > MAX_VOLUMES_PER_FILE)
         return ErrorCode::VOLUME_FULL;
-    }
-
-    const uint64_t size = uint64_t{FILE_METADATA_FIXED_SIZE} + 3 * sizeof(uint32_t) + file_name_bytes +
-                          compressed_name_bytes + uint64_t{table_entries} * sizeof(uint64_t);
+    const uint64_t size = uint64_t{FILE_METADATA_BASE_SIZE} + global_bytes +
+                          table_entries * sizeof(uint64_t);
     if (size > UINT32_MAX) return ErrorCode::VOLUME_FULL;
     metadata_size = static_cast<uint32_t>(size);
     return ErrorCode::SUCCESS;
 }
 
-SliceVolumePlanner::SliceVolumePlanner(uint64_t capacity, std::string_view file_name,
-                                     std::string_view compressed_file_name, uint32_t first_slice,
-                                     uint32_t previous_volumes)
-    : capacity_(capacity), file_name_bytes_(file_name.size()),
-      compressed_name_bytes_(compressed_file_name.size()),
+SliceVolumePlanner::SliceVolumePlanner(uint64_t capacity, size_t global_bytes,
+                                       uint32_t first_slice, uint32_t previous_volumes)
+    : capacity_(capacity), global_bytes_(global_bytes),
       current_{first_slice, first_slice, 0, previous_volumes ? previous_volumes + 1 : 0} {}
 
 bool SliceVolumePlanner::Fits(uint32_t table_entries, uint64_t payload, uint64_t extra) const {
     uint32_t metadata_size;
-    if (SliceRecordMetadataSize(file_name_bytes_, compressed_name_bytes_, table_entries,
-                                metadata_size) != ErrorCode::SUCCESS) {
+    if (SliceRecordMetadataSize(global_bytes_, table_entries, metadata_size) != ErrorCode::SUCCESS)
         return false;
-    }
     const uint64_t data_offset = uint64_t{VOLUME_METADATA_SIZE} + metadata_size;
     if (data_offset > UINT32_MAX || data_offset > capacity_) return false;
     const uint64_t available = capacity_ - data_offset;

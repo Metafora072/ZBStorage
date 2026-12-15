@@ -1,7 +1,9 @@
 // 由 run_volume_manager_new_10g_test.sh 在独立工作目录中分进程调用。
 #include "volume_manager.h"
-
+#include "serializer.h"
 #include <algorithm>
+#include <chrono>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -49,7 +51,7 @@ void Generate(const std::string& scenario, uint64_t capacity, size_t count) {
         writeFile(2, MiB / 2, false);
         writeFile(3, 0, false);
     } else {
-        // 1 MiB 文件较多时，按每 GiB 一个零数据文件为文件名和索引留空间。
+        // 1 MiB 文件较多时，按每 GiB 一个零数据文件为归档元数据和索引留空间。
         const size_t zeroTails = scenario == "small" ? capacity >> 30 : 1;
         for (size_t i = 1; i <= count; ++i) writeFile(i, capacity / count, i > count - zeroTails);
     }
@@ -59,15 +61,33 @@ std::string Image(uint64_t id) {
     return "image-" + std::to_string(id) + ".vimg";
 }
 
+std::string Id(uint64_t volume, uint64_t inode) {
+    return "v" + std::to_string(volume) + "_i" + std::to_string(inode);
+}
+
+// 未定义业务格式，刻意包含 NUL、非 UTF-8 字节和路径分隔符。
+std::string ArchiveBytes(uint64_t inode) {
+    if (inode % 3 == 0) return {};
+    return std::to_string(inode) + "/../not-a-path" + std::string("\0\xff", 2) +
+           std::string(128 + inode % 32, 'x');
+}
+
 // 只替代上层的卷号分配和镜像接管。真正的封卷、落盘和挂载均由模块执行。
 struct Receiver final : IPackReporter {
     uint64_t next = firstVolume;
+    bool reject_next = false;
     ErrorCode RequestVolumeId(uint64_t& id) override {
+        if (reject_next) {
+            reject_next = false;
+            return ErrorCode::IO_ERROR;
+        }
         id = next++;
         return ErrorCode::SUCCESS;
     }
     ErrorCode OnPackFinished(const PackReport& report) override {
         if (report.result != ErrorCode::SUCCESS) return report.result;
+        for (const auto& m : report.fragments)
+            Require(m.global_metadata == ArchiveBytes(m.inode_id), "wrong opaque bytes in report");
         fs::rename(report.volume_path, Image(report.volume_id));
         return ErrorCode::SUCCESS;
     }
@@ -87,17 +107,17 @@ void Verify(const std::string& path, const std::string& original, uint64_t inode
     PreparedFile file;
     Check(file.Open(path), "open prepared file");
     const auto bytes = fs::file_size(original);
-    const auto task = "task_" + std::to_string(file.task_id());
+    const auto task = Id(volume, inode);
+    Require(file.volume_id() == volume && file.inode_id() == inode, "wrong volume/inode");
     Require(file.total_file_size() == bytes && file.slices().size() == expected_frames,
             "prepared file size or frame count mismatch");
     if (expected_frames == 1) {
         Require(fs::is_regular_file(path) && fs::path(path).filename() == task + ".raw" &&
                     !fs::exists(fs::path(path).parent_path() / task), "expected standalone raw file");
-        Require(file.volume_id() == 0 && file.inode_id() == 0 && file.file_name().empty() &&
+        Require(!file.task_id() && file.slices()[0].volume_id == volume &&
                     file.slices()[0].size == bytes && !file.slices()[0].offset, "unexpected raw metadata");
     } else {
-        Require(file.file_name() == fs::path(original).filename() && file.volume_id() == volume &&
-                    file.inode_id() == inode && fs::path(path).filename() == task, "manifest identity mismatch");
+        Require(file.task_id() && fs::path(path).filename() == task, "manifest identity mismatch");
         size_t entries = 0;
         for (const auto& item : fs::directory_iterator(path)) {
             Require(item.is_regular_file(), "unexpected directory entry");
@@ -133,6 +153,81 @@ void Verify(const std::string& path, const std::string& original, uint64_t inode
     }
 }
 
+void CheckMetadata() {
+    static_assert(VOLUME_METADATA_SIZE == 64 && FILE_METADATA_BASE_SIZE == 67);
+    FileMetadata original, decoded;
+    std::vector<uint8_t> record;
+    Check(Serializer::SerializeFileMetadata(original, record), "empty record");
+    Require(record.size() == 67, "wrong empty record cost");
+    original.global_metadata = ArchiveBytes(5) + std::string(65536, '\0');
+    original.volume_table = {firstVolume, firstVolume + 1};
+    Check(Serializer::SerializeFileMetadata(original, record), "binary record");
+    Require(record.size() == 67 + original.global_metadata.size() + 16, "wrong record cost");
+    Check(Serializer::DeserializeFileMetadata(record, decoded), "parse binary record");
+    Require(decoded.global_metadata == original.global_metadata && decoded.volume_table == original.volume_table,
+            "opaque record mismatch");
+    record.pop_back();
+    Require(Serializer::DeserializeFileMetadata(record, decoded) == ErrorCode::SERIALIZATION_ERROR,
+            "truncated volume table accepted");
+    const uint32_t bad = UINT32_MAX;
+    std::memcpy(record.data() + FILE_METADATA_FIXED_SIZE, &bad, sizeof(bad));
+    Require(Serializer::DeserializeFileMetadata(record, decoded) == ErrorCode::SERIALIZATION_ERROR,
+            "oversize payload accepted");
+    uint32_t size;
+    Require(SliceRecordMetadataSize(UINT32_MAX, 0, size) == ErrorCode::VOLUME_FULL,
+            "record size wrapped");
+    SliceVolumeRange tail;
+    SliceVolumePlanner exact(64 + 67 + 7, 7), overflow(64 + 67 + 7, 8);
+    Check(exact.Finish(tail), "exact metadata fit");
+    Require(overflow.Finish(tail) == ErrorCode::VOLUME_FULL, "planner ignored opaque bytes");
+
+    // 首次取号失败后，要求同一批文件及其归档字节能够完整重试。
+    Receiver failure;
+    failure.reject_next = true;
+    VolumeManager vm(MiB);
+    vm.temp_dir_ = "tmp/";
+    Check(vm.SetBasePath("input"), "metadata input");
+    Check(vm.SetReadDir("read"), "metadata output");
+    std::ofstream("input/opaque source", std::ios::binary) << "payload";
+    Require(vm.AddFileToCollect("opaque source", 5, std::string(MiB, 'a')) == ErrorCode::VOLUME_FULL,
+            "oversize record admitted");
+    vm.SetPackReporter(&failure);
+    Check(vm.AddFileToCollect("opaque source", 5, original.global_metadata), "single metadata");
+    Check(vm.FlushCache(), "stage metadata");
+    Require(fs::is_regular_file("tmp/v0_i5.zst"), "wrong unbound path");
+    const auto pending = vm.GetPoolBytes();
+    Require(vm.ForceSeal() == ErrorCode::IO_ERROR && vm.GetInflightCount() == 0 &&
+            vm.GetPoolBytes() == pending && vm.GetReservedImageBytes() == 0, "bind rollback lost entry");
+    vm.SetPackReporter(nullptr);
+    Check(vm.ForceSeal(), "retry metadata");
+    const auto id = vm.GetMountedVolumeIds().at(0);
+    const auto image = vm.mounted_volume_paths_.at(id);
+    Require(vm.mounted_volumes_.at(id).version == 4 && fs::file_size(image) == pending + 64,
+            "image version or size mismatch");
+    Check(vm.GetFileMetadata(id, 5, decoded), "immediate lookup");
+    Require(decoded.global_metadata == original.global_metadata, "lost metadata on bind failure");
+    Check(vm.UnmountVolume(id), "unmount metadata");
+    Check(vm.MountVolume(image), "remount metadata");
+    Check(vm.GetFileMetadata(id, 5, decoded), "remounted lookup");
+    Require(decoded.global_metadata == original.global_metadata, "remount changed opaque bytes");
+    std::string output;
+    Check(vm.ReadAllInodesAndDirectories(id, output), "export index");
+    std::ifstream text(output);
+    const std::string summary{std::istreambuf_iterator<char>(text), {}};
+    Require(summary.find("not-a-path") == std::string::npos && summary.find("opaque source") == std::string::npos,
+            "archive bytes or path leaked into text export");
+    Check(vm.ReadFile(id, 5, output), "opaque data restore");
+    Verify(output, "input/opaque source", 5, id, 1);
+    fs::remove(output);
+    Check(vm.UnmountVolume(id), "unmount before corruption");
+    std::fstream corrupt(image, std::ios::in | std::ios::out | std::ios::binary);
+    corrupt.seekp(64 + FILE_METADATA_FIXED_SIZE);
+    corrupt.write(reinterpret_cast<const char*>(&bad), sizeof(bad));
+    corrupt.close();
+    Require(vm.MountVolume(image) == ErrorCode::INVALID_VOLUME_FORMAT && !vm.GetMountedVolumeCount(),
+            "mount accepted out-of-bounds opaque field");
+}
+
 // 用小样本覆盖写缓存边界、后续分组出错时的回滚和同一组 inode 重试。
 void CheckCache() {
     VolumeManager vm(32 * MiB);
@@ -151,7 +246,7 @@ void CheckCache() {
     // 第三个文件恰好越界一个字节。预先占用其暂存路径，验证前一组不会留在池里。
     const std::vector<std::string> names{"block", "block", "byte"};
     const std::vector<uint64_t> ids{4, 5, 6};
-    const auto collision = vm.temp_dir_ + "temp_6.zst";
+    const auto collision = vm.temp_dir_ + "v0_i6.zst";
     std::ofstream(collision) << 'x';
     Require(vm.AddFilesToCollect(names, ids) == ErrorCode::IO_ERROR, "missing staging error");
     Require(vm.GetCacheFileCount() == 0 && vm.GetTempBytes() == 0 && vm.GetPoolBytes() == 0,
@@ -190,20 +285,24 @@ void CheckSlices() {
     std::ofstream("input/" + name, std::ios::binary) << bytes;
     std::ofstream("input/empty", std::ios::binary);
     std::ofstream("input/single", std::ios::binary) << "single frame";
-    Check(vm.AddFilesToCollect({name, "empty", "single"}, {1, 2, 3}), "add slices");
+    Check(vm.AddFilesToCollect({{name, 1, ArchiveBytes(1)}, {"empty", 2, ArchiveBytes(2)},
+                                {"single", 3, {}}}), "add slices");
     Check(vm.ForceSeal(), "seal slices");
     const auto id = vm.GetMountedVolumeIds().at(0);
     FileReadTask task(10001);
     std::string path;
     Check(vm.ReadFile(id, 1, path, task), "default read directory");
-    Require(path == "tmp/read/task_10001", "default directory");
+    Require(path == "tmp/read/" + Id(id, 1), "default directory");
     Verify(path, "input/" + name, 1, id, 4);
     std::string other;
-    FileReadTask duplicate(10001);
-    Require(vm.ReadFile(id, 2, other, duplicate) == ErrorCode::INVALID_PARAMETER && other.empty(),
-            "existing task replaced");
-    Require(vm.ReadFile(id, 3, other, duplicate) == ErrorCode::INVALID_PARAMETER && other.empty(),
-            "single-frame file reused a directory task ID");
+    FileReadTask duplicate(10002);
+    Require(vm.ReadFile(id, 1, other, duplicate) == ErrorCode::INVALID_PARAMETER && other.empty(),
+            "existing directory replaced");
+    FileReadTask different(10001);
+    Check(vm.ReadFile(id, 2, other, different), "task ID must not collide across inodes");
+    Verify(other, "input/empty", 2, id, 0);
+    fs::remove_all(other);
+    other.clear();
 
     PreparedFile file;
     Check(file.Open(path), "open sliced task");
@@ -219,9 +318,8 @@ void CheckSlices() {
     fs::remove_all(path);
 
     Check(vm.ReadFile(id, 3, path, task), "single frame with explicit ID");
-    Require(path == "tmp/read/task_10001.raw", "single frame path");
-    Require(vm.ReadFile(id, 3, other, duplicate) == ErrorCode::INVALID_PARAMETER &&
-                vm.ReadFile(id, 1, other, duplicate) == ErrorCode::INVALID_PARAMETER && other.empty(),
+    Require(path == "tmp/read/" + Id(id, 3) + ".raw", "single frame path");
+    Require(vm.ReadFile(id, 3, other, duplicate) == ErrorCode::INVALID_PARAMETER && other.empty(),
             "existing raw task replaced");
     Verify(path, "input/single", 3, id, 1);
     Check(file.Open(path), "reopen single frame");
@@ -234,11 +332,14 @@ void CheckSlices() {
     Verify(path, "input/empty", 2, id, 0);
     fs::remove_all(path);
     Check(vm.ReadFile(id, 1, path), "restore sliced file");
-    Check(vm.ReadFile(id, 1, other), "restore sliced file again");
-    Require(path != other, "automatic task ID reused");
+    Require(vm.ReadFile(id, 1, other) == ErrorCode::INVALID_PARAMETER && other.empty(),
+            "implicit task replaced published data");
     Verify(path, "input/" + name, 1, id, 4);
-    Verify(other, "input/" + name, 1, id, 4);
-    fs::remove_all(other);
+    std::ifstream manifest(path + "/manifest", std::ios::binary);
+    std::string header;
+    std::getline(manifest, header);
+    Require(header.find("ZB_SLICES 2 ") == 0 && header.find(name) == std::string::npos &&
+            header.find("not-a-path") == std::string::npos, "names or global payload in manifest");
     std::ofstream(path + "/manifest", std::ios::app) << "extra";
     Require(file.Open(path) == ErrorCode::INVALID_VOLUME_FORMAT, "malformed manifest accepted");
     fs::remove_all(path);
@@ -247,6 +348,8 @@ void CheckSlices() {
     Check(vm.GetFileMetadata(id, 1, meta), "lookup record");
     FileMetadata single;
     Check(vm.GetFileMetadata(id, 3, single), "lookup single frame");
+    Require(meta.global_metadata == ArchiveBytes(1) && single.global_metadata.empty(),
+            "freshly sealed metadata mismatch");
     std::fstream image(vm.mounted_volume_paths_.at(id), std::ios::binary | std::ios::in | std::ios::out);
     image.seekp(meta.offset_in_volume);
     image.put(0);
@@ -275,21 +378,31 @@ void CheckSingleFrameTail() {
     std::vector<uint64_t> bytes(2 * MiB / sizeof(uint64_t));
     std::generate(bytes.begin(), bytes.end(), [&] { return rng(); });
     std::ofstream("input/pair", std::ios::binary).write(reinterpret_cast<const char*>(bytes.data()), 2 * MiB);
-    Check(vm.AddFileToCollect("pair", 9), "pack two frames");
+    receiver.reject_next = true;
+    Require(vm.AddFileToCollect("pair", 8, ArchiveBytes(8)) == ErrorCode::IO_ERROR &&
+            fs::exists("tmp/v0_i8_s0.zst"), "interrupted front not retained");
+    Require(vm.AddFileToCollect("pair", 8, "changed") == ErrorCode::INVALID_PARAMETER,
+            "accepted changed metadata on retry");
+    const auto mtime = fs::last_write_time("input/pair");
+    fs::last_write_time("input/pair", mtime + std::chrono::seconds(1));
+    Require(vm.AddFileToCollect("pair", 8, ArchiveBytes(8)) == ErrorCode::INVALID_PARAMETER,
+            "accepted changed source on retry");
+    fs::last_write_time("input/pair", mtime);
+    Check(vm.AddFileToCollect("pair", 8, ArchiveBytes(8)), "resume interrupted front");
     Check(vm.ForceSeal(), "seal two volumes");
     const auto tail = firstVolume + 1;
     Check(vm.MountVolume(Image(tail)), "mount one-frame tail");
     FileReadTask task(10002);
     std::string path;
-    Require(vm.ReadFile(tail, 9, path, task) == ErrorCode::VOLUME_NOT_FOUND && path.empty() &&
-                !fs::exists("read/task_10002.raw"), "tail published as single frame");
+    Require(vm.ReadFile(tail, 8, path, task) == ErrorCode::VOLUME_NOT_FOUND && path.empty() &&
+                !fs::exists("read/" + Id(tail, 8) + ".raw"), "tail published as single frame");
     // 前一轮解压完成的帧随任务保存，补齐前卷时尾卷已被移除。
     Check(vm.ReleaseVolumeImage(tail), "release decoded tail");
     Check(vm.MountVolume(Image(firstVolume)), "mount one-frame front");
-    Check(vm.ReadFile(tail, 9, path, task), "resume two-frame task");
-    Require(path == "read/task_10002", "wrong two-frame path");
+    Check(vm.ReadFile(tail, 8, path, task), "resume two-frame task");
+    Require(path == "read/" + Id(tail, 8), "wrong two-frame path");
     Check(vm.ReleaseVolumeImage(firstVolume), "release front");
-    Verify(path, "input/pair", 9, tail, 2);
+    Verify(path, "input/pair", 8, tail, 2);
     fs::remove_all(path);
 }
 
@@ -298,13 +411,10 @@ void Pack(VolumeManager& vm, const std::string& scenario, size_t count) {
     const size_t batch = scenario == "chunked" ? 8 : count;
     uint64_t maxCached = 0;
     for (size_t start = 1; start <= count; start += batch) {
-        std::vector<std::string> names;
-        std::vector<uint64_t> inodes;
-        for (size_t i = start; i < start + batch && i <= count; ++i) {
-            names.push_back(std::to_string(i));
-            inodes.push_back(i);
-        }
-        Check(vm.AddFilesToCollect(names, inodes), "AddFilesToCollect");
+        std::vector<CollectFileInfo> files;
+        for (size_t i = start; i < start + batch && i <= count; ++i)
+            files.push_back({std::to_string(i), i, ArchiveBytes(i)});
+        Check(vm.AddFilesToCollect(std::move(files)), "AddFilesToCollect");
         maxCached = std::max(maxCached, vm.GetCacheSize());
     }
     std::cout << "max_cache_after_add_bytes=" << maxCached << std::endl;
@@ -331,17 +441,21 @@ void Restore(VolumeManager& vm, bool cross, size_t count) {
         {
             FileReadTask abandoned(10001);
             Require(vm.ReadFile(tail, 1, output, abandoned) == ErrorCode::VOLUME_NOT_FOUND &&
-                        !fs::is_empty("read") && !fs::exists("read/task_10001"), "expected private slices");
+                        !fs::is_empty("read") && !fs::exists("read/" + Id(tail, 1)), "expected private slices");
         }
         Require(fs::is_empty("read"), "abandoned task leaked slices");
         Require(vm.ReadFile(tail, 1, output, task) == ErrorCode::VOLUME_NOT_FOUND && output.empty(),
                 "missing volume did not defer publication");
-        Require(!fs::exists("read/task_10001"), "partial manifest visible");
+        Require(!fs::exists("read/" + Id(tail, 1)), "partial manifest visible");
+        FileReadTask duplicate(20001);
+        Require(vm.ReadFile(tail, 1, output, duplicate) == ErrorCode::INVALID_PARAMETER && output.empty(),
+                "second reader replaced unfinished task");
         Check(vm.MountVolume(Image(firstVolume)), "MountVolume(front)");
         FileMetadata front, last;
         Check(vm.GetFileMetadata(firstVolume, 1, front), "GetFileMetadata(front)");
         Check(vm.GetFileMetadata(tail, 1, last), "GetFileMetadata(tail)");
-        Require(front.slice_start == 0 && front.slice_end == last.slice_start &&
+        Require(front.global_metadata == ArchiveBytes(1) && last.global_metadata == front.global_metadata &&
+                    front.slice_start == 0 && front.slice_end == last.slice_start &&
                     front.volume_table.empty() && last.volume_table == std::vector<uint64_t>{firstVolume, tail} &&
                     front.file_size + last.file_size == last.total_file_size,
                 "invalid cross-volume slice ranges or volume table");
@@ -353,12 +467,12 @@ void Restore(VolumeManager& vm, bool cross, size_t count) {
         const auto name = std::to_string(i);
         FileMetadata meta;
         Check(vm.GetFileMetadata(tail, i, meta), "GetFileMetadata " + name);
-        Require(meta.file_name == name && meta.total_file_size == fs::file_size("input/" + name),
+        Require(meta.global_metadata == ArchiveBytes(i) && meta.total_file_size == fs::file_size("input/" + name),
                 "metadata mismatch for " + name);
         if (meta.file_size) maxOffset = std::max(maxOffset, meta.offset_in_volume);
         FileReadTask next(10000 + i);
         Check(vm.ReadFile(tail, i, output, i == 1 ? task : next), "ReadFile " + name);
-        Require(output == "read/task_" + std::to_string(10000 + i) +
+        Require(output == "read/" + Id(tail, i) +
                     (meta.slice_end == 1 ? ".raw" : ""), "wrong task path");
     }
     if (!cross) {
@@ -376,6 +490,11 @@ void Restore(VolumeManager& vm, bool cross, size_t count) {
 } // namespace
 
 int main(int argc, char** argv) try {
+    if (argc == 2 && std::string(argv[1]) == "metadata") {
+        CheckMetadata();
+        std::cout << "PASS metadata\n";
+        return 0;
+    }
     if (argc == 2 && std::string(argv[1]) == "cache") {
         CheckCache();
         return 0;
@@ -420,8 +539,9 @@ int main(int argc, char** argv) try {
         for (size_t i = 1; i <= count; ++i) {
             const auto n = (cross || scenario == "mixed")
                 ? (i == 1 ? fullFrames + (cross ? 1u : 0u) : (i == 2 ? 1u : 0u)) : 1u;
-            Verify("read/task_" + std::to_string(10000 + i) + (n == 1 ? ".raw" : ""), "input/" + std::to_string(i),
-                   i, cross ? firstVolume + 1 : firstVolume, n);
+            const auto tail = cross ? firstVolume + 1 : firstVolume;
+            Verify("read/" + Id(tail, i) + (n == 1 ? ".raw" : ""), "input/" + std::to_string(i),
+                   i, tail, n);
         }
         std::cout << "PASS " << scenario << " verified_files=" << count << "\n";
     } else {

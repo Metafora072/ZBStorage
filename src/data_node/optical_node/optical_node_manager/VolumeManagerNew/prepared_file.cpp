@@ -6,10 +6,8 @@
 #include <filesystem>
 #include <fcntl.h>
 #include <fstream>
-#include <iomanip>
 #include <locale>
 #include <memory>
-#include <string_view>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -18,7 +16,7 @@ uint64_t GenerateUniqueId();
 
 namespace {
 constexpr const char* kMagic = "ZB_SLICES";
-constexpr unsigned kVersion = 1;
+constexpr unsigned kVersion = 2;
 
 std::string SliceName(uint32_t index) {
     return "slice_" + std::to_string(index) + ".raw";
@@ -37,16 +35,17 @@ SliceOutput::~SliceOutput() {
     if (!staging_.empty()) std::filesystem::remove_all(staging_, ec);
 }
 
-ErrorCode SliceOutput::Open(const std::string& root, uint64_t task_id, bool single_frame) {
+ErrorCode SliceOutput::Open(const std::string& root, uint64_t task_id, const FileRecord& entry) {
     std::filesystem::create_directories(root);
+    const bool single_frame = entry.slice_end == 1;
     task_id_ = task_id;
-    while (!task_id_) task_id_ = GenerateUniqueId();
+    while (!single_frame && !task_id_) task_id_ = GenerateUniqueId();
     const std::filesystem::path parent(root);
-    const auto id = std::to_string(task_id_);
-    const auto directory = (parent / ("task_" + id)).string();
+    const auto id = FileIdName(entry.volume_id, entry.inode_id);
+    const auto directory = (parent / id).string();
     const auto raw = directory + ".raw";
     destination_ = single_frame ? raw : directory;
-    // 两种输出独占同一个暂存名，避免并发复用任务号时同时发布文件和目录。
+    // 两种输出独占同一个暂存名，不同任务不可覆盖同一份在途或已发布数据。
     auto staged = (parent / (".vm-restore-" + id)).string();
     if (single_frame) {
         const int fd = ::open(staged.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
@@ -79,7 +78,13 @@ ErrorCode SliceOutput::WriteFrame(uint32_t index, const std::function<ErrorCode(
         if (index != 0) return ErrorCode::INVALID_VOLUME_FORMAT;
         return write(single_file_.get());
     }
-    return WriteFileAtomically(FramePath(index), write);
+    // 外层目录在全部校验完成后统一发布，未完成的帧不会暴露给调用方。
+    std::unique_ptr<std::FILE, decltype(&std::fclose)> file(
+        std::fopen(FramePath(index).c_str(), "wbxe"), std::fclose);
+    if (!file) return ErrorCode::IO_ERROR;
+    const auto ret = write(file.get());
+    if (ret != ErrorCode::SUCCESS) return ret;
+    return std::fclose(file.release()) == 0 ? ErrorCode::SUCCESS : ErrorCode::IO_ERROR;
 }
 
 ErrorCode SliceOutput::Accept(uint64_t volume, uint32_t index, uint64_t bytes) {
@@ -88,7 +93,7 @@ ErrorCode SliceOutput::Accept(uint64_t volume, uint32_t index, uint64_t bytes) {
     return ErrorCode::SUCCESS;
 }
 
-ErrorCode SliceOutput::Publish(const FileMetadata& entry, std::string& output) {
+ErrorCode SliceOutput::Publish(const FileRecord& entry, std::string& output) {
     if (slices_.size() != entry.slice_end) return ErrorCode::INVALID_VOLUME_FORMAT;
     if (single_file_) {
         if (slices_.size() != 1 || slices_.begin()->first != 0 ||
@@ -106,13 +111,12 @@ ErrorCode SliceOutput::Publish(const FileMetadata& entry, std::string& output) {
     return ErrorCode::SUCCESS;
 }
 
-ErrorCode SliceOutput::WriteManifest(const FileMetadata& entry) const {
+ErrorCode SliceOutput::WriteManifest(const FileRecord& entry) const {
     std::ofstream manifest(staging_ + "/manifest", std::ios::binary);
     if (!manifest) return ErrorCode::IO_ERROR;
     manifest.imbue(std::locale::classic());
     manifest << kMagic << ' ' << kVersion << ' ' << task_id_ << ' ' << entry.volume_id
-             << ' ' << entry.inode_id << ' ' << entry.total_file_size << ' ' << slices_.size()
-             << ' ' << std::quoted(entry.file_name) << '\n';
+             << ' ' << entry.inode_id << ' ' << entry.total_file_size << ' ' << slices_.size() << '\n';
     uint64_t offset = 0;
     uint32_t next = 0;
     for (const auto& [index, slice] : slices_) {
@@ -136,19 +140,21 @@ ErrorCode PreparedFile::Open(const std::string& path) try {
         return errno == ENOENT ? ErrorCode::FILE_NOT_FOUND : ErrorCode::IO_ERROR;
     PreparedFile file;
     file.path_ = path;
+    const auto name = std::filesystem::path(path).filename().string();
     if (S_ISREG(st.st_mode)) {
-        const auto name = std::filesystem::path(path).filename().string();
-        constexpr std::string_view prefix = "task_", suffix = ".raw";
-        if (st.st_size <= 0 || name.size() <= prefix.size() + suffix.size() ||
-            name.compare(0, prefix.size(), prefix) || name.compare(name.size() - suffix.size(), suffix.size(), suffix))
+        const auto split = name.find("_i");
+        if (st.st_size <= 0 || split == std::string::npos || split <= 1 || name.size() <= split + 6)
             return ErrorCode::INVALID_VOLUME_FORMAT;
-        const auto end = name.data() + name.size() - suffix.size();
-        const auto parsed = std::from_chars(name.data() + prefix.size(), end, file.task_id_);
-        if (parsed.ec != std::errc{} || parsed.ptr != end || !file.task_id_)
+        const auto mid = name.data() + split;
+        const auto end = name.data() + name.size() - 4;
+        const auto volume = std::from_chars(name.data() + 1, mid, file.volume_id_);
+        const auto inode = std::from_chars(mid + 2, end, file.inode_id_);
+        if (volume.ec != std::errc{} || inode.ec != std::errc{} || !file.volume_id_ || !file.inode_id_ ||
+            name != FileIdName(file.volume_id_, file.inode_id_) + ".raw")
             return ErrorCode::INVALID_VOLUME_FORMAT;
         file.single_file_ = true;
         file.total_file_size_ = static_cast<uint64_t>(st.st_size);
-        file.slices_.push_back({0, 0, file.total_file_size_});
+        file.slices_.push_back({file.volume_id_, 0, file.total_file_size_});
         *this = std::move(file);
         return ErrorCode::SUCCESS;
     }
@@ -160,9 +166,9 @@ ErrorCode PreparedFile::Open(const std::string& path) try {
     unsigned version;
     uint32_t count;
     if (!(manifest >> magic >> version >> file.task_id_ >> file.volume_id_ >> file.inode_id_
-                   >> file.total_file_size_ >> count >> std::quoted(file.file_name_)) ||
+                   >> file.total_file_size_ >> count) ||
         magic != kMagic || version != kVersion || !file.task_id_ || !file.volume_id_ || !file.inode_id_ ||
-        file.file_name_.find('/') != std::string::npos || file.file_name_.find('\0') != std::string::npos)
+        count == 1 || name != FileIdName(file.volume_id_, file.inode_id_))
         return ErrorCode::INVALID_VOLUME_FORMAT;
 
     uint64_t offset = 0;

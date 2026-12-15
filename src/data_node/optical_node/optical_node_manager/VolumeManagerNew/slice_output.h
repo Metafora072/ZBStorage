@@ -17,14 +17,14 @@ public:
     SliceOutput(const SliceOutput&) = delete;
     SliceOutput& operator=(const SliceOutput&) = delete;
 
-    ErrorCode Open(const std::string& root, uint64_t task_id, bool single_frame);
+    ErrorCode Open(const std::string& root, uint64_t task_id, const FileRecord& entry);
     ErrorCode WriteFrame(uint32_t index, const std::function<ErrorCode(std::FILE*)>& write) const;
     ErrorCode Accept(uint64_t volume, uint32_t index, uint64_t bytes);
-    ErrorCode Publish(const FileMetadata& entry, std::string& output);
+    ErrorCode Publish(const FileRecord& entry, std::string& output);
 
 private:
     std::string FramePath(uint32_t index) const;
-    ErrorCode WriteManifest(const FileMetadata& entry) const;
+    ErrorCode WriteManifest(const FileRecord& entry) const;
 
     uint64_t task_id_ = 0;
     std::string staging_, destination_;

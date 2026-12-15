@@ -38,8 +38,8 @@ class VolumeManager::SliceSession {
 public:
     SliceSession(VolumeManager& manager, const std::string& path, const FileMetadata& meta,
                  SlicedFile* file = nullptr)
-        : vm(manager), source(path), metadata(meta), progress(file), planner(vm.volume_size_, meta.file_name,
-          meta.compressed_file_name, file ? file->next_slice : 0,
+        : vm(manager), source(path), metadata(meta), progress(file), planner(vm.volume_size_,
+          meta.global_metadata.size(), file ? file->next_slice : 0,
           file ? static_cast<uint32_t>(file->front_ids.size()) : 0), bound(ZSTD_compressBound(vm.slices_.slice_bytes)) {}
     ~SliceSession();
     bool deferred = false;
@@ -127,7 +127,7 @@ void VolumeManager::SliceSession::Dispatch(uint32_t index, uint64_t offset, uint
     auto& slot = window.emplace_back();
     slot.index = index;
     slot.raw_size = length;
-    slot.path = vm.temp_dir_ + "temp_" + std::to_string(metadata.inode_id) +
+    slot.path = vm.temp_dir_ + FileIdName(INVALID_VOLUME_ID, metadata.inode_id) +
                 "_s" + std::to_string(index) + ".zst";
     slot.worker = vm.thread_pool_.Enqueue([this, &slot, offset, length] {
         ErrorCode ret;
@@ -184,8 +184,7 @@ void VolumeManager::SliceSession::ReturnFlightLocked(Slot& slot) {
 
 ErrorCode VolumeManager::SliceSession::Describe(const SliceVolumeRange& range) {
     uint32_t bytes;
-    const auto ret = SliceRecordMetadataSize(metadata.file_name.size(),
-        metadata.compressed_file_name.size(), range.table_entries, bytes);
+    const auto ret = SliceRecordMetadataSize(metadata.global_metadata.size(), range.table_entries, bytes);
     if (ret != ErrorCode::SUCCESS) return ret;
     candidate.range = range;
     candidate.cost = range.compressed_size + bytes;
@@ -280,7 +279,7 @@ ErrorCode VolumeManager::SliceSession::Run(const SliceFrontConsumer& seal, Stage
     if (stat(source.c_str(), &st) != 0)
         return errno == ENOENT ? ErrorCode::FILE_NOT_FOUND : ErrorCode::IO_ERROR;
     if (!S_ISREG(st.st_mode) || static_cast<uint64_t>(st.st_size) != metadata.file_size ||
-        (progress && st.st_mtime != metadata.last_modified))
+        (progress && !progress->MatchesSource(st.st_mtim)))
         return ErrorCode::INVALID_PARAMETER;
     vm.RetryResidualCleanup();
     {

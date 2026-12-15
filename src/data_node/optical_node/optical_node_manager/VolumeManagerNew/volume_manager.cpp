@@ -3,6 +3,9 @@
 #include "serializer.h"
 #include "compression_utils.h"
 #include <sys/stat.h>
+#include <cerrno>
+#include <cstdio>
+#include <fcntl.h>
 #include <unistd.h>
 #include <fstream>
 #include <future>
@@ -20,12 +23,7 @@ namespace volumemanager {
 // 工具函数声明
 uint64_t GenerateUniqueId();
 bool FileExists(const std::string& path);
-uint64_t GetFileSize(const std::string& path);
 uint64_t GetFreeBytes(const std::string& path);
-bool IsDirectory(const std::string& path);
-std::string GetFileName(const std::string& path);
-uint32_t GetFileMode(const std::string& path);
-time_t GetFileLastModified(const std::string& path);
 ErrorCode CreateDirectories(const std::string& path);
 
 namespace {
@@ -35,9 +33,8 @@ uint64_t AddBytes(uint64_t a, uint64_t b) {
 
 uint64_t RecordBytes(const FileMetadata& metadata) {
     uint32_t size;
-    if (metadata.volume_table.size() > MAX_VOLUMES_PER_FILE ||
-        SliceRecordMetadataSize(metadata.file_name.size(), metadata.compressed_file_name.size(),
-                                metadata.volume_table.size(), size) != ErrorCode::SUCCESS)
+    if (SliceRecordMetadataSize(metadata.global_metadata.size(), metadata.volume_table.size(),
+                                size) != ErrorCode::SUCCESS)
         return UINT64_MAX;
     return size;
 }
@@ -46,7 +43,7 @@ bool FitsBudget(uint64_t budget, uint64_t used, uint64_t extra) {
     return used <= budget && extra <= budget - used;
 }
 
-bool ValidSliceRecord(const FileMetadata& m, const VolumeMetadata& volume) {
+bool ValidSliceRecord(const FileRecord& m, const VolumeMetadata& volume) {
     if (!m.inode_id || m.volume_id != volume.volume_id || m.file_size > m.total_file_size ||
         m.compression_algorithm != CompressionAlgorithm::ZSTD ||
         m.offset_in_volume < volume.user_data_offset ||
@@ -123,10 +120,10 @@ VolumeManager::VolumeManager(uint64_t volume_size, uint64_t pack_factor, SliceOp
 
     temp_budget_ = volume_size_ > UINT64_MAX / pack_factor_ ? UINT64_MAX : volume_size_ * pack_factor_;
 
-    // 默认帧长在小容量卷上按二分缩小，给卷头、文件名及卷表留空间。
+    // 默认帧长在小容量卷上按二分缩小，给卷头、基础记录及卷表留空间。
     if (slices_.slice_bytes == (64ULL << 20)) {
-        const uint64_t overhead = VOLUME_METADATA_SIZE + FILE_METADATA_FIXED_SIZE +
-            3 * sizeof(uint32_t) + MAX_VOLUMES_PER_FILE * sizeof(uint64_t);
+        const uint64_t overhead = VOLUME_METADATA_SIZE + FILE_METADATA_BASE_SIZE +
+            MAX_VOLUMES_PER_FILE * sizeof(uint64_t);
         const uint64_t payload = volume_size_ - std::min(overhead, volume_size_ / 2);
         while (slices_.slice_bytes > 1 && ZSTD_compressBound(slices_.slice_bytes) > payload)
             slices_.slice_bytes /= 2;
@@ -240,7 +237,7 @@ std::vector<uint64_t> VolumeManager::GetMountedVolumeIds() const {
 
 size_t VolumeManager::GetInflightCount() const {
     std::lock_guard<std::mutex> lock(state_mutex_);
-    return inflight_.size();
+    return inflight_count_;
 }
 
 uint64_t VolumeManager::GetReservedImageBytes() const {
@@ -308,6 +305,8 @@ ErrorCode VolumeManager::ReserveImageLocked() {
 
 ErrorCode VolumeManager::SelectAndBind(PackTrigger trigger) {
     BoundWrite write{INVALID_VOLUME_ID, trigger, pack_reporter_.load(), {}};
+    // 申请卷号前保留池节点用于失败回滚，帧路径和归档字节只转移一次。
+    std::vector<decltype(pack_pool_)::node_type> nodes;
     {
         std::lock_guard<std::mutex> lock(state_mutex_);
         if (pack_pool_.empty()) return ErrorCode::SUCCESS;
@@ -322,35 +321,38 @@ ErrorCode VolumeManager::SelectAndBind(PackTrigger trigger) {
         if (candidates.empty()) return ErrorCode::SUCCESS;
         const Batch selected = SelectBatch(candidates, volume_size_, VOLUME_METADATA_SIZE, 2);
         if (selected.ids.empty()) return ErrorCode::VOLUME_FULL;
-        // 尾部可能含多个帧路径，在改变池及额度前完成批次副本的分配。
         write.entries.reserve(selected.ids.size());
-        for (uint64_t inode : selected.ids) write.entries.push_back(pack_pool_.at(inode));
-        inflight_.reserve(inflight_.size() + selected.ids.size());
+        nodes.reserve(selected.ids.size());
         writes_.push_back(std::move(write));
         const ErrorCode ret = ReserveImageLocked();
         if (ret != ErrorCode::SUCCESS) {
-            for (const auto& e : writes_.back().entries) FailAdmissionLocked(e.metadata.inode_id, e.admission, ret);
+            for (uint64_t inode : selected.ids)
+                FailAdmissionLocked(inode, pack_pool_.at(inode).admission, ret);
             writes_.pop_back();
             return ret;
         }
         for (uint64_t inode : selected.ids) {
-            auto node = pack_pool_.extract(inode);
+            auto& node = nodes.emplace_back(pack_pool_.extract(inode));
             pool_bytes_ -= node.mapped().cost;
             inflight_bytes_ += node.mapped().cost;
-            inflight_.insert(std::move(node));
+            writes_.back().entries.push_back(std::move(node.mapped()));
         }
+        inflight_count_ += selected.ids.size();
     }
 
     auto& batch = writes_.back();
     const ErrorCode ret = BindVolumeId(batch.receiver, batch.id);
     if (ret != ErrorCode::SUCCESS) {
         std::lock_guard<std::mutex> lock(state_mutex_);
-        for (const auto& entry : batch.entries) {
+        for (size_t i = 0; i < nodes.size(); ++i) {
+            auto& entry = batch.entries[i];
             FailAdmissionLocked(entry.metadata.inode_id, entry.admission, ret);
-            pack_pool_.insert(inflight_.extract(entry.metadata.inode_id));
             pool_bytes_ += entry.cost;
             inflight_bytes_ -= entry.cost;
+            nodes[i].mapped() = std::move(entry);
+            pack_pool_.insert(std::move(nodes[i]));
         }
+        inflight_count_ -= nodes.size();
         writes_.pop_back();
         reserved_image_ = 0;
         return ret;
@@ -385,8 +387,11 @@ ErrorCode VolumeManager::WriteBoundVolume() {
     for (auto& entry : write.entries)
         if (!entry.metadata.volume_table.empty()) entry.metadata.volume_table.back() = write.id;
 
-    WriteResult result = WriteVolume(write.id, write.entries);
     PackReport report{};
+    report.fragments.reserve(write.entries.size());
+    report.inode_ids.reserve(write.entries.size());
+    report.admission_ids.reserve(write.entries.size());
+    WriteResult result = WriteVolume(write.id, write.entries);
     report.trigger = write.trigger;
     report.result = result.code;
     report.volume_id = write.id;
@@ -418,8 +423,7 @@ ErrorCode VolumeManager::WriteBoundVolume() {
 
     report.volume_path = result.image_path;
     report.user_data_size = result.user_data_size;
-    report.fragments = std::move(result.files);
-    for (const auto& entry : write.entries) {
+    for (auto& entry : write.entries) {
         auto discard = [&](const std::string& path, uint64_t size) {
             const auto remaining = RemoveOrMeasure(path, size);
             std::lock_guard<std::mutex> lock(state_mutex_);
@@ -431,17 +435,23 @@ ErrorCode VolumeManager::WriteBoundVolume() {
         for (const auto& frame : entry.frames) discard(frame.path, frame.compressed_bytes);
         std::lock_guard<std::mutex> lock(state_mutex_);
         const auto record_bytes = entry.cost - entry.metadata.compressed_size;
+        report.fragments.push_back(std::move(entry.metadata));
         if (write.trigger == PackTrigger::AutoOverflow) staging_bytes_ -= record_bytes;
         else {
-            inflight_.erase(entry.metadata.inode_id);
+            --inflight_count_;
             inflight_bytes_ -= record_bytes;
         }
     }
     {
         std::lock_guard<std::mutex> lock(state_mutex_);
+        uint64_t cursor = result.volume.metadata_offset;
         for (size_t i = 0; i < report.fragments.size(); ++i) {
             const auto& meta = report.fragments[i];
-            file_metadata_cache_[{write.id, meta.inode_id}] = meta;
+            auto& index = file_metadata_cache_[{write.id, meta.inode_id}];
+            static_cast<FileRecord&>(index) = meta;
+            index.global_offset = static_cast<uint32_t>(cursor + FILE_METADATA_FIXED_SIZE + sizeof(uint32_t));
+            index.global_size = static_cast<uint32_t>(meta.global_metadata.size());
+            cursor += RecordBytes(meta);
             if (!write.receiver) CompleteRecordLocked(meta, report.admission_ids[i]);
         }
         reserved_image_ = 0;
@@ -591,16 +601,15 @@ ErrorCode VolumeManager::ReleaseVolumeImage(uint64_t volume_id) {
 }
 
 VolumeManager::WriteResult VolumeManager::WriteVolume(uint64_t volume_id,
-                                                      const std::vector<PackEntry>& batch) {
+                                                      std::vector<PackEntry>& batch) {
     WriteResult result;
     result.volume_id = volume_id;
 
-    // 元数据副本：填好 volume_id，并累计元数据区大小
-    std::vector<FileMetadata> files;
-    files.reserve(batch.size());
+    // 批次在写卷期间独占，成功后才移动到交接报告，失败时保留供重试。
     uint64_t metadata_size = 0;
-    for (const auto& entry : batch) {
-        FileMetadata file_meta = entry.metadata;
+    size_t max_record = 0;
+    for (auto& entry : batch) {
+        auto& file_meta = entry.metadata;
         file_meta.volume_id = volume_id;
         const uint64_t frame_count = entry.staging_path.empty()
             ? entry.frames.size() : static_cast<uint64_t>(file_meta.file_size != 0);
@@ -615,13 +624,14 @@ VolumeManager::WriteResult VolumeManager::WriteVolume(uint64_t volume_id,
             return result;
         }
         metadata_size += bytes;
-        files.push_back(std::move(file_meta));
+        max_record = std::max<size_t>(max_record, bytes);
     }
 
     const uint64_t metadata_offset = VOLUME_METADATA_SIZE;
     const uint64_t user_data_offset = metadata_offset + metadata_size;
     uint64_t user_data_size = 0;
-    for (auto& file_meta : files) {
+    for (auto& entry : batch) {
+        auto& file_meta = entry.metadata;
         if (user_data_offset > volume_size_ ||
             !FitsBudget(volume_size_ - user_data_offset, user_data_size, file_meta.compressed_size)) {
             result.code = ErrorCode::VOLUME_FULL;
@@ -634,7 +644,7 @@ VolumeManager::WriteResult VolumeManager::WriteVolume(uint64_t volume_id,
     VolumeMetadata volume_meta;
     volume_meta.volume_id = volume_id;
     volume_meta.volume_size = volume_size_;
-    volume_meta.file_count = static_cast<uint32_t>(files.size());
+    volume_meta.file_count = static_cast<uint32_t>(batch.size());
     volume_meta.metadata_offset = static_cast<uint32_t>(metadata_offset);
     volume_meta.metadata_size = static_cast<uint32_t>(metadata_size);
     volume_meta.directory_offset = static_cast<uint32_t>(user_data_offset);
@@ -646,47 +656,57 @@ VolumeManager::WriteResult VolumeManager::WriteVolume(uint64_t volume_id,
     result.image_size = user_data_offset + user_data_size;
     result.user_data_size = user_data_size;
 
-    // 卷头 + 元数据区一次性序列化、单次写入
-    std::vector<uint8_t> header;
-    ErrorCode ret = Serializer::SerializeVolumeMetadata(volume_meta, header);
-    if (ret != ErrorCode::SUCCESS) {
-        result.code = ret;
-        return result;
-    }
-
-    std::vector<uint8_t> header_and_meta;
-    header_and_meta.reserve(VOLUME_METADATA_SIZE + metadata_size);
-    header_and_meta.insert(header_and_meta.end(), header.begin(), header.end());
-    for (const auto& file_meta : files) {
-        std::vector<uint8_t> serialized;
-        ret = Serializer::SerializeFileMetadata(file_meta, serialized);
-        if (ret != ErrorCode::SUCCESS) {
-            result.code = ret;
+    // 复用一条记录的缓冲区，利用 stdio 合并小写入，避免创建整卷元数据副本。
+    {
+        std::vector<uint8_t> buffer;
+        buffer.reserve(std::max<size_t>(max_record, VOLUME_METADATA_SIZE));
+        result.code = Serializer::SerializeVolumeMetadata(volume_meta, buffer);
+        if (result.code != ErrorCode::SUCCESS) return result;
+        const int fd = ::open(result.image_path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+        if (fd < 0) {
+            result.code = errno == EEXIST ? ErrorCode::INVALID_VOLUME_ID : ErrorCode::IO_ERROR;
             return result;
         }
-        header_and_meta.insert(header_and_meta.end(),
-                               serialized.begin(), serialized.end());
-    }
-    // 预算的元数据大小必须与实际序列化长度一致，否则卷内偏移会错位
-    if (header_and_meta.size() != VOLUME_METADATA_SIZE + metadata_size) {
-        result.code = ErrorCode::SERIALIZATION_ERROR;
-        return result;
-    }
-
-    ret = WriteNewFile(result.image_path, header_and_meta, result.image_created, ErrorCode::INVALID_VOLUME_ID);
-    if (ret != ErrorCode::SUCCESS) {
-        result.code = ret;
-        return result;
+        result.image_created = true;
+        std::unique_ptr<std::FILE, decltype(&std::fclose)> file(::fdopen(fd, "wb"), std::fclose);
+        if (!file) {
+            ::close(fd);
+            result.code = ErrorCode::IO_ERROR;
+            return result;
+        }
+        auto append = [&] { return std::fwrite(buffer.data(), 1, buffer.size(), file.get()) == buffer.size(); };
+        if (!append()) {
+            result.code = ErrorCode::IO_ERROR;
+            return result;
+        }
+        uint64_t written = buffer.size();
+        for (const auto& entry : batch) {
+            result.code = Serializer::SerializeFileMetadata(entry.metadata, buffer);
+            if (result.code != ErrorCode::SUCCESS) return result;
+            if (!append()) {
+                result.code = ErrorCode::IO_ERROR;
+                return result;
+            }
+            written += buffer.size();
+        }
+        if (std::fclose(file.release()) != 0) {
+            result.code = ErrorCode::IO_ERROR;
+            return result;
+        }
+        if (written != user_data_offset) {
+            result.code = ErrorCode::SERIALIZATION_ERROR;
+            return result;
+        }
     }
 
     // 逐文件流式拷贝：分批提交，避免压缩任务排在整卷拷贝之后
     const size_t workers = std::max<size_t>(1, thread_pool_.Size());
-    for (size_t begin = 0; begin < files.size(); begin += workers) {
-        const size_t end = std::min(files.size(), begin + workers);
+    for (size_t begin = 0; begin < batch.size(); begin += workers) {
+        const size_t end = std::min(batch.size(), begin + workers);
         const ErrorCode batch_error = RunFileTasks(thread_pool_, end - begin, [&](size_t local) {
             const size_t i = begin + local;
-            const auto& file = files[i];
             const auto& entry = batch[i];
+            const auto& file = entry.metadata;
             if (!entry.staging_path.empty())
                 return CopyFileAt(entry.staging_path, result.image_path, file.offset_in_volume,
                                   file.compressed_size);
@@ -705,14 +725,13 @@ VolumeManager::WriteResult VolumeManager::WriteVolume(uint64_t volume_id,
         }
     }
 
-    ret = SyncFile(result.image_path);
+    const auto ret = SyncFile(result.image_path);
     if (ret != ErrorCode::SUCCESS) {
         result.code = ret;
         return result;
     }
 
     result.volume = volume_meta;
-    result.files = std::move(files);
     result.code = ErrorCode::SUCCESS;
     return result;
 }
@@ -858,7 +877,7 @@ ErrorCode VolumeManager::PrepareOrdinary(FileMetadata metadata, const std::vecto
     entry.metadata = std::move(metadata);
     entry.cost = cost;
     entry.admission = admission;
-    entry.staging_path = temp_dir_ + "temp_" + std::to_string(entry.metadata.inode_id) + ".zst";
+    entry.staging_path = temp_dir_ + FileIdName(INVALID_VOLUME_ID, entry.metadata.inode_id) + ".zst";
     ret = WriteStaging(entry.staging_path, compressed, cost, admission);
     if (ret == ErrorCode::SUCCESS) staged = std::move(entry);
     return ret;
@@ -952,8 +971,24 @@ ErrorCode VolumeManager::FlushCacheThrough(uint64_t cutoff, bool wait_for_flush)
     return result;
 }
 
-ErrorCode VolumeManager::AddFileToCollect(const std::string& path, uint64_t inode) {
-    return AddFilesToCollect({path}, {inode});
+ErrorCode VolumeManager::AddFileToCollect(const std::string& path, uint64_t inode,
+                                           const std::string& global_metadata) try {
+    std::vector<CollectFileInfo> files;
+    files.push_back({path, inode, global_metadata});
+    return AddFilesToCollect(std::move(files));
+} catch (const std::bad_alloc&) {
+    return ErrorCode::OUT_OF_MEMORY;
+}
+
+ErrorCode VolumeManager::AddFilesToCollect(const std::vector<std::string>& paths,
+                                            const std::vector<uint64_t>& inodes) try {
+    if (paths.size() != inodes.size()) return ErrorCode::INVALID_PARAMETER;
+    std::vector<CollectFileInfo> files;
+    files.reserve(paths.size());
+    for (size_t i = 0; i < paths.size(); ++i) files.push_back({paths[i], inodes[i]});
+    return AddFilesToCollect(std::move(files));
+} catch (const std::bad_alloc&) {
+    return ErrorCode::OUT_OF_MEMORY;
 }
 
 bool VolumeManager::NeedsSlices(const FileMetadata& metadata) const {
@@ -967,32 +1002,34 @@ bool VolumeManager::NeedsSlices(const FileMetadata& metadata) const {
            !FitsBudget(volume_size_, AddBytes(VOLUME_METADATA_SIZE, RecordBytes(metadata)), bound);
 }
 
-ErrorCode VolumeManager::AddFilesToCollect(const std::vector<std::string>& paths,
-                                          const std::vector<uint64_t>& inodes) try {
-    if (paths.size() != inodes.size()) return ErrorCode::INVALID_PARAMETER;
+ErrorCode VolumeManager::AddFilesToCollect(std::vector<CollectFileInfo> files) try {
     std::unordered_set<uint64_t> unique;
-    std::vector<CollectJob> jobs(paths.size());
-    for (size_t i = 0; i < paths.size(); ++i) {
-        if (!inodes[i] || !unique.insert(inodes[i]).second) return ErrorCode::INVALID_PARAMETER;
-        if (paths[i].empty()) return ErrorCode::INVALID_PATH;
+    std::vector<CollectJob> jobs(files.size());
+    for (size_t i = 0; i < files.size(); ++i) {
+        auto& input = files[i];
+        if (!input.inode_id || !unique.insert(input.inode_id).second) return ErrorCode::INVALID_PARAMETER;
+        if (input.file_path.empty() || input.file_path.find('\0') != std::string::npos)
+            return ErrorCode::INVALID_PATH;
         auto& job = jobs[i];
-        job.path = base_path_ + paths[i];
-        if (!FileExists(job.path)) return ErrorCode::FILE_NOT_FOUND;
-        if (IsDirectory(job.path)) return ErrorCode::INVALID_PATH;
+        job.path = base_path_ + input.file_path;
+        struct stat st{};
+        if (stat(job.path.c_str(), &st) != 0)
+            return errno == ENOENT ? ErrorCode::FILE_NOT_FOUND : ErrorCode::IO_ERROR;
+        if (!S_ISREG(st.st_mode) || st.st_size < 0) return ErrorCode::INVALID_PATH;
         auto& m = job.metadata;
-        m.inode_id = inodes[i];
-        m.file_size = m.total_file_size = GetFileSize(job.path);
+        m.inode_id = input.inode_id;
+        m.file_size = m.total_file_size = static_cast<uint64_t>(st.st_size);
         m.slice_end = m.file_size ? 1 : 0;
-        m.file_name = GetFileName(paths[i]);
-        m.compressed_file_name = CompressionUtils::GetCompressedFileName(m.file_name);
-        m.file_mode = GetFileMode(job.path);
-        m.last_modified = GetFileLastModified(job.path);
+        m.global_metadata = std::move(input.global_metadata);
+        if (!FitsBudget(std::min<uint64_t>(volume_size_, UINT32_MAX), VOLUME_METADATA_SIZE, RecordBytes(m)))
+            return ErrorCode::VOLUME_FULL;
         m.is_compressed = true;
         job.admission = std::make_shared<Admission>();
         if (NeedsSlices(m)) {
             job.sliced = std::make_shared<SlicedFile>();
             job.sliced->path = job.path;
             job.sliced->metadata = m;
+            job.sliced->source_mtime = st.st_mtim;
         }
     }
     {
@@ -1002,7 +1039,8 @@ ErrorCode VolumeManager::AddFilesToCollect(const std::vector<std::string>& paths
             auto existing = sliced_files_.find(inode);
             if (existing != sliced_files_.end() && job.sliced && !existing->second->running &&
                 existing->second->path == job.path && existing->second->metadata.file_size == job.metadata.file_size &&
-                existing->second->metadata.last_modified == job.metadata.last_modified) {
+                existing->second->MatchesSource(job.sliced->source_mtime) &&
+                existing->second->metadata.global_metadata == job.metadata.global_metadata) {
                 job.sliced = existing->second;
                 job.admission = admissions_.at(inode);
             } else if (admissions_.count(inode) || collecting_inode_ids_.count(inode) || pending_inode_ids_.count(inode))
@@ -1113,7 +1151,7 @@ ErrorCode VolumeManager::ReadOrdinary(std::vector<CollectJob>& jobs, size_t begi
             std::vector<uint8_t> raw;
             auto read = AsyncReadAll(job.path, raw, job.metadata.file_size);
             if (read != ErrorCode::SUCCESS) return read;
-            return PrepareOrdinary(job.metadata, raw, job.staged, job.admission->id);
+            return PrepareOrdinary(std::move(job.metadata), raw, job.staged, job.admission->id);
         });
         if (cached && ret != ErrorCode::SUCCESS) {
             for (size_t i = pos; i < stop; ++i) std::vector<uint8_t>().swap(jobs[i].raw);
@@ -1227,40 +1265,18 @@ ErrorCode VolumeManager::MountVolume(const std::string& volume_path) {
 
     // 读取文件元数据区
     file.seekg(volume_meta.metadata_offset);
-    uint64_t remaining = volume_meta.metadata_size;
-    std::vector<FileMetadata> parsed_files;
+    uint64_t cursor = volume_meta.metadata_offset;
+    const uint64_t end = cursor + volume_meta.metadata_size;
+    std::vector<FileIndex> parsed_files;
     std::unordered_set<uint64_t> inodes;
     for (uint32_t i = 0; i < volume_meta.file_count; ++i) {
-        if (remaining < FILE_METADATA_FIXED_SIZE + 3 * sizeof(uint32_t))
+        FileIndex index;
+        if (Serializer::ReadFileIndex(file, cursor, end, index) != ErrorCode::SUCCESS ||
+            !ValidSliceRecord(index, volume_meta) || !inodes.insert(index.inode_id).second)
             return ErrorCode::INVALID_VOLUME_FORMAT;
-        std::vector<uint8_t> record(FILE_METADATA_FIXED_SIZE);
-        if (!file.read(reinterpret_cast<char*>(record.data()), record.size()))
-            return ErrorCode::INVALID_VOLUME_FORMAT;
-        remaining -= record.size();
-        // 文件名、压缩文件名、卷表均带字节长度，先验证再分配。
-        for (unsigned field = 0; field < 3; ++field) {
-            uint32_t length;
-            if (remaining < sizeof(length) ||
-                !file.read(reinterpret_cast<char*>(&length), sizeof(length)))
-                return ErrorCode::INVALID_VOLUME_FORMAT;
-            remaining -= sizeof(length);
-            if (length > remaining || (field == 2 &&
-                (length % sizeof(uint64_t) || length / sizeof(uint64_t) > MAX_VOLUMES_PER_FILE)))
-                return ErrorCode::INVALID_VOLUME_FORMAT;
-            const size_t start = record.size();
-            record.resize(start + sizeof(length) + length);
-            std::memcpy(record.data() + start, &length, sizeof(length));
-            if (!file.read(reinterpret_cast<char*>(record.data() + start + sizeof(length)), length))
-                return ErrorCode::INVALID_VOLUME_FORMAT;
-            remaining -= length;
-        }
-        FileMetadata meta;
-        if (Serializer::DeserializeFileMetadata(record, meta) != ErrorCode::SUCCESS ||
-            !ValidSliceRecord(meta, volume_meta) || !inodes.insert(meta.inode_id).second)
-            return ErrorCode::INVALID_VOLUME_FORMAT;
-        parsed_files.push_back(std::move(meta));
+        parsed_files.push_back(std::move(index));
     }
-    if (remaining) return ErrorCode::INVALID_VOLUME_FORMAT;
+    if (cursor != end) return ErrorCode::INVALID_VOLUME_FORMAT;
 
     file.close();
 
@@ -1271,8 +1287,8 @@ ErrorCode VolumeManager::MountVolume(const std::string& volume_path) {
         if (mounted_volumes_.count(volume_meta.volume_id) || writing_ids_.count(volume_meta.volume_id)) {
             return ErrorCode::INVALID_VOLUME_ID;
         }
-        for (const auto& file_meta : parsed_files) {
-            file_metadata_cache_[{file_meta.volume_id, file_meta.inode_id}] = file_meta;
+        for (auto& file_meta : parsed_files) {
+            file_metadata_cache_[{file_meta.volume_id, file_meta.inode_id}] = std::move(file_meta);
         }
         mounted_volumes_[volume_meta.volume_id] = volume_meta;
         mounted_volume_paths_[volume_meta.volume_id] = volume_path;
@@ -1319,12 +1335,30 @@ ErrorCode VolumeManager::UnmountVolumeLocked(uint64_t volume_id) {
 }
 
 ErrorCode VolumeManager::GetFileMetadata(uint64_t volume_id, uint64_t inode_id,
-                                         FileMetadata& metadata) const {
-    std::lock_guard<std::mutex> lock(state_mutex_);
-    auto it = file_metadata_cache_.find({volume_id, inode_id});
-    if (it == file_metadata_cache_.end()) return ErrorCode::INODE_NOT_FOUND;
-    metadata = it->second;
+                                         FileMetadata& metadata) const try {
+    FileIndex index;
+    std::string path;
+    std::unique_lock<std::mutex> mount(mount_mutex_);
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        auto it = file_metadata_cache_.find({volume_id, inode_id});
+        if (it == file_metadata_cache_.end()) return ErrorCode::INODE_NOT_FOUND;
+        index = it->second;
+        if (index.global_size) path = mounted_volume_paths_.at(volume_id);
+    }
+    FileMetadata result;
+    static_cast<FileRecord&>(result) = std::move(index);
+    if (index.global_size) {
+        std::ifstream file(path, std::ios::binary);
+        mount.unlock(); // 已打开的镜像可在卸载后继续读取，不占用状态锁。
+        if (!file.seekg(index.global_offset)) return ErrorCode::IO_ERROR;
+        result.global_metadata.resize(index.global_size);
+        if (!file.read(result.global_metadata.data(), index.global_size)) return ErrorCode::IO_ERROR;
+    }
+    metadata = std::move(result);
     return ErrorCode::SUCCESS;
+} catch (const std::bad_alloc&) {
+    return ErrorCode::OUT_OF_MEMORY;
 }
 
 ErrorCode VolumeManager::ReadAllInodesAndDirectories(uint64_t volume_id,
@@ -1357,12 +1391,12 @@ ErrorCode VolumeManager::ReadAllInodesAndDirectories(uint64_t volume_id,
     file << "========================================\n";
 
     for (const auto& pair : file_metadata_cache_) {
-        const FileMetadata& file_meta = pair.second;
+        const FileIndex& file_meta = pair.second;
 
         // 只输出属于该卷镜像的文件
         if (file_meta.volume_id == volume_id) {
             file << "Inode ID: " << file_meta.inode_id << "\n";
-            file << "原始文件名: " << file_meta.file_name << "\n";
+            file << "全局元数据大小: " << file_meta.global_size << " 字节\n";
             file << "原始文件大小: " << file_meta.file_size << " 字节\n";
             file << "完整文件大小: " << file_meta.total_file_size << " 字节\n";
             file << "slice 范围: [" << file_meta.slice_start << ", " << file_meta.slice_end << ")\n";
@@ -1370,14 +1404,11 @@ ErrorCode VolumeManager::ReadAllInodesAndDirectories(uint64_t volume_id,
             for (uint64_t id : file_meta.volume_table) file << " " << id;
             file << "\n";
             if (file_meta.is_compressed) {
-                file << "压缩文件名: " << file_meta.compressed_file_name << "\n";
                 file << "压缩文件大小: " << file_meta.compressed_size << " 字节\n";
                 double ratio = file_meta.file_size == 0 ? 0.0 :
                     100.0 * file_meta.compressed_size / file_meta.file_size;
                 file << "压缩比: " << ratio << "%\n";
             }
-            file << "文件权限: " << file_meta.file_mode << "\n";
-            file << "最后修改时间: " << file_meta.last_modified << "\n";
             file << "是否为目录: " << (file_meta.is_directory ? "是" : "否") << "\n";
             file << "卷镜像内偏移: " << file_meta.offset_in_volume << "\n";
             file << "----------------------------------------\n";

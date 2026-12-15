@@ -10,7 +10,7 @@ namespace {
 using File = std::unique_ptr<std::FILE, decltype(&std::fclose)>;
 
 // 持挂载锁时打开源镜像，解码期间由当前任务持有文件描述符。
-ErrorCode OpenRecord(const FileMetadata& m, const std::string& path, File& file) {
+ErrorCode OpenRecord(const FileRecord& m, const std::string& path, File& file) {
     file.reset(std::fopen(path.c_str(), "rb"));
     if (!file) return ErrorCode::FILE_NOT_FOUND;
     struct stat st{};
@@ -55,7 +55,7 @@ struct Window {
     }
 };
 
-bool Matches(const FrameDecodeResult& stats, const FileMetadata& m) {
+bool Matches(const FrameDecodeResult& stats, const FileRecord& m) {
     return stats.compressed_bytes == m.compressed_size && stats.output_bytes == m.file_size &&
            stats.frame_count == uint64_t{m.slice_end} - m.slice_start;
 }
@@ -63,16 +63,14 @@ bool Matches(const FrameDecodeResult& stats, const FileMetadata& m) {
 
 struct FileReadTask::State {
     VolumeManager* owner;
-    FileMetadata entry;
+    FileRecord entry;
     std::vector<Part> parts;
     SliceOutput slices;
 
-    State(VolumeManager* manager, FileMetadata tail)
+    State(VolumeManager* manager, FileRecord tail)
         : owner(manager), entry(std::move(tail)) {}
 
     ErrorCode Initialize(const std::string& root, uint64_t task_id) {
-        if (entry.file_name.find('/') != std::string::npos || entry.file_name.find('\0') != std::string::npos)
-            return ErrorCode::INVALID_VOLUME_FORMAT;
         if (entry.volume_table.empty()) {
             if (entry.file_size != entry.total_file_size || entry.slice_start != 0)
                 return ErrorCode::INVALID_PARAMETER; // 跨卷读取需要尾卷入口
@@ -81,13 +79,12 @@ struct FileReadTask::State {
             for (auto id : entry.volume_table) parts.push_back({id});
         }
         // 尾卷可能只有一帧，slice_end 才是整份文件的帧数。
-        return slices.Open(root, task_id, entry.slice_end == 1);
+        return slices.Open(root, task_id, entry);
     }
 
-    bool ValidPart(size_t i, const FileMetadata& m) const {
+    bool ValidPart(size_t i, const FileRecord& m) const {
         if (m.volume_id != parts[i].id || m.inode_id != entry.inode_id ||
-            m.total_file_size != entry.total_file_size || m.file_name != entry.file_name ||
-            m.compressed_file_name != entry.compressed_file_name || m.slice_end < m.slice_start ||
+            m.total_file_size != entry.total_file_size || m.slice_end < m.slice_start ||
             m.slice_end > entry.slice_end || (i == 0 && m.slice_start != 0)) return false;
         if (i + 1 == parts.size()) {
             if (m.volume_table != entry.volume_table || m.slice_start != entry.slice_start ||
@@ -99,7 +96,7 @@ struct FileReadTask::State {
         return true;
     }
 
-    ErrorCode Decode(ThreadPool& pool, const FileMetadata& m, int fd) {
+    ErrorCode Decode(ThreadPool& pool, const FileRecord& m, int fd) {
         CompressionUtils::FrameReader read = [&](uint64_t pos, uint8_t* data, size_t size) {
             if (pos > m.compressed_size || size > m.compressed_size - pos)
                 return ErrorCode::INVALID_VOLUME_FORMAT;
@@ -180,7 +177,7 @@ ErrorCode VolumeManager::ReadFile(uint64_t id, uint64_t inode, std::string& outp
     if (task.state_ && (task.state_->owner != this || task.state_->entry.volume_id != id ||
                         task.state_->entry.inode_id != inode)) return ErrorCode::INVALID_PARAMETER;
     if (!task.state_) {
-        FileMetadata entry;
+        FileRecord entry;
         std::string root;
         {
             std::lock_guard<std::mutex> lock(state_mutex_);
@@ -202,7 +199,7 @@ ErrorCode VolumeManager::ReadFile(uint64_t id, uint64_t inode, std::string& outp
             auto& part = state.parts[i];
             if (part.done) continue; // 同一任务再次收到该卷，复用已验证帧
             File source{nullptr, std::fclose};
-            FileMetadata m;
+            FileRecord m;
             {
                 std::lock_guard<std::mutex> mount(mount_mutex_);
                 std::string path;

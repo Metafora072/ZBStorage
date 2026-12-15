@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Linux，依赖 C++17、libzstd-dev、GNU time 和 timeout。
+# metadata 检查 V4 二进制归档、长度校验和取号失败重试。
 # cache 和 slices 用小样本检查写缓存、分片目录及区间读取，mixed / cross 测试混装和跨卷续读。
 # chunked / bulk 使用同一组 32 MiB 文件，分别按 8 个一批和一次提交全部文件测试。
 # small 一次提交一卷的 1 MiB 小文件。
@@ -12,7 +13,7 @@ src="$here/../../src/data_node/optical_node/optical_node_manager/VolumeManagerNe
 deps="$here/../../build/volume_manager_new_deps"
 
 usage() {
-    echo "usage: $0 [--volume-gib 1|10] [cache|slices|mixed|cross|chunked|bulk|small] ..." >&2
+    echo "usage: $0 [--volume-gib 1|10] [metadata|cache|slices|mixed|cross|chunked|bulk|small] ..." >&2
     exit 2
 }
 volume_gib=10
@@ -21,11 +22,11 @@ if [[ ${1:-} == --volume-gib ]]; then
     volume_gib=$2
     shift 2
 fi
-if (( $# == 0 )); then set -- cache slices mixed cross bulk; fi
+if (( $# == 0 )); then set -- metadata cache slices mixed cross bulk; fi
 large=0
 for scenario in "$@"; do
     case "$scenario" in
-        cache|slices) ;;
+        metadata|cache|slices) ;;
         mixed|cross|chunked|bulk|small) large=1 ;;
         *) usage ;;
     esac
@@ -47,7 +48,7 @@ for scenario in "$@"; do
     mkdir -p "$work/run"/{input,read,tmp}
     (
         cd "$work/run"
-        if [[ "$scenario" == cache || "$scenario" == slices ]]; then
+        if [[ "$scenario" == metadata || "$scenario" == cache || "$scenario" == slices ]]; then
             timeout 120s ../driver "$scenario"
             exit 0
         fi

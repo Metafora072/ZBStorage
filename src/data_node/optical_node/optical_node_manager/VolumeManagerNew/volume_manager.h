@@ -5,6 +5,7 @@
 #include "async_file_io.h"
 #include "thread_pool.h"
 #include "slice_volume_planner.h"
+#include <ctime>
 #include <list>
 #include <set>
 #include <memory>
@@ -86,6 +87,12 @@ struct PackEntry {
     uint64_t seq = 0;           // 入池序号，保证同轮内顺序稳定
 };
 
+struct CollectFileInfo {
+    std::string file_path;
+    uint64_t inode_id;
+    std::string global_metadata{}; // 上层传入的可选二进制归档数据
+};
+
 struct SliceOptions {
     uint64_t slice_bytes = 64ULL << 20;
     uint64_t flight_bytes = 0;  // 0 按窗口和单卷容量选择
@@ -98,7 +105,7 @@ class VolumeManager;
 class FileReadTask {
 public:
     FileReadTask();
-    // 非零任务号对应 task_<id>.raw 或 task_<id>/。默认由管理器自动分配。
+    // 可选的任务号只用于多帧清单，不参与路径命名或任务互斥。
     explicit FileReadTask(uint64_t task_id);
     ~FileReadTask();
     FileReadTask(const FileReadTask&) = delete;
@@ -159,9 +166,14 @@ public:
      * @brief 将文件纳入待封装文件集
      * @param file_path 文件相对路径
      * @param inode_id 上层指定的 inode；在当前待打包集合内必须唯一
+     * @param global_metadata 原样归档的字节串，允许为空或包含零字节
      * @return ErrorCode 操作结果
      */
-    ErrorCode AddFileToCollect(const std::string& file_path, uint64_t inode_id);
+    ErrorCode AddFileToCollect(const std::string& file_path, uint64_t inode_id,
+                               const std::string& global_metadata = {});
+
+    // 每条记录独立携带归档字节。大批次可用 std::move(files) 转移所有权。
+    ErrorCode AddFilesToCollect(std::vector<CollectFileInfo> files);
 
     /**
      * @brief 批量将文件纳入待封装文件集（并行处理，利用线程池加速）
@@ -178,8 +190,8 @@ public:
      * @brief 从单卷或尾卷入口还原数据，校验成功后原子发布文件或目录
      * @param volume_id 所属卷，必须为有效卷 ID
      * @param inode_id 卷内 inode
-     * @param output_path 单帧返回 task_<id>.raw，其他文件返回含 manifest 的 task_<id>/。
-     *        仅成功时写入。两种路径都可用 PreparedFile::Open 打开，读取结束后由调用方清理。
+     * @param output_path 单帧返回 v<卷号>_i<inode>.raw，其他文件返回同名目录和 manifest。
+     *        仅成功时写入。同一卷号和 inode 有在途或已发布产物时拒绝覆盖。调用方可用 PreparedFile 复用并负责清理。
      * @return ErrorCode 操作结果；volume_id 为 0（未打包）时返回 INVALID_VOLUME_ID
      */
     ErrorCode ReadFile(uint64_t volume_id, uint64_t inode_id, std::string& output_path);
@@ -191,7 +203,7 @@ public:
     // 新任务的输出根目录，默认使用 temp_dir_ 下的 read/。已开始的任务不受影响。
     ErrorCode SetReadDir(const std::string& directory);
 
-    /** @brief 查询指定分片的元数据，含 slice 范围及尾卷表。 */
+    /** @brief 查询指定分片的元数据。全局元数据从已挂载镜像按需读取。 */
     ErrorCode GetFileMetadata(uint64_t volume_id, uint64_t inode_id,
                               FileMetadata& metadata) const;
 
@@ -252,7 +264,7 @@ public:
     size_t GetCacheFileCount() const;
 
     /**
-     * @brief 强制刷新缓存：串行执行，批量并行压缩暂存条目并写入 temp_<inode>.zst
+     * @brief 强制刷新缓存：串行执行，批量并行压缩暂存条目并写入 v0_i<inode>.zst
      * @return ErrorCode 操作结果；成功条目入池，额度不足或 I/O 错误的条目留在缓存中重试
      */
     ErrorCode FlushCache();
@@ -261,11 +273,11 @@ public:
     std::string base_path_;                          // 基础路径
     std::string temp_dir_;                           // 临时目录
     std::unordered_map<uint64_t, VolumeMetadata> mounted_volumes_;  // 已挂载的卷镜像
-    std::unordered_map<VolumeInodeKey, FileMetadata, VolumeInodeKeyHash> file_metadata_cache_; // 已挂载卷的文件索引
+    std::unordered_map<VolumeInodeKey, FileIndex, VolumeInodeKeyHash> file_metadata_cache_; // 已挂载卷的文件索引
     std::unordered_map<uint64_t, std::string> mounted_volume_paths_;
     std::unordered_map<uint64_t, RawEntry> raw_pending_files_;   // 未压缩条目
     std::unordered_map<uint64_t, PackEntry> pack_pool_;          // 已压缩、待打包条目
-    std::unordered_map<uint64_t, PackEntry> inflight_;           // 已选批、写卷中的条目
+    size_t inflight_count_ = 0;                      // 已选批的条目由 BoundWrite 独占
     uint64_t raw_cache_size_;                        // 未压缩条目原始字节数
     uint64_t pool_bytes_ = 0;                        // 池内 Σcost
     uint64_t inflight_bytes_ = 0;                    // in-flight Σcost
@@ -397,6 +409,10 @@ private:
     struct SlicedFile {
         std::string path;
         FileMetadata metadata;
+        struct timespec source_mtime{}; // 本地源文件校验，仅保留于中断重试期间
+        bool MatchesSource(const struct timespec& mtime) const {
+            return source_mtime.tv_sec == mtime.tv_sec && source_mtime.tv_nsec == mtime.tv_nsec;
+        }
         std::vector<uint64_t> front_ids;
         uint32_t next_slice = 0; // 已交接前缀的排他上界
         bool running = true;
@@ -432,11 +448,10 @@ private:
         uint64_t image_size = 0;          // user_data_offset + user_data_size
         uint64_t user_data_size = 0;
         VolumeMetadata volume;            // 已填好的卷头
-        std::vector<FileMetadata> files;  // 已填好 volume_id / offset_in_volume
     };
 
     std::string read_dir_;
-    std::mutex mount_mutex_;           // 串行挂载提交和卸载清理，删除文件时释放状态锁
+    mutable std::mutex mount_mutex_;           // 串行挂载提交和卸载清理，删除文件时释放状态锁
     mutable std::mutex state_mutex_;   // 保护共享元数据和待打包集合
     // 每次只有一个执行者推进写卷/交接。占用期间没有互斥锁跨越回调。
     class PackTurn {
@@ -512,7 +527,7 @@ private:
     ErrorCode UnmountVolumeLocked(uint64_t volume_id);
 
     /** @brief 写一卷：卷头 + 元数据区 + 逐文件拷贝 + fsync，不访问共享状态 */
-    WriteResult WriteVolume(uint64_t volume_id, const std::vector<PackEntry>& batch);
+    WriteResult WriteVolume(uint64_t volume_id, std::vector<PackEntry>& batch);
 
     struct CollectJob {
         std::string path;

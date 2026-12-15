@@ -1,8 +1,7 @@
 #include "serializer.h"
 #include "slice_volume_planner.h"
 #include <cstring>
-#include <stdexcept>
-#include <iostream>
+#include <array>
 
 namespace volumemanager {
 
@@ -15,9 +14,9 @@ void AppendValue(const T& value, std::vector<uint8_t>& output) {
 }
 
 template <typename T>
-void ReadValue(const std::vector<uint8_t>& input, uint32_t& offset, T& value) {
-    std::memcpy(&value, input.data() + offset, sizeof(value));
-    offset += sizeof(value);
+void ReadValue(const uint8_t*& input, T& value) {
+    std::memcpy(&value, input, sizeof(value));
+    input += sizeof(value);
 }
 
 ErrorCode Serializer::SerializeVolumeMetadata(const VolumeMetadata& metadata,
@@ -126,187 +125,102 @@ ErrorCode Serializer::DeserializeVolumeMetadata(const std::vector<uint8_t>& inpu
     return ErrorCode::SUCCESS;
 }
 
-void Serializer::WriteString(const std::string& str, std::vector<uint8_t>& output) {
-    uint32_t length = static_cast<uint32_t>(str.size());
-    output.reserve(output.size() + sizeof(uint32_t) + length);
-
-    // 写入字符串长度
-    const uint8_t* length_ptr = reinterpret_cast<const uint8_t*>(&length);
-    output.insert(output.end(), length_ptr, length_ptr + sizeof(uint32_t));
-
-    // 写入字符串内容
-    if (!str.empty()) {
-        output.insert(output.end(), str.begin(), str.end());
-    }
+namespace {
+void ReadFixed(const uint8_t* p, FileRecord& record) {
+    ReadValue(p, record.inode_id);
+    ReadValue(p, record.file_size);
+    ReadValue(p, record.compressed_size);
+    ReadValue(p, record.volume_id);
+    ReadValue(p, record.offset_in_volume);
+    record.is_directory = *p++ != 0;
+    record.is_compressed = *p++ != 0;
+    record.compression_algorithm = static_cast<CompressionAlgorithm>(*p++);
+    ReadValue(p, record.total_file_size);
+    ReadValue(p, record.slice_start);
+    ReadValue(p, record.slice_end);
 }
 
-ErrorCode Serializer::ReadString(const std::vector<uint8_t>& input,
-                                   uint32_t& offset,
-                                   std::string& str) {
-    if (offset + sizeof(uint32_t) > input.size()) {
-        return ErrorCode::SERIALIZATION_ERROR;
-    }
-
-    // 读取字符串长度
-    uint32_t length;
-    std::memcpy(&length, input.data() + offset, sizeof(uint32_t));
-    offset += sizeof(uint32_t);
-
-    if (length > input.size() - offset) {
-        return ErrorCode::SERIALIZATION_ERROR;
-    }
-
-    // 读取字符串内容
-    str.assign(reinterpret_cast<const char*>(input.data() + offset), length);
-    offset += length;
-
-    return ErrorCode::SUCCESS;
+bool ValidTableLength(uint32_t bytes) {
+    return bytes % sizeof(uint64_t) == 0 && bytes / sizeof(uint64_t) <= MAX_VOLUMES_PER_FILE;
 }
+} // namespace
 
 ErrorCode Serializer::SerializeFileMetadata(const FileMetadata& metadata,
-                                              std::vector<uint8_t>& output) {
+                                             std::vector<uint8_t>& output) {
     uint32_t bytes;
-    if (metadata.volume_table.size() > MAX_VOLUMES_PER_FILE ||
-        SliceRecordMetadataSize(metadata.file_name.size(), metadata.compressed_file_name.size(),
-                                metadata.volume_table.size(), bytes) != ErrorCode::SUCCESS)
+    if (SliceRecordMetadataSize(metadata.global_metadata.size(), metadata.volume_table.size(),
+                                bytes) != ErrorCode::SUCCESS)
         return ErrorCode::VOLUME_FULL;
     output.clear();
     output.reserve(bytes);
-
-    // 写入inode_id（8字节）
-    const uint8_t* ptr = reinterpret_cast<const uint8_t*>(&metadata.inode_id);
-    output.insert(output.end(), ptr, ptr + sizeof(uint64_t));
-
-    // 写入file_size（8字节）
-    ptr = reinterpret_cast<const uint8_t*>(&metadata.file_size);
-    output.insert(output.end(), ptr, ptr + sizeof(uint64_t));
-
-    // 写入compressed_size（8字节）
-    ptr = reinterpret_cast<const uint8_t*>(&metadata.compressed_size);
-    output.insert(output.end(), ptr, ptr + sizeof(uint64_t));
-
-    // 写入volume_id（8字节）
-    ptr = reinterpret_cast<const uint8_t*>(&metadata.volume_id);
-    // std::cout << "序列化的volume_id" << metadata.volume_id << std::endl;
-    output.insert(output.end(), ptr, ptr + sizeof(uint64_t));
-
-    // 写入offset_in_volume（8字节）
-    ptr = reinterpret_cast<const uint8_t*>(&metadata.offset_in_volume);
-    output.insert(output.end(), ptr, ptr + sizeof(uint64_t));
-
-    // 写入file_mode（4字节）
-    ptr = reinterpret_cast<const uint8_t*>(&metadata.file_mode);
-    output.insert(output.end(), ptr, ptr + sizeof(uint32_t));
-
-    // 写入last_modified（8字节）
-    ptr = reinterpret_cast<const uint8_t*>(&metadata.last_modified);
-    output.insert(output.end(), ptr, ptr + sizeof(time_t));
-
-    // 写入is_directory（1字节）
-    output.push_back(metadata.is_directory ? 1 : 0);
-
-    // 写入is_compressed（1字节）
-    output.push_back(metadata.is_compressed ? 1 : 0);
-
-    // 写入compression_algorithm（1字节）
+    AppendValue(metadata.inode_id, output);
+    AppendValue(metadata.file_size, output);
+    AppendValue(metadata.compressed_size, output);
+    AppendValue(metadata.volume_id, output);
+    AppendValue(metadata.offset_in_volume, output);
+    output.push_back(metadata.is_directory);
+    output.push_back(metadata.is_compressed);
     output.push_back(static_cast<uint8_t>(metadata.compression_algorithm));
-
     AppendValue(metadata.total_file_size, output);
     AppendValue(metadata.slice_start, output);
     AppendValue(metadata.slice_end, output);
-
-    // 写入file_name（字符串）
-    WriteString(metadata.file_name, output);
-
-    // 写入compressed_file_name（字符串）
-    WriteString(metadata.compressed_file_name, output);
+    AppendValue(static_cast<uint32_t>(metadata.global_metadata.size()), output);
+    output.insert(output.end(), metadata.global_metadata.begin(), metadata.global_metadata.end());
     AppendValue(static_cast<uint32_t>(metadata.volume_table.size() * sizeof(uint64_t)), output);
-    for (uint64_t id : metadata.volume_table) AppendValue(id, output);
-
-    return ErrorCode::SUCCESS;
+    for (auto id : metadata.volume_table) AppendValue(id, output);
+    return output.size() == bytes ? ErrorCode::SUCCESS : ErrorCode::SERIALIZATION_ERROR;
 }
 
 ErrorCode Serializer::DeserializeFileMetadata(const std::vector<uint8_t>& input,
-                                              FileMetadata& metadata) {
-    constexpr uint32_t FIXED_SIZE = FILE_METADATA_FIXED_SIZE;
-
-    if (input.size() < FIXED_SIZE || input.size() > UINT32_MAX) {
+                                               FileMetadata& metadata) {
+    if (input.size() < FILE_METADATA_BASE_SIZE || input.size() > UINT32_MAX)
         return ErrorCode::SERIALIZATION_ERROR;
-    }
-
-    uint32_t offset = 0;
-    const uint8_t* ptr = input.data();
-
-    // 读取inode_id（8字节）
-    std::memcpy(&metadata.inode_id, ptr, sizeof(uint64_t));
-    ptr += sizeof(uint64_t);
-    offset += sizeof(uint64_t);
-
-    // 读取file_size（8字节）
-    std::memcpy(&metadata.file_size, ptr, sizeof(uint64_t));
-    ptr += sizeof(uint64_t);
-    offset += sizeof(uint64_t);
-
-    // 读取compressed_size（8字节）
-    std::memcpy(&metadata.compressed_size, ptr, sizeof(uint64_t));
-    ptr += sizeof(uint64_t);
-    offset += sizeof(uint64_t);
-
-    // 读取volume_id（8字节）
-    std::memcpy(&metadata.volume_id, ptr, sizeof(uint64_t));
-    ptr += sizeof(uint64_t);
-    offset += sizeof(uint64_t);
-
-    // 读取offset_in_volume（8字节）
-    std::memcpy(&metadata.offset_in_volume, ptr, sizeof(uint64_t));
-    ptr += sizeof(uint64_t);
-    offset += sizeof(uint64_t);
-
-    // 读取file_mode（4字节）
-    std::memcpy(&metadata.file_mode, ptr, sizeof(uint32_t));
-    ptr += sizeof(uint32_t);
-    offset += sizeof(uint32_t);
-
-    // 读取last_modified（8字节）
-    std::memcpy(&metadata.last_modified, ptr, sizeof(time_t));
-    ptr += sizeof(time_t);
-    offset += sizeof(time_t);
-
-    // 读取is_directory（1字节）
-    metadata.is_directory = (input[offset] != 0);
-    offset += 1;
-
-    // 读取is_compressed（1字节）
-    metadata.is_compressed = (input[offset] != 0);
-    offset += 1;
-
-    // 读取compression_algorithm（1字节）
-    metadata.compression_algorithm = static_cast<CompressionAlgorithm>(input[offset]);
-    offset += 1;
-
-    ReadValue(input, offset, metadata.total_file_size);
-    ReadValue(input, offset, metadata.slice_start);
-    ReadValue(input, offset, metadata.slice_end);
-
-    // 读取file_name（字符串）
-    ErrorCode ret = ReadString(input, offset, metadata.file_name);
-    if (ret != ErrorCode::SUCCESS) {
-        return ret;
-    }
-
-    // 读取compressed_file_name（字符串）
-    ret = ReadString(input, offset, metadata.compressed_file_name);
-    if (ret != ErrorCode::SUCCESS || input.size() - offset < sizeof(uint32_t))
+    const uint8_t* p = input.data() + FILE_METADATA_FIXED_SIZE;
+    uint32_t global_size, table_size;
+    ReadValue(p, global_size);
+    const size_t remaining = input.size() - FILE_METADATA_BASE_SIZE;
+    if (global_size > remaining) return ErrorCode::SERIALIZATION_ERROR;
+    const char* global = reinterpret_cast<const char*>(p);
+    p += global_size;
+    ReadValue(p, table_size);
+    if (table_size != remaining - global_size || !ValidTableLength(table_size))
         return ErrorCode::SERIALIZATION_ERROR;
-    uint32_t length;
-    ReadValue(input, offset, length);
-    if (length != input.size() - offset || length % sizeof(uint64_t) ||
-        length / sizeof(uint64_t) > MAX_VOLUMES_PER_FILE) return ErrorCode::SERIALIZATION_ERROR;
-    metadata.volume_table.resize(length / sizeof(uint64_t));
-    for (auto& id : metadata.volume_table) ReadValue(input, offset, id);
+
+    ReadFixed(input.data(), metadata);
+    metadata.global_metadata.assign(global, global_size);
+    metadata.volume_table.resize(table_size / sizeof(uint64_t));
+    if (table_size) std::memcpy(metadata.volume_table.data(), p, table_size);
     return ErrorCode::SUCCESS;
 }
 
+ErrorCode Serializer::ReadFileIndex(std::istream& input, uint64_t& cursor,
+                                    uint64_t end, FileIndex& index) {
+    if (cursor > end || end > UINT32_MAX || end - cursor < FILE_METADATA_BASE_SIZE)
+        return ErrorCode::INVALID_VOLUME_FORMAT;
+    auto read = [&](void* dst, uint32_t bytes) {
+        if (bytes > end - cursor || !input.read(static_cast<char*>(dst), bytes)) return false;
+        cursor += bytes;
+        return true;
+    };
+    std::array<uint8_t, FILE_METADATA_FIXED_SIZE> fixed;
+    if (!read(fixed.data(), fixed.size())) return ErrorCode::INVALID_VOLUME_FORMAT;
+    ReadFixed(fixed.data(), index);
+    // 只定位归档字节，先验证边界再跳过，避免按不可信长度分配。
+    if (!read(&index.global_size, sizeof(index.global_size)) ||
+        index.global_size > end - cursor - sizeof(uint32_t))
+        return ErrorCode::INVALID_VOLUME_FORMAT;
+    index.global_offset = static_cast<uint32_t>(cursor);
+    if (index.global_size && !input.seekg(index.global_size, std::ios::cur))
+        return ErrorCode::INVALID_VOLUME_FORMAT;
+    cursor += index.global_size;
+
+    uint32_t bytes;
+    if (!read(&bytes, sizeof(bytes)) || !ValidTableLength(bytes) || bytes > end - cursor)
+        return ErrorCode::INVALID_VOLUME_FORMAT;
+    index.volume_table.resize(bytes / sizeof(uint64_t));
+    if (bytes && !read(index.volume_table.data(), bytes)) return ErrorCode::INVALID_VOLUME_FORMAT;
+    return ErrorCode::SUCCESS;
+}
 
 bool Serializer::ValidateVolumeMetadata(const VolumeMetadata& metadata) {
     // 验证魔数
@@ -314,7 +228,7 @@ bool Serializer::ValidateVolumeMetadata(const VolumeMetadata& metadata) {
         return false;
     }
 
-    // 验证版本号（仅支持当前版本）
+    // 验证卷镜像格式版本
     if (metadata.version != CURRENT_VERSION) {
         return false;
     }

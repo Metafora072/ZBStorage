@@ -96,42 +96,6 @@ public:
      */
     static ErrorCode DecompressFileZstd(const std::string& input_path,
                                          const std::string& output_path);
-
-    // ========================================================================
-    // 文件名后缀工具
-    // ========================================================================
-
-    /**
-     * @brief 获取压缩文件名（追加 .zst 后缀）
-     * @param original_name 原始文件名
-     * @return 压缩文件名
-     */
-    static std::string GetCompressedFileName(const std::string& original_name);
-
-    /**
-     * @brief 从压缩文件名获取原始文件名
-     * @param compressed_name 压缩文件名
-     * @return 原始文件名
-     */
-    static std::string GetOriginalFileName(const std::string& compressed_name);
-
-    /**
-     * @brief 检查是否为压缩文件名（识别 .zst 后缀）
-     * @param filename 文件名
-     * @return true 如果是压缩文件名
-     */
-    static bool IsCompressedFileName(const std::string& filename);
-
-    /**
-     * @brief 从文件名后缀检测压缩算法
-     * @param filename 文件名
-     * @return CompressionAlgorithm
-     */
-    static CompressionAlgorithm GetAlgorithmFromFileName(const std::string& filename);
-
-private:
-    // 压缩后缀
-    static constexpr const char* COMPRESSED_ZSTD_SUFFIX = ".zst";
 };
 
 } // namespace volumemanager

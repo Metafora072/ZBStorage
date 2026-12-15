@@ -19,6 +19,7 @@
 namespace volumemanager {
 
 ErrorCode ReadExactAt(int fd, uint64_t offset, uint8_t* buffer, uint64_t size);
+ErrorCode WriteExactAt(int fd, uint64_t offset, const uint8_t* buffer, uint64_t size);
 
 /**
  * @brief 读取整个文件内容到内存
@@ -54,6 +55,8 @@ ErrorCode AsyncWriteAll(const std::string& path, const std::vector<uint8_t>& con
 /// 独占创建并写入；created 表示调用者已拥有该路径，写入失败时由调用者清理。
 ErrorCode WriteNewFile(const std::string& path, const std::vector<uint8_t>& data, bool& created,
                        ErrorCode collision_error = ErrorCode::IO_ERROR);
+ErrorCode WriteNewFile(const std::string& path, const uint8_t* data, size_t size, bool& created,
+                       ErrorCode collision_error = ErrorCode::IO_ERROR);
 
 /// 独占创建镜像并写入首段。路径冲突返回 INVALID_VOLUME_ID。
 ErrorCode CreateVolumeFile(const std::string& path, const std::vector<uint8_t>& header);
@@ -76,7 +79,7 @@ ErrorCode AsyncWriteAt(const std::string& path,
 /**
  * @brief 将源文件的前 size 字节流式拷贝到目标文件的指定偏移
  *
- * 以固定大小块循环 pread/pwrite，内存占用与 size 无关；
+ * 按最多 1 MiB 的块循环 pread/pwrite；
  * 不截断目标文件，目标文件须已存在（通常由先写入卷头创建）。
  *
  * @param src_path 源文件路径
@@ -89,6 +92,9 @@ ErrorCode CopyFileAt(const std::string& src_path,
                      const std::string& dst_path,
                      uint64_t dst_offset,
                      uint64_t size);
+
+/// 借用已打开的目标句柄。调用方保证并发写入区间不重叠，收齐任务后负责同步和关闭。
+ErrorCode CopyFileAt(const std::string& src_path, int dst_fd, uint64_t dst_offset, uint64_t size);
 
 /**
  * @brief 将文件数据刷到存储设备

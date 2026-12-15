@@ -1,6 +1,7 @@
 #include "volume_manager.h"
 #include "slice_output.h"
 #include <algorithm>
+#include <cstring>
 #include <filesystem>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -102,6 +103,23 @@ struct FileReadTask::State {
                 return ErrorCode::INVALID_VOLUME_FORMAT;
             return ReadExactAt(fd, m.offset_in_volume + pos, data, size);
         };
+        // 定界器单线程顺序扫描，相邻帧头及三字节块头复用同一段预读。
+        // 解码线程独立 pread，不共享这块可变缓冲区。
+        uint8_t headers[4096];
+        uint64_t first = 0, end = 0;
+        CompressionUtils::FrameReader readHeader = [&](uint64_t pos, uint8_t* data, size_t size) {
+            if (pos > m.compressed_size || size > m.compressed_size - pos || size > sizeof(headers))
+                return ErrorCode::INVALID_VOLUME_FORMAT;
+            if (pos < first || pos + size > end) {
+                const size_t n = std::min<uint64_t>(sizeof(headers), m.compressed_size - pos);
+                const auto ret = read(pos, headers, n);
+                if (ret != ErrorCode::SUCCESS) return ret;
+                first = pos;
+                end = pos + n;
+            }
+            std::memcpy(data, headers + (pos - first), size);
+            return ErrorCode::SUCCESS;
+        };
         Window window;
         const auto workers = std::min<size_t>(4, pool.Size());
         uint64_t offset = 0, index = m.slice_start;
@@ -109,10 +127,10 @@ struct FileReadTask::State {
         while (offset < m.compressed_size || !window.jobs.empty()) {
             while (offset < m.compressed_size && window.jobs.size() < workers) {
                 if (index >= m.slice_end) return ErrorCode::INVALID_VOLUME_FORMAT;
-                // 单帧记录已知完整压缩长度，解码器还会校验恰好读到一个完整帧。
-                uint64_t length = m.compressed_size;
-                if (m.slice_end - m.slice_start > 1) {
-                    auto ret = CompressionUtils::FindFrameSize(read, offset, m.compressed_size - offset, length);
+                // 本卷最后一帧的长度就是记录余量。解码器仍要求恰好一个完整帧。
+                uint64_t length = m.compressed_size - offset;
+                if (index + 1 < m.slice_end) {
+                    auto ret = CompressionUtils::FindFrameSize(readHeader, offset, m.compressed_size - offset, length);
                     if (ret != ErrorCode::SUCCESS) return ret;
                 }
                 auto& job = window.jobs.emplace_back();

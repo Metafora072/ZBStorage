@@ -14,7 +14,7 @@ namespace volumemanager {
  * @brief 选批候选条目
  */
 struct Candidate {
-    uint64_t id = 0;            // 唯一标识（当前为 inode）
+    uint64_t id = 0;            // 调用方提供的标识，池内选批使用快照下标
     uint64_t cost = 0;          // 压缩后大小 + 序列化元数据大小
     uint64_t meta = 0;          // 其中元数据部分，用于 32 位元数据区校验
     uint32_t first_round = 0;   // 入池轮次，决定组间优先级
@@ -31,11 +31,17 @@ struct Batch {
 };
 
 /**
- * @brief 从候选中选出一卷的批次
- * @param candidates 候选集合（内部按 (first_round, seq) 排序，输入顺序不影响结果）
+ * @brief 从 ID 唯一的候选中选一卷，按轮次升序、成本降序、入池序号升序贪心选取。
+ * @param items 按值传递，排序不改变调用方保留的快照。排序键相同时按 ID 升序。
+ */
+Batch SelectUniqueBatch(std::vector<Candidate> items, uint64_t capacity, uint64_t header);
+
+/**
+ * @brief 支持重复 ID 的通用选批入口
+ * @param candidates 同一 ID 保留 (first_round, seq) 最早的记录，两者相同时保留输入首条
  * @param capacity 单卷容量
  * @param header 卷头大小（每个卷只计一次）
- * @param patch_rounds 收尾补洞的最大轮数
+ * @param patch_rounds 兼容旧调用，单次扫描已覆盖所有候选，此参数不再影响结果
  * @return 满足 bytes + header <= capacity、id 不重复的批次；无可行条目时返回空批
  */
 Batch SelectBatch(const std::vector<Candidate>& candidates,

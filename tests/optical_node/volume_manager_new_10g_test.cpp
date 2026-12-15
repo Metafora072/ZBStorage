@@ -1,13 +1,16 @@
 // 由 run_volume_manager_new_10g_test.sh 在独立工作目录中分进程调用。
 #include "volume_manager.h"
+#include "pack_selector.h"
 #include "serializer.h"
 #include <algorithm>
 #include <chrono>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iostream>
 #include <random>
+#include <set>
 #include <stdexcept>
 #include <sys/resource.h>
 #include <zstd.h>
@@ -154,6 +157,42 @@ void Verify(const std::string& path, const std::string& original, uint64_t inode
     }
 }
 
+void CheckPackSelector() {
+    constexpr uint64_t header = VOLUME_METADATA_SIZE;
+    const std::vector<Candidate> snapshot{
+        {0, 600, 80, 1, 4}, {1, 300, 72, 0, 2}, {2, 300, 71, 0, 1},
+        {3, 400, 75, 0, 3}, {4, 100, 67, 1, 5}};
+    const auto exact = SelectUniqueBatch(snapshot, header + 1000, header);
+    Require(exact.ids == std::vector<uint64_t>{3, 2, 1} && exact.bytes == 1000 &&
+            exact.meta_bytes == 218, "wrong round, cost or sequence priority");
+    const auto skip = SelectUniqueBatch(snapshot, header + 800, header);
+    Require(skip.ids == std::vector<uint64_t>{3, 2, 4} && skip.bytes == 800 &&
+            skip.meta_bytes == 213, "stopped at an oversized candidate");
+    for (size_t i = 0; i < snapshot.size(); ++i)
+        Require(snapshot[i].id == i, "selector reordered the caller's snapshot");
+
+    const std::vector<Candidate> repeated{
+        {7, 900, 75, 1, 4}, {7, 650, 70, 0, 3}, {7, 400, 67, 0, 1}, {9, 500, 68, 0, 2}};
+    for (uint32_t rounds : {0u, 2u}) {
+        auto batch = SelectBatch(repeated, header + 1300, header, rounds);
+        Require(batch.ids == std::vector<uint64_t>{9, 7} && batch.bytes == 900 &&
+                batch.meta_bytes == 135, "generic selection lost earliest record");
+    }
+    const auto tied = SelectBatch({{2, 400, 67, 0, 0}, {1, 400, 67, 0, 0}}, header + 400, header, 2);
+    Require(tied.ids == std::vector<uint64_t>{1}, "ambiguous priority did not use ID");
+
+    constexpr uint64_t limit = UINT32_MAX - header;
+    const auto meta = SelectUniqueBatch({{1, limit, limit - 67, 0, 1}, {2, 100, 68, 0, 2},
+                                         {3, 67, 67, 0, 3}}, 10 * 1024 * MiB, header);
+    Require(meta.ids == std::vector<uint64_t>{1, 3} && meta.meta_bytes == limit,
+            "metadata budget was not enforced independently");
+    const auto large = SelectUniqueBatch({{1, UINT64_MAX - header, 67, 0, 1},
+                                          {2, 100, 67, 0, 2}}, UINT64_MAX, header);
+    Require(large.ids == std::vector<uint64_t>{1}, "overflow in cost check");
+    Require(SelectUniqueBatch(snapshot, header, header).ids.empty() &&
+            SelectBatch({}, 1024, header, 2).ids.empty(), "empty selection expected");
+}
+
 void CheckMetadata() {
     static_assert(VOLUME_METADATA_SIZE == 64 && FILE_METADATA_BASE_SIZE == 67);
     FileMetadata original, decoded;
@@ -230,6 +269,10 @@ void CheckMetadata() {
 }
 
 // 用小样本覆盖写缓存边界、后续分组出错时的回滚和同一组 inode 重试。
+size_t OpenFiles() {
+    return std::distance(fs::directory_iterator("/proc/self/fd"), fs::directory_iterator{});
+}
+
 void CheckCache() {
     VolumeManager vm(32 * MiB);
     vm.temp_dir_ = "tmp/";
@@ -250,13 +293,21 @@ void CheckCache() {
     const auto collision = vm.temp_dir_ + "v0_i6.zst";
     std::ofstream(collision) << 'x';
     Require(vm.AddFilesToCollect(names, ids) == ErrorCode::IO_ERROR, "missing staging error");
-    Require(vm.GetCacheFileCount() == 0 && vm.GetTempBytes() == 0 && vm.GetPoolBytes() == 0,
+    Require(vm.GetCacheFileCount() == 0 && vm.GetTempBytes() == 0 && vm.GetPoolBytes() == 0 &&
+            !vm.GetProcessingMemoryStats().reserved_bytes,
             "failed batch left pending entries");
     Require(fs::file_size(collision) == 1 && fs::remove(collision) && fs::is_empty("tmp"),
             "staging cleanup mismatch");
     Check(vm.AddFilesToCollect(names, ids), "retry same batch");
+    const auto fds = OpenFiles();
+    std::vector<uint8_t> saved;
+    Check(AsyncReadAll(collision, saved), "save staged entry");
+    fs::resize_file(collision, 0);
+    Require(vm.ForceSeal() == ErrorCode::IO_ERROR && !vm.GetMountedVolumeCount() &&
+            OpenFiles() == fds, "copy failure leaked image or descriptor");
+    Check(AsyncWriteAll(collision, saved), "restore staged entry");
     Check(vm.ForceSeal(), "seal retry");
-    Require(vm.GetMountedVolumeCount() == 1, "retry volume missing");
+    Require(vm.GetMountedVolumeCount() == 1 && OpenFiles() == fds, "retry image or descriptor mismatch");
     const auto volume = vm.GetMountedVolumeIds().front();
     Check(vm.SetReadDir("read"), "SetReadDir");
     auto restore = [&] {
@@ -269,7 +320,209 @@ void CheckCache() {
     restore();
     Check(vm.ReleaseVolumeImage(volume), "release retry");
     Require(fs::is_empty("tmp") && !vm.GetTempBytes(), "retry cleanup incomplete");
-    std::cout << "PASS cache\n";
+}
+
+// 一个整帧的处理额度同时供普通文件、缓存刷新和分片使用。
+void CheckProcessingMemory() {
+    SliceOptions options;
+    options.slice_bytes = options.threshold_bytes = MiB;
+    options.window = 4;
+    const uint64_t limit = MiB + ZSTD_compressBound(MiB);
+    std::ofstream("input/long", std::ios::binary) << std::string(5 * MiB + 1, 'x');
+    for (uint64_t cache : {uint64_t{0}, 8 * MiB}) {
+        VolumeManager vm(16 * MiB, 3, options, limit);
+        vm.temp_dir_ = "tmp/";
+        vm.SetMaxCacheSize(cache);
+        Check(vm.SetReadDir("read"), "set memory test output");
+        const std::string collision = "tmp/v0_i5_s1.zst";
+        std::ofstream(collision) << 'z';
+        Require(vm.AddFileToCollect("input/long", 5) == ErrorCode::IO_ERROR &&
+                !vm.GetProcessingMemoryStats().reserved_bytes && !vm.GetTempBytes() &&
+                fs::remove(collision) && fs::is_empty("tmp"), "failed slice leaked resources");
+        auto ordinary = std::async(std::launch::async, [&] {
+            Check(vm.AddFilesToCollect(std::vector<std::string>(4, "input/block"), {1, 2, 3, 4}),
+                  "concurrent ordinary writes");
+            Check(vm.FlushCache(), "concurrent flush");
+        });
+        Check(vm.AddFilesToCollect({{"input/long", 5}, {"input/block", 6}}), "retry mixed writes");
+        ordinary.get();
+        Check(vm.ForceSeal(), "seal mixed writes");
+        const auto stats = vm.GetProcessingMemoryStats();
+        Require(stats.limit_bytes == limit && stats.peak_bytes == limit && !stats.reserved_bytes,
+                "shared processing budget mismatch");
+        const auto volume = vm.GetMountedVolumeIds().at(0);
+        for (uint64_t inode = 1; inode <= 6; ++inode) {
+            std::string path;
+            Check(vm.ReadFile(volume, inode, path), "read mixed writes");
+            Verify(path, inode == 5 ? "input/long" : "input/block", inode, volume, inode == 5 ? 6 : 1);
+            fs::remove_all(path);
+        }
+        Check(vm.ReleaseVolumeImage(volume), "release mixed writes");
+    }
+    VolumeManager small(16 * MiB, 3, options, limit - 1);
+    small.temp_dir_ = "tmp/";
+    Require(small.AddFileToCollect("input/long", 5) == ErrorCode::OUT_OF_MEMORY &&
+            !small.GetProcessingMemoryStats().reserved_bytes && !small.GetTempBytes(),
+            "oversized explicit frame should fail without waiting");
+}
+
+// 同一个暂存段的条目可以进不同卷。第二次取号和第一次尾卷拷贝分别失败一次。
+void CheckSegments(uint64_t cache) {
+    struct SegmentReceiver final : IPackReporter {
+        size_t requests = 0;
+        std::vector<uint64_t> volumes;
+        ErrorCode RequestVolumeId(uint64_t& id) override {
+            if (++requests == 2) return ErrorCode::IO_ERROR;
+            id = firstVolume + volumes.size();
+            return ErrorCode::SUCCESS;
+        }
+        ErrorCode OnPackFinished(const PackReport& report) override {
+            if (report.result != ErrorCode::SUCCESS) return report.result;
+            fs::rename(report.volume_path, Image(report.volume_id));
+            volumes.push_back(report.volume_id);
+            return ErrorCode::SUCCESS;
+        }
+    } receiver;
+    VolumeManager vm(64 * 1024, 5);
+    vm.temp_dir_ = "tmp/";
+    vm.SetMaxCacheSize(cache);
+    vm.SetPackReporter(&receiver);
+    Check(vm.SetReadDir("read"), "segment read directory");
+    std::mt19937 rng(411);
+    std::vector<CollectFileInfo> files;
+    for (uint64_t id = 1; id <= 24; ++id) {
+        const auto path = "input/segment-" + std::to_string(id);
+        std::string bytes(4096, 0);
+        std::generate_n(bytes.begin(), 3100, [&] { return static_cast<char>(rng()); });
+        std::ofstream(path, std::ios::binary) << bytes;
+        files.push_back({path, id});
+    }
+    Check(vm.AddFilesToCollect(std::move(files)), "segment input");
+    Check(vm.FlushCache(), "segment staging");
+    Require(vm.GetTempBytes() == vm.GetPoolBytes() &&
+            std::distance(fs::directory_iterator("tmp"), fs::directory_iterator{}) == 2,
+            "expected two shared segments");
+    Require(vm.ForceSeal() == ErrorCode::IO_ERROR && receiver.volumes.size() == 1 &&
+            !vm.GetInflightCount() && !vm.GetReservedImageBytes(), "failed second bind not rolled back");
+    const auto held = vm.GetTempBytes();
+    uint64_t physical = 0;
+    std::string path;
+    for (const auto& file : fs::directory_iterator("tmp")) {
+        physical += file.file_size();
+        path = file.path().string();
+    }
+    Require(held > vm.GetPoolBytes() && held == physical + vm.pack_pool_.size() * FILE_METADATA_BASE_SIZE,
+            "partially consumed segment lost disk charges");
+    std::vector<uint8_t> saved;
+    Check(AsyncReadAll(path, saved), "save shared segment");
+    fs::resize_file(path, saved.size() - 1);
+    Require(vm.ForceSeal() == ErrorCode::IO_ERROR && vm.GetTempBytes() == held &&
+            vm.GetInflightCount() && !vm.GetReservedImageBytes(), "truncated segment lost bound batch");
+    Check(AsyncWriteAll(path, saved), "repair shared segment");
+    Check(vm.ForceSeal(), "retry shared segment");
+    Require(receiver.requests == 3 && receiver.volumes.size() == 2 && !vm.GetTempBytes() &&
+            fs::is_empty("tmp"), "duplicate reservation or leftover segment");
+    std::set<uint64_t> seen;
+    for (auto volume : receiver.volumes) {
+        Check(vm.MountVolume(Image(volume)), "mount segment image");
+        for (uint64_t id = 1; id <= 24; ++id) {
+            FileMetadata m;
+            if (vm.GetFileMetadata(volume, id, m) == ErrorCode::INODE_NOT_FOUND) continue;
+            Require(seen.insert(id).second, "duplicate packed entry");
+            Check(vm.ReadFile(volume, id, path), "restore segment entry");
+            Verify(path, "input/segment-" + std::to_string(id), id, volume, 1);
+            fs::remove(path);
+        }
+        Check(vm.ReleaseVolumeImage(volume), "release segment image");
+    }
+    Require(seen.size() == 24, "missing segment entries");
+}
+
+void CheckBatchRollback() {
+    VolumeManager vm(16 * MiB);
+    vm.temp_dir_ = "tmp/";
+    vm.SetMaxCacheSize(0);
+    // 前面包含共享段和多轮独立任务。最后一轮发生路径冲突，已派发的任务必须全部回收。
+    std::ofstream("input/large-block", std::ios::binary) << std::string(65537, 'a');
+    std::vector<CollectFileInfo> files;
+    for (uint64_t id = 1; id <= 640; ++id)
+        files.push_back({id <= 512 ? "input/segment-1" : "input/large-block", id});
+    const std::string occupied = "tmp/v0_i638.zst";
+    std::ofstream(occupied) << "occupied";
+    Require(vm.AddFilesToCollect(files) == ErrorCode::IO_ERROR && !vm.GetTempBytes() &&
+            !vm.GetProcessingMemoryStats().reserved_bytes && fs::file_size(occupied) == 8 &&
+            fs::remove(occupied) && fs::is_empty("tmp"), "failed batch leaked staging or a worker");
+    Check(vm.AddFilesToCollect(std::move(files)), "retry rolled back batch");
+    Check(vm.ForceSeal(), "seal rolled back batch");
+    const auto id = vm.GetMountedVolumeIds().at(0);
+    Require(vm.mounted_volumes_.at(id).file_count == 640, "incomplete batch after retry");
+    Check(vm.ReleaseVolumeImage(id), "release batch image");
+}
+
+void CheckConcurrentSeal() {
+    struct Receiver final : IPackReporter {
+        uint64_t next = firstVolume;
+        std::set<uint64_t> seen;
+        ErrorCode RequestVolumeId(uint64_t& id) override {
+            id = next++;
+            return ErrorCode::SUCCESS;
+        }
+        ErrorCode OnPackFinished(const PackReport& report) override {
+            if (report.result != ErrorCode::SUCCESS) return report.result;
+            for (auto id : report.inode_ids)
+                if (!seen.insert(id).second) return ErrorCode::INVALID_PARAMETER;
+            fs::remove(report.volume_path);
+            return ErrorCode::SUCCESS;
+        }
+    } receiver;
+    VolumeManager vm(2 * MiB, 8);
+    vm.temp_dir_ = "tmp/";
+    vm.SetPackReporter(&receiver);
+    std::ofstream("input/shared", std::ios::binary) << std::string(4096, 's');
+    constexpr size_t batches = 16, batch = 256;
+    auto collect = [&](uint64_t start) {
+        for (size_t j = 0; j < batches; ++j) {
+            std::vector<CollectFileInfo> files;
+            for (size_t i = 0; i < batch; ++i) files.push_back({"input/shared", start++});
+            Check(vm.AddFilesToCollect(std::move(files)), "concurrent collection");
+            if (j % 3 == 0) Check(vm.FlushCache(), "concurrent cache flush");
+        }
+    };
+    auto first = std::async(std::launch::async, collect, 1);
+    auto second = std::async(std::launch::async, collect, batches * batch + 1);
+    auto seal = [&] {
+        for (size_t i = 0; i < batches; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            Check(vm.ForceSeal(), "concurrent seal");
+        }
+    };
+    auto other = std::async(std::launch::async, seal);
+    seal();
+    first.get();
+    second.get();
+    other.get();
+    Check(vm.ForceSeal(), "drain concurrent inputs");
+    Require(receiver.seen.size() == 2 * batches * batch && !vm.GetTempBytes() &&
+            !vm.GetCacheSize() && !vm.GetProcessingMemoryStats().reserved_bytes && fs::is_empty("tmp"),
+            "concurrent seal lost an entry or leaked a reservation");
+}
+
+void CheckCompressionLevels() {
+    std::vector<uint8_t> input(64 * 1024), frame, decoded, reference(ZSTD_compressBound(input.size()));
+    std::mt19937 rng(123);
+    std::generate(input.begin(), input.end(), [&] { return rng() % 11; });
+    for (int level : {1, 7, 3, 1}) {
+        Check(CompressionUtils::CompressDataZstd(input, frame, level), "switch compression level");
+        std::unique_ptr<ZSTD_CCtx, decltype(&ZSTD_freeCCtx)> fresh(ZSTD_createCCtx(), ZSTD_freeCCtx);
+        Require(fresh && !ZSTD_isError(ZSTD_CCtx_setParameter(fresh.get(), ZSTD_c_compressionLevel, level)) &&
+                !ZSTD_isError(ZSTD_CCtx_setParameter(fresh.get(), ZSTD_c_checksumFlag, 1)), "reference context");
+        const auto n = ZSTD_compress2(fresh.get(), reference.data(), reference.size(), input.data(), input.size());
+        Require(n == frame.size() && n > 4 && (frame[4] & 4) &&
+                std::equal(frame.begin(), frame.end(), reference.begin()), "stale compression parameters");
+        frame.back() ^= 1;
+        Require(CompressionUtils::DecompressDataZstd(frame, decoded) != ErrorCode::SUCCESS,
+                "corrupt checksum accepted after level switch");
+    }
 }
 
 // 旧版写出的无校验和帧仍可读，允许它与新帧出现在同一段数据中。
@@ -447,6 +700,49 @@ void CheckSingleFrameTail() {
     fs::remove_all(path);
 }
 
+void CheckSliceCleanup() {
+    SliceOptions options;
+    options.slice_bytes = MiB;
+    options.window = 4;
+    VolumeManager vm(7 * MiB / 2, 3, options);
+    vm.temp_dir_ = "tmp/session/";
+    fs::create_directory(vm.temp_dir_);
+    FileMetadata meta;
+    meta.inode_id = 17;
+    meta.file_size = meta.total_file_size = 7 * MiB;
+    std::mt19937_64 rng(7);
+    std::vector<uint64_t> data(meta.file_size / sizeof(uint64_t));
+    std::generate(data.begin(), data.end(), [&] { return rng(); });
+    const std::string source = "input/original";
+    std::ofstream(source, std::ios::binary).write(reinterpret_cast<const char*>(data.data()), meta.file_size);
+    StagedSliceRange tail;
+    const auto fds = OpenFiles();
+    auto cancel = [](const auto&) { return ErrorCode::IO_ERROR; };
+    Require(vm.StageSliceFile(source, meta, cancel, tail) == ErrorCode::IO_ERROR &&
+            !vm.GetProcessingMemoryStats().reserved_bytes && !vm.GetTempBytes() &&
+            !vm.GetSliceBudgetStats().flight_used && fs::is_empty(vm.temp_dir_) && OpenFiles() == fds,
+            "cancelled session leaked resources");
+    // 第一卷交接时替换路径，最后一个尚未派发的分片仍应从原文件读取。
+    size_t fronts = 0;
+    auto consume = [&](const auto&) {
+        if (!fronts++) {
+            fs::rename(source, source + ".old");
+            std::ofstream(source).close();
+            fs::resize_file(source, meta.file_size);
+        }
+        return ErrorCode::SUCCESS;
+    };
+    Check(vm.StageSliceFile(source, meta, consume, tail), "retry cancelled session");
+    Require(fronts == 2 && tail.frames.size() == 1 && OpenFiles() == fds, "unexpected tail or descriptor leak");
+    std::vector<uint8_t> frame, decoded;
+    Check(AsyncReadAll(tail.frames.front().path, frame), "read final frame");
+    Check(CompressionUtils::DecompressDataZstd(frame, decoded), "decode final frame");
+    Require(decoded.size() == MiB && !std::memcmp(decoded.data(),
+            reinterpret_cast<const char*>(data.data()) + 6 * MiB, MiB), "read replacement file");
+    vm.ReleaseSliceRange(tail);
+    Require(!vm.GetTempBytes() && !vm.GetProcessingMemoryStats().reserved_bytes, "retry leaked resources");
+}
+
 void Pack(VolumeManager& vm, const std::string& scenario, size_t count) {
     Check(vm.SetBasePath("input"), "SetBasePath");
     const size_t batch = scenario == "chunked" ? 8 : count;
@@ -532,18 +828,27 @@ void Restore(VolumeManager& vm, bool cross, size_t count) {
 
 int main(int argc, char** argv) try {
     if (argc == 2 && std::string(argv[1]) == "metadata") {
+        CheckPackSelector();
         CheckMetadata();
         std::cout << "PASS metadata\n";
         return 0;
     }
     if (argc == 2 && std::string(argv[1]) == "cache") {
         CheckCache();
+        CheckProcessingMemory();
+        CheckSegments(0);
+        CheckSegments(cacheBytes);
+        CheckBatchRollback();
+        CheckConcurrentSeal();
+        std::cout << "PASS cache\n";
         return 0;
     }
     if (argc == 2 && std::string(argv[1]) == "slices") {
+        CheckCompressionLevels();
         CheckLegacyFrame();
         CheckSlices();
         CheckSingleFrameTail();
+        CheckSliceCleanup();
         std::cout << "PASS slices\n";
         return 0;
     }

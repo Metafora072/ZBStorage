@@ -50,7 +50,9 @@ bool EnsureParentDirectory(const std::string& path) {
     return CreateDirectories(parent) == ErrorCode::SUCCESS;
 }
 
-ErrorCode WriteExact(int fd, uint64_t offset, const uint8_t* buffer, uint64_t size) {
+} // namespace
+
+ErrorCode WriteExactAt(int fd, uint64_t offset, const uint8_t* buffer, uint64_t size) {
     uint64_t total = 0;
     while (total < size) {
         ssize_t ret = pwrite(fd, buffer + total, static_cast<size_t>(size - total),
@@ -67,12 +69,13 @@ ErrorCode WriteExact(int fd, uint64_t offset, const uint8_t* buffer, uint64_t si
     return ErrorCode::SUCCESS;
 }
 
+namespace {
 ErrorCode CopyBytes(int src_fd, int dst_fd, uint64_t dst_offset, uint64_t size) {
-    // 固定 1 MiB 块：峰值内存只与并发任务数有关，与文件大小无关。
+    // 小文件只申请实际长度，大文件按 1 MiB 流式拷贝。
     constexpr uint64_t kCopyBlockSize = 1024 * 1024;
     std::vector<uint8_t> buffer;
     try {
-        buffer.resize(static_cast<size_t>(kCopyBlockSize));
+        buffer.resize(static_cast<size_t>(std::min(size, kCopyBlockSize)));
     } catch (const std::bad_alloc&) {
         return ErrorCode::OUT_OF_MEMORY;
     }
@@ -85,7 +88,7 @@ ErrorCode CopyBytes(int src_fd, int dst_fd, uint64_t dst_offset, uint64_t size) 
         if (ret != ErrorCode::SUCCESS) {
             break;
         }
-        ret = WriteExact(dst_fd, dst_offset + done, buffer.data(), chunk);
+        ret = WriteExactAt(dst_fd, dst_offset + done, buffer.data(), chunk);
         if (ret != ErrorCode::SUCCESS) {
             break;
         }
@@ -169,7 +172,7 @@ ErrorCode AsyncWriteAll(const std::string& path, const std::vector<uint8_t>& con
 
     ErrorCode ret = ErrorCode::SUCCESS;
     if (!content.empty()) {
-        ret = WriteExact(fd, 0, content.data(), static_cast<uint64_t>(content.size()));
+        ret = WriteExactAt(fd, 0, content.data(), static_cast<uint64_t>(content.size()));
     }
 
     close(fd);
@@ -178,11 +181,16 @@ ErrorCode AsyncWriteAll(const std::string& path, const std::vector<uint8_t>& con
 
 ErrorCode WriteNewFile(const std::string& path, const std::vector<uint8_t>& data, bool& created,
                        ErrorCode collision_error) {
+    return WriteNewFile(path, data.data(), data.size(), created, collision_error);
+}
+
+ErrorCode WriteNewFile(const std::string& path, const uint8_t* data, size_t size, bool& created,
+                       ErrorCode collision_error) {
     created = false;
     const int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
     if (fd < 0) return errno == EEXIST ? collision_error : ErrorCode::IO_ERROR;
     created = true;
-    ErrorCode ret = WriteExact(fd, 0, data.data(), data.size());
+    ErrorCode ret = WriteExactAt(fd, 0, data, size);
     if (close(fd) != 0) ret = ErrorCode::IO_ERROR;
     return ret;
 }
@@ -244,18 +252,18 @@ ErrorCode AsyncWriteAt(const std::string& path,
 
     ErrorCode ret = ErrorCode::SUCCESS;
     if (!content.empty()) {
-        ret = WriteExact(fd, offset, content.data(), static_cast<uint64_t>(content.size()));
+        ret = WriteExactAt(fd, offset, content.data(), static_cast<uint64_t>(content.size()));
     }
 
     close(fd);
     return ret;
 }
 
-ErrorCode CopyFileAt(const std::string& src_path,
-                     const std::string& dst_path,
-                     uint64_t dst_offset,
-                     uint64_t size) {
-    int src_fd = open(src_path.c_str(), O_RDONLY);
+namespace {
+// 路径入口在源文件校验成功后才创建非空目标。句柄入口不负责目标的生命周期。
+ErrorCode CopyFileImpl(const std::string& src_path, int dst_fd, const std::string* dst_path,
+                       uint64_t dst_offset, uint64_t size) {
+    int src_fd = open(src_path.c_str(), O_RDONLY | O_CLOEXEC);
     if (src_fd < 0) {
         return ErrorCode::FILE_NOT_FOUND;
     }
@@ -268,26 +276,32 @@ ErrorCode CopyFileAt(const std::string& src_path,
         return ErrorCode::IO_ERROR;
     }
 
-    if (size == 0) {
+    if (!size) {
         close(src_fd);
         return ErrorCode::SUCCESS;
     }
-
-    if (!EnsureParentDirectory(dst_path)) {
-        close(src_fd);
-        return ErrorCode::IO_ERROR;
+    if (dst_path) {
+        if (EnsureParentDirectory(*dst_path))
+            dst_fd = open(dst_path->c_str(), O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
+        if (dst_fd < 0) {
+            close(src_fd);
+            return ErrorCode::IO_ERROR;
+        }
     }
-
-    int dst_fd = open(dst_path.c_str(), O_WRONLY | O_CREAT, 0644);
-    if (dst_fd < 0) {
-        close(src_fd);
-        return ErrorCode::IO_ERROR;
-    }
-
     ErrorCode ret = CopyBytes(src_fd, dst_fd, dst_offset, size);
-    close(dst_fd);
+    if (dst_path && close(dst_fd) != 0) ret = ErrorCode::IO_ERROR;
     close(src_fd);
     return ret;
+}
+} // namespace
+
+ErrorCode CopyFileAt(const std::string& src_path, int dst_fd, uint64_t dst_offset, uint64_t size) {
+    return CopyFileImpl(src_path, dst_fd, nullptr, dst_offset, size);
+}
+
+ErrorCode CopyFileAt(const std::string& src_path, const std::string& dst_path,
+                     uint64_t dst_offset, uint64_t size) {
+    return CopyFileImpl(src_path, -1, &dst_path, dst_offset, size);
 }
 
 ErrorCode SyncFile(const std::string& path) {

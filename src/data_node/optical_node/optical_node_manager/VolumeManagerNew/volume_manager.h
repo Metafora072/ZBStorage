@@ -74,6 +74,14 @@ struct StagedSlice {
     uint64_t compressed_bytes;
 };
 
+// 小文件暂存段写完后只读。存活条目数与尚未释放的已消费字节由 state_mutex_ 保护。
+struct StagingSegment {
+    std::string path;
+    uint64_t size = 0;
+    size_t live = 0;
+    uint64_t retired = 0;
+};
+
 /**
  * @brief 已压缩条目：打包池与 in-flight 的统一表示
  */
@@ -85,6 +93,8 @@ struct PackEntry {
     uint32_t first_round = 0;   // 入池时的打包轮次
     std::vector<StagedSlice> frames; // slice 范围内的临时帧，按全文件序号排列
     uint64_t seq = 0;           // 入池序号，保证同轮内顺序稳定
+    std::shared_ptr<StagingSegment> segment;
+    uint64_t segment_offset = 0;
 };
 
 struct CollectFileInfo {
@@ -140,6 +150,13 @@ struct SliceBudgetStats {
     uint64_t flight_used;
 };
 
+// 本实例写入任务的缓冲区预留，不含驻留的写缓存、Zstd 工作区和临时盘额度。
+struct ProcessingMemoryStats {
+    uint64_t limit_bytes;
+    uint64_t reserved_bytes;
+    uint64_t peak_bytes;
+};
+
 /**
  * @brief 卷镜像管理器类
  */
@@ -149,9 +166,12 @@ public:
      * @brief 构造函数
      * @param volume_size 卷镜像大小限制（字节），默认1GB
      * @param pack_factor 临时盘预算倍率 Z，默认3（temp_budget_ = Z * volume_size）
+     * @param processing_bytes 普通文件与分片共用的处理内存上限。0 按一个 256 MiB
+     *        普通文件及其压缩上界计算，关闭写缓存不影响此上限。
      */
     explicit VolumeManager(uint64_t volume_size = 1024 * 1024 * 1024,
-                           uint64_t pack_factor = 3, SliceOptions slices = {});
+                           uint64_t pack_factor = 3, SliceOptions slices = {},
+                           uint64_t processing_bytes = 0);
 
     /**
      * @brief 析构函数
@@ -264,7 +284,7 @@ public:
     size_t GetCacheFileCount() const;
 
     /**
-     * @brief 强制刷新缓存：串行执行，批量并行压缩暂存条目并写入 v0_i<inode>.zst
+     * @brief 强制刷新缓存，批量压缩并写入独立文件或小文件暂存段
      * @return ErrorCode 操作结果；成功条目入池，额度不足或 I/O 错误的条目留在缓存中重试
      */
     ErrorCode FlushCache();
@@ -386,6 +406,7 @@ public:
                              const SliceFrontConsumer& seal_front, StagedSliceRange& tail);
     void ReleaseSliceRange(StagedSliceRange& tail);
     SliceBudgetStats GetSliceBudgetStats() const;
+    ProcessingMemoryStats GetProcessingMemoryStats() const;
 
 private:
     // 受理和所有状态迁移由 state_mutex_ 保护。封卷调用保留状态引用，
@@ -424,6 +445,15 @@ private:
     ErrorCode ProcessSliced(const std::shared_ptr<SlicedFile>& file);
     void CompleteRecordLocked(const FileMetadata& meta, uint64_t admission);
     SliceOptions slices_;
+    // 在派发前预留，worker 不持有线程池名额等待内存。计数由 state_mutex_ 保护。
+    const uint64_t processing_limit_;
+    uint64_t processing_reserved_ = 0;
+    uint64_t processing_peak_ = 0;
+    static uint64_t ProcessingCost(uint64_t raw_bytes);
+    void ReserveProcessingLocked(uint64_t bytes);
+    void ReleaseProcessingLocked(uint64_t bytes);
+    template<class Cost, class Task>
+    ErrorCode RunProcessingTasks(size_t count, Cost cost, Task task);
     std::list<SliceSession*> slice_sessions_; // 已准入的文件，最早的文件享有优先份额
     std::list<SliceSession*> slice_waiters_;
     uint64_t candidate_bytes_ = 0;
@@ -498,17 +528,19 @@ private:
     bool cache_enabled_;             // 缓存是否启用
 
     std::mutex cleanup_mutex_; // 串行重试，防止重复删除已复用的路径
+    uint64_t retired_segment_bytes_ = 0; // 已消费但仍由同段其他条目占用的磁盘字节
     struct Residual { uint64_t bytes = 0, admission = 0; };
     std::unordered_map<std::string, Residual> residual_files_;
     static std::optional<uint64_t> RemoveOrMeasure(const std::string& path, uint64_t file_size);
     void RetryResidualCleanup(uint64_t cutoff = UINT64_MAX);
     void RecordResidualLocked(const std::string& path, std::optional<uint64_t> bytes, uint64_t admission = 0);
     void DiscardStaging(const std::string& path, uint64_t charge, uint64_t file_size,
-                        uint64_t admission = 0);
+                        uint64_t admission = 0, size_t entries = 1);
+    void ReleaseOrdinary(const PackEntry& entry, bool inflight);
     ErrorCode WriteStaging(const std::string& path, const std::vector<uint8_t>& data, uint64_t charge,
-                           uint64_t admission = 0);
-    ErrorCode PrepareOrdinary(FileMetadata metadata, const std::vector<uint8_t>& raw, PackEntry& staged,
-                              uint64_t admission);
+                           uint64_t admission, size_t entries);
+    template<class Input, class Publish>
+    ErrorCode StageOrdinary(size_t count, Input input, Publish publish);
     ErrorCode CommitStagedLocked(PackEntry& entry, bool ordinary = true);
 
     /** @brief 后台打包循环：高于高水位才启动，低于低水位才停 */

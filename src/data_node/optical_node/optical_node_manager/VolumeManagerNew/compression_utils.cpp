@@ -32,21 +32,37 @@ ErrorCode CompressionUtils::CompressDataZstd(const std::vector<uint8_t>& input,
         return ErrorCode::OUT_OF_MEMORY;
     }
 
-    // 每个并发任务独占上下文。普通文件和分片都在帧尾写入内容校验和。
-    std::unique_ptr<ZSTD_CCtx, decltype(&ZSTD_freeCCtx)> ctx(ZSTD_createCCtx(), ZSTD_freeCCtx);
+    size_t written;
+    const auto ret = CompressFrameZstd(input.data(), input.size(), output.data(), bound,
+                                       written, compression_level);
+    if (ret == ErrorCode::SUCCESS) output.resize(written);
+    return ret;
+}
+
+ErrorCode CompressionUtils::CompressFrameZstd(const uint8_t* input, size_t length,
+                                               uint8_t* output, size_t capacity, size_t& written,
+                                               int compression_level) {
+    if (!input || !length || !output || !capacity) return ErrorCode::INVALID_PARAMETER;
+    // 压缩上下文仅在线程内复用。每帧独立设置级别和校验和，避免继承上次任务的配置。
+    thread_local std::unique_ptr<ZSTD_CCtx, decltype(&ZSTD_freeCCtx)> ctx(nullptr, ZSTD_freeCCtx);
+    if (!ctx) ctx.reset(ZSTD_createCCtx());
     if (!ctx) return ErrorCode::OUT_OF_MEMORY;
     if (ZSTD_isError(ZSTD_CCtx_setParameter(ctx.get(), ZSTD_c_compressionLevel, compression_level)) ||
         ZSTD_isError(ZSTD_CCtx_setParameter(ctx.get(), ZSTD_c_checksumFlag, 1))) {
+        ctx.reset();
         return ErrorCode::SERIALIZATION_ERROR;
     }
-    const size_t compressed_size = ZSTD_compress2(
-        ctx.get(), output.data(), bound, input.data(), input.size());
+    const size_t compressed_size = ZSTD_compress2(ctx.get(), output, capacity, input, length);
 
+    // 高压缩级别可能申请很大的工作区，避免由空闲线程长期保留。
+    constexpr size_t max_retained_bytes = 2U << 20;
+    if (ZSTD_isError(compressed_size) || ZSTD_sizeof_CCtx(ctx.get()) > max_retained_bytes)
+        ctx.reset();
     if (ZSTD_isError(compressed_size)) {
         return ErrorCode::SERIALIZATION_ERROR;
     }
 
-    output.resize(compressed_size);
+    written = compressed_size;
     return ErrorCode::SUCCESS;
 }
 
@@ -55,7 +71,7 @@ namespace {
 template <class ReadBlock, class WriteBlock>
 ErrorCode DecodeFrames(uint64_t length, std::optional<uint64_t> expected_size,
                        ReadBlock read_block, WriteBlock write_block, FrameDecodeResult& result,
-                       uint64_t output_limit = UINT64_MAX) {
+                       uint64_t output_limit = UINT64_MAX, size_t input_block = ZSTD_DStreamInSize()) {
     FrameDecodeResult stats;
     if (length == 0) {
         if (expected_size.value_or(0) != 0) return ErrorCode::INVALID_VOLUME_FORMAT;
@@ -67,8 +83,7 @@ ErrorCode DecodeFrames(uint64_t length, std::optional<uint64_t> expected_size,
     if (!stream) return ErrorCode::OUT_OF_MEMORY;
     if (ZSTD_isError(ZSTD_initDStream(stream.get()))) return ErrorCode::SERIALIZATION_ERROR;
 
-    // 帧可由多个线程同时解码，每帧只保留 zstd 推荐的一块输入和一块输出。
-    const size_t input_block = ZSTD_DStreamInSize();
+    // 帧可由多个线程同时解码，每帧只保留一块输入和一块输出。
     const size_t block_size = std::min<uint64_t>(ZSTD_DStreamOutSize(), expected_size.value_or(output_limit));
     std::vector<uint8_t> buffer(std::max<size_t>(1, block_size));
     ZSTD_inBuffer input{};
@@ -200,7 +215,9 @@ ErrorCode CompressionUtils::DecodeFrameToStream(const FrameReader& read, uint64_
                                                uint64_t length, uint64_t output_limit,
                                                std::FILE* file, FrameDecodeResult& result) {
     if (!file) return ErrorCode::INVALID_PARAMETER;
-    std::vector<uint8_t> buffer(std::min<uint64_t>(length, ZSTD_DStreamInSize()));
+    // 镜像读回时合并连续的块读取，四个并发帧合计最多使用 2 MiB 输入缓冲。
+    constexpr size_t read_block = 512 * 1024;
+    std::vector<uint8_t> buffer(std::min<uint64_t>(length, read_block));
     auto input = [&](uint64_t pos, size_t size) -> const uint8_t* {
         return read(offset + pos, buffer.data(), size) == ErrorCode::SUCCESS ? buffer.data() : nullptr;
     };
@@ -208,7 +225,7 @@ ErrorCode CompressionUtils::DecodeFrameToStream(const FrameReader& read, uint64_
     auto write = [&](const uint8_t* data, size_t size) {
         return std::fwrite(data, 1, size, file) == size ? ErrorCode::SUCCESS : ErrorCode::IO_ERROR;
     };
-    auto ret = DecodeFrames(length, std::nullopt, input, write, stats, output_limit);
+    auto ret = DecodeFrames(length, std::nullopt, input, write, stats, output_limit, read_block);
     if (ret != ErrorCode::SUCCESS) return ret;
     if (stats.frame_count != 1 || !stats.output_bytes) return ErrorCode::INVALID_VOLUME_FORMAT;
     result = stats;

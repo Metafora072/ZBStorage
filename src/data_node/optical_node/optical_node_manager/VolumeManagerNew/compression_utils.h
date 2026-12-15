@@ -45,6 +45,11 @@ public:
                                        std::vector<uint8_t>& output,
                                        int compression_level = 3);
 
+    // 将非空输入压成独立帧。输入和输出区域不重叠，成功时返回实际写入长度。
+    static ErrorCode CompressFrameZstd(const uint8_t* input, size_t length,
+                                       uint8_t* output, size_t capacity, size_t& written,
+                                       int compression_level = 3);
+
     // 偏移相对于当前记录。调用方保证读取范围落在记录内。
     using FrameReader = std::function<ErrorCode(uint64_t, uint8_t*, size_t)>;
     static ErrorCode FindFrameSize(const FrameReader& read, uint64_t offset,

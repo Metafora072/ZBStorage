@@ -10,6 +10,7 @@
 #include <random>
 #include <stdexcept>
 #include <sys/resource.h>
+#include <zstd.h>
 
 namespace {
 namespace fs = std::filesystem;
@@ -271,6 +272,22 @@ void CheckCache() {
     std::cout << "PASS cache\n";
 }
 
+// 旧版写出的无校验和帧仍可读，允许它与新帧出现在同一段数据中。
+void CheckLegacyFrame() {
+    const std::vector<uint8_t> raw{'o', 'l', 'd'};
+    std::vector<uint8_t> frames(ZSTD_compressBound(raw.size()));
+    const auto size = ZSTD_compress(frames.data(), frames.size(), raw.data(), raw.size(), 3);
+    Require(!ZSTD_isError(size) && size > 4 && !(frames[4] & 4), "expected legacy frame");
+    frames.resize(size);
+    std::vector<uint8_t> current, decoded;
+    Check(CompressionUtils::CompressDataZstd({'n', 'e', 'w'}, current), "compress current frame");
+    frames.insert(frames.end(), current.begin(), current.end());
+    FrameDecodeResult stats;
+    Check(CompressionUtils::DecompressFramesToMemory(frames, 6, decoded, stats), "decode mixed frames");
+    Require(stats.frame_count == 2 && std::string(decoded.begin(), decoded.end()) == "oldnew",
+            "legacy frame compatibility");
+}
+
 // 小样本独立覆盖乱序多帧、跨片读取、重复读取、损坏及目录生命周期。
 void CheckSlices() {
     SliceOptions options;
@@ -351,6 +368,30 @@ void CheckSlices() {
     Require(meta.global_metadata == ArchiveBytes(1) && single.global_metadata.empty(),
             "freshly sealed metadata mismatch");
     std::fstream image(vm.mounted_volume_paths_.at(id), std::ios::binary | std::ios::in | std::ios::out);
+    // 检查实际写入的每一帧。单帧翻转负载末位，多帧只损坏尾帧校验和，保留帧头和长度。
+    for (const auto* record : {&single, &meta}) {
+        std::vector<uint8_t> frames(record->compressed_size);
+        image.seekg(record->offset_in_volume);
+        Require(image.read(reinterpret_cast<char*>(frames.data()), frames.size()).good(), "read frames");
+        size_t pos = 0;
+        for (auto i = record->slice_start; i < record->slice_end; ++i) {
+            Require(frames.size() - pos > 4 && (frames[pos + 4] & 4), "missing Zstd content checksum");
+            const auto n = ZSTD_findFrameCompressedSize(frames.data() + pos, frames.size() - pos);
+            Require(!ZSTD_isError(n) && n <= frames.size() - pos, "invalid frame extent");
+            pos += n;
+        }
+        Require(pos == frames.size() && pos > 5, "incorrect frame length");
+        const auto byte = pos - (record == &single ? 5 : 1);
+        image.seekp(record->offset_in_volume + byte);
+        image.put(static_cast<char>(frames[byte] ^ 1));
+        image.flush();
+        Require(image.good(), "inject frame corruption");
+        path.clear();
+        Require(vm.ReadFile(id, record->inode_id, path) == ErrorCode::INVALID_VOLUME_FORMAT &&
+                    path.empty() && fs::is_empty("read"), "checksum failure published data");
+        image.seekp(record->offset_in_volume + byte);
+        image.put(static_cast<char>(frames[byte]));
+    }
     image.seekp(meta.offset_in_volume);
     image.put(0);
     image.seekp(single.offset_in_volume);
@@ -500,6 +541,7 @@ int main(int argc, char** argv) try {
         return 0;
     }
     if (argc == 2 && std::string(argv[1]) == "slices") {
+        CheckLegacyFrame();
         CheckSlices();
         CheckSingleFrameTail();
         std::cout << "PASS slices\n";

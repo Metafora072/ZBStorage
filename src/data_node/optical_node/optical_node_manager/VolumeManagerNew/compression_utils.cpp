@@ -32,11 +32,15 @@ ErrorCode CompressionUtils::CompressDataZstd(const std::vector<uint8_t>& input,
         return ErrorCode::OUT_OF_MEMORY;
     }
 
-    // 执行压缩
-    size_t compressed_size = ZSTD_compress(
-        output.data(), bound,
-        input.data(), input.size(),
-        compression_level);
+    // 每个并发任务独占上下文。普通文件和分片都在帧尾写入内容校验和。
+    std::unique_ptr<ZSTD_CCtx, decltype(&ZSTD_freeCCtx)> ctx(ZSTD_createCCtx(), ZSTD_freeCCtx);
+    if (!ctx) return ErrorCode::OUT_OF_MEMORY;
+    if (ZSTD_isError(ZSTD_CCtx_setParameter(ctx.get(), ZSTD_c_compressionLevel, compression_level)) ||
+        ZSTD_isError(ZSTD_CCtx_setParameter(ctx.get(), ZSTD_c_checksumFlag, 1))) {
+        return ErrorCode::SERIALIZATION_ERROR;
+    }
+    const size_t compressed_size = ZSTD_compress2(
+        ctx.get(), output.data(), bound, input.data(), input.size());
 
     if (ZSTD_isError(compressed_size)) {
         return ErrorCode::SERIALIZATION_ERROR;

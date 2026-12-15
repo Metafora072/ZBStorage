@@ -290,16 +290,6 @@ ErrorCode CopyFileAt(const std::string& src_path,
     return ret;
 }
 
-ErrorCode CopyFileAtomically(const std::string& src_path, const std::string& dst_path, uint64_t size) {
-    return WriteFileAtomically(dst_path, [&](std::FILE* destination) {
-        const int src = open(src_path.c_str(), O_RDONLY);
-        if (src < 0) return ErrorCode::FILE_NOT_FOUND;
-        const ErrorCode ret = CopyBytes(src, fileno(destination), 0, size);
-        close(src);
-        return ret;
-    });
-}
-
 ErrorCode SyncFile(const std::string& path) {
     int fd = open(path.c_str(), O_RDONLY);
     if (fd < 0) {

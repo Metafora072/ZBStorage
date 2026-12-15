@@ -4,53 +4,22 @@
 #include <filesystem>
 #include <sys/stat.h>
 #include <unistd.h>
-#include <cstring>
 
 namespace volumemanager {
 namespace {
-constexpr uint64_t kStreamThreshold = 64ULL << 20;
-using Bytes = std::vector<uint8_t>;
 using File = std::unique_ptr<std::FILE, decltype(&std::fclose)>;
 
-struct RecordInput {
-    File file{nullptr, std::fclose};
-    Bytes compressed;
-    ReadCacheManager::RawFrames raw;
-    FrameDecodeResult verified;
-    bool raw_hit = false, compressed_hit = false, fill_raw = false;
-    uint64_t generation = 0;
-
-    ErrorCode Open(ReadCacheManager& cache, const FileMetadata& m, const std::string& path,
-                   const std::string& cache_dir, bool small) {
-        const VolumeInodeKey key{m.volume_id, m.inode_id};
-        raw_hit = small && m.file_size && cache.GetRaw(key, raw, &verified);
-        if (raw_hit) return ErrorCode::SUCCESS;
-        fill_raw = small && m.file_size && cache.CanCacheRaw(m.file_size);
-        compressed_hit = small && cache.GetCompressed(key, compressed);
-        if (compressed_hit) return compressed.size() == m.compressed_size
-            ? ErrorCode::SUCCESS : ErrorCode::INVALID_VOLUME_FORMAT;
-
-        std::string cached;
-        if (!cache.GetVolumePath(m.volume_id, cached)) {
-            auto ret = cache.CacheVolumeImage(m.volume_id, path, cache_dir, cached);
-            if (ret != ErrorCode::SUCCESS) return ret;
-        }
-        file.reset(std::fopen((cached.empty() ? path : cached).c_str(), "rb"));
-        if (!file) return ErrorCode::FILE_NOT_FOUND;
-        struct stat st;
-        if (fstat(fileno(file.get()), &st) != 0 || st.st_size < 0) return ErrorCode::IO_ERROR;
-        const uint64_t end = st.st_size;
-        if (m.offset_in_volume > end || m.compressed_size > end - m.offset_in_volume)
-            return ErrorCode::INVALID_VOLUME_FORMAT;
-        if (small) {
-            compressed.resize(m.compressed_size);
-            auto ret = ReadExactAt(fileno(file.get()), m.offset_in_volume, compressed.data(), compressed.size());
-            file.reset();
-            return ret;
-        }
-        return ErrorCode::SUCCESS;
-    }
-};
+// 持挂载锁时打开源镜像，解码期间由当前任务持有文件描述符。
+ErrorCode OpenRecord(const FileMetadata& m, const std::string& path, File& file) {
+    file.reset(std::fopen(path.c_str(), "rb"));
+    if (!file) return ErrorCode::FILE_NOT_FOUND;
+    struct stat st{};
+    if (fstat(fileno(file.get()), &st) != 0 || st.st_size < 0) return ErrorCode::IO_ERROR;
+    const uint64_t end = st.st_size;
+    if (m.offset_in_volume > end || m.compressed_size > end - m.offset_in_volume)
+        return ErrorCode::INVALID_VOLUME_FORMAT;
+    return ErrorCode::SUCCESS;
+}
 
 struct Part {
     uint64_t id;
@@ -62,7 +31,6 @@ struct Job {
     uint32_t index;
     uint64_t compressed_size;
     FrameDecodeResult decoded;
-    Bytes raw;
     std::future<ErrorCode> worker;
     bool done = false;
 };
@@ -131,32 +99,11 @@ struct FileReadTask::State {
         return true;
     }
 
-    ErrorCode Decode(ThreadPool& pool, const FileMetadata& m, RecordInput& source) {
-        if (source.raw_hit) {
-            if (!Matches(source.verified, m) || source.raw.size() != source.verified.frame_count)
-                return ErrorCode::INVALID_VOLUME_FORMAT;
-            uint64_t remaining = m.file_size;
-            uint32_t index = m.slice_start;
-            for (const auto& frame : source.raw) {
-                if (frame.empty() || frame.size() > remaining) return ErrorCode::INVALID_VOLUME_FORMAT;
-                auto ret = slices.WriteFrame(index, [&](std::FILE* file) {
-                    return std::fwrite(frame.data(), 1, frame.size(), file) == frame.size()
-                        ? ErrorCode::SUCCESS : ErrorCode::IO_ERROR;
-                });
-                if (ret != ErrorCode::SUCCESS) return ret;
-                ret = slices.Accept(m.volume_id, index++, frame.size());
-                if (ret != ErrorCode::SUCCESS) return ret;
-                remaining -= frame.size();
-            }
-            return remaining ? ErrorCode::INVALID_VOLUME_FORMAT : ErrorCode::SUCCESS;
-        }
-
+    ErrorCode Decode(ThreadPool& pool, const FileMetadata& m, int fd) {
         CompressionUtils::FrameReader read = [&](uint64_t pos, uint8_t* data, size_t size) {
             if (pos > m.compressed_size || size > m.compressed_size - pos)
                 return ErrorCode::INVALID_VOLUME_FORMAT;
-            if (source.file) return ReadExactAt(fileno(source.file.get()), m.offset_in_volume + pos, data, size);
-            std::memcpy(data, source.compressed.data() + pos, size);
-            return ErrorCode::SUCCESS;
+            return ReadExactAt(fd, m.offset_in_volume + pos, data, size);
         };
         Window window;
         const auto workers = std::min<size_t>(4, pool.Size());
@@ -165,19 +112,21 @@ struct FileReadTask::State {
         while (offset < m.compressed_size || !window.jobs.empty()) {
             while (offset < m.compressed_size && window.jobs.size() < workers) {
                 if (index >= m.slice_end) return ErrorCode::INVALID_VOLUME_FORMAT;
-                uint64_t length;
-                auto ret = CompressionUtils::FindFrameSize(read, offset, m.compressed_size - offset, length);
-                if (ret != ErrorCode::SUCCESS) return ret;
+                // 单帧记录已知完整压缩长度，解码器还会校验恰好读到一个完整帧。
+                uint64_t length = m.compressed_size;
+                if (m.slice_end - m.slice_start > 1) {
+                    auto ret = CompressionUtils::FindFrameSize(read, offset, m.compressed_size - offset, length);
+                    if (ret != ErrorCode::SUCCESS) return ret;
+                }
                 auto& job = window.jobs.emplace_back();
                 job.index = static_cast<uint32_t>(index++);
                 job.compressed_size = length;
-                if (source.fill_raw) source.raw.emplace_back();
                 job.worker = pool.Enqueue([&, offset, length, &frame = job] {
                     ErrorCode result;
                     try {
                         result = slices.WriteFrame(frame.index, [&](std::FILE* file) {
                             return CompressionUtils::DecodeFrameToStream(read, offset, length, m.file_size,
-                                file, frame.decoded, source.fill_raw ? &frame.raw : nullptr);
+                                file, frame.decoded);
                         });
                     } catch (const std::bad_alloc&) {
                         result = ErrorCode::OUT_OF_MEMORY;
@@ -202,13 +151,10 @@ struct FileReadTask::State {
             stats.compressed_bytes += job.compressed_size;
             ++stats.frame_count;
             ret = slices.Accept(m.volume_id, job.index, job.decoded.output_bytes);
-            if (source.fill_raw) source.raw[job.index - m.slice_start] = std::move(job.raw);
             if (ret != ErrorCode::SUCCESS) return ret;
             window.jobs.erase(ready);
         }
-        if (!Matches(stats, m)) return ErrorCode::INVALID_VOLUME_FORMAT;
-        source.verified = stats;
-        return ErrorCode::SUCCESS;
+        return Matches(stats, m) ? ErrorCode::SUCCESS : ErrorCode::INVALID_VOLUME_FORMAT;
     }
 };
 
@@ -255,9 +201,8 @@ ErrorCode VolumeManager::ReadFile(uint64_t id, uint64_t inode, std::string& outp
         for (size_t i = 0; i < state.parts.size(); ++i) {
             auto& part = state.parts[i];
             if (part.done) continue; // 同一任务再次收到该卷，复用已验证帧
-            RecordInput source;
+            File source{nullptr, std::fclose};
             FileMetadata m;
-            bool small;
             {
                 std::lock_guard<std::mutex> mount(mount_mutex_);
                 std::string path;
@@ -274,20 +219,11 @@ ErrorCode VolumeManager::ReadFile(uint64_t id, uint64_t inode, std::string& outp
                     m = it->second;
                 }
                 if (!state.ValidPart(i, m)) return ErrorCode::INVALID_VOLUME_FORMAT;
-                small = std::max(m.file_size, m.compressed_size) < kStreamThreshold;
-                source.generation = read_generation_;
-                auto ret = source.Open(read_cache_, m, path, temp_dir_ + "read_volume_cache", small);
+                auto ret = OpenRecord(m, path, source);
                 if (ret != ErrorCode::SUCCESS) return ret;
             }
-            auto ret = state.Decode(thread_pool_, m, source);
+            auto ret = state.Decode(thread_pool_, m, fileno(source.get()));
             if (ret != ErrorCode::SUCCESS) return ret;
-            if (small && m.file_size && !source.raw_hit) {
-                std::lock_guard<std::mutex> mount(mount_mutex_);
-                if (read_generation_ == source.generation) {
-                    if (!source.compressed_hit) read_cache_.PutCompressed({part.id, inode}, source.compressed);
-                    if (source.fill_raw) read_cache_.PutRaw({part.id, inode}, source.raw, source.verified);
-                }
-            }
             part = {part.id, m.slice_start, m.slice_end, true};
         }
         if (missing) return ErrorCode::VOLUME_NOT_FOUND;

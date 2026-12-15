@@ -161,7 +161,6 @@ VolumeManager::~VolumeManager() {
     mounted_volumes_.clear();
     file_metadata_cache_.clear();
     mounted_volume_paths_.clear();
-    read_cache_.Clear();
 }
 
 void VolumeManager::SetPackReporter(IPackReporter* reporter) {
@@ -173,9 +172,8 @@ uint64_t VolumeManager::CostOf(const FileMetadata& metadata) const {
 }
 
 uint64_t VolumeManager::TempBytes() const {
-    uint64_t managed = pool_bytes_ + inflight_bytes_ + image_bytes_ + reserved_image_ +
-                       staging_bytes_ + residual_bytes_ + candidate_bytes_ + flight_reserved_;
-    return AddBytes(managed, read_cache_.GetStats().volume_bytes);
+    return pool_bytes_ + inflight_bytes_ + image_bytes_ + reserved_image_ +
+           staging_bytes_ + residual_bytes_ + candidate_bytes_ + flight_reserved_;
 }
 
 uint64_t VolumeManager::HighWater() const {
@@ -248,23 +246,6 @@ size_t VolumeManager::GetInflightCount() const {
 uint64_t VolumeManager::GetReservedImageBytes() const {
     std::lock_guard<std::mutex> lock(state_mutex_);
     return reserved_image_;
-}
-
-void VolumeManager::SetReadCacheCapacity(uint64_t raw_bytes,
-                                         uint64_t compressed_bytes,
-                                         uint64_t volume_bytes) {
-    std::lock_guard<std::mutex> mount(mount_mutex_);
-    read_cache_.SetCapacity(raw_bytes, compressed_bytes, volume_bytes);
-}
-
-void VolumeManager::ClearReadCache() {
-    std::lock_guard<std::mutex> mount(mount_mutex_);
-    ++read_generation_;
-    read_cache_.Clear();
-}
-
-ReadCacheStats VolumeManager::GetReadCacheStats() const {
-    return read_cache_.GetStats();
 }
 
 ErrorCode VolumeManager::FlushPendingFiles(std::string& output_path) {
@@ -500,14 +481,11 @@ ErrorCode VolumeManager::DeliverVolume() {
     const uint64_t id = report.volume_id;
     {
         std::lock_guard<std::mutex> mount(mount_mutex_);
-        {
-            std::lock_guard<std::mutex> lock(state_mutex_);
-            for (size_t i = 0; i < report.fragments.size(); ++i)
-                CompleteRecordLocked(report.fragments[i], report.admission_ids[i]);
-            delivery_.reset();
-            UnmountVolumeLocked(id); // 路径已归接收方所有
-        }
-        read_cache_.RemoveVolume(id);
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        for (size_t i = 0; i < report.fragments.size(); ++i)
+            CompleteRecordLocked(report.fragments[i], report.admission_ids[i]);
+        delivery_.reset();
+        UnmountVolumeLocked(id); // 路径已归接收方所有
     }
     NotifyPacker();
     return ErrorCode::SUCCESS;
@@ -605,11 +583,8 @@ ErrorCode VolumeManager::ReleaseVolumeImage(uint64_t volume_id) {
         }
         const ErrorCode removed = AsyncDeleteFile(image_path);
         if (removed != ErrorCode::SUCCESS) return removed;
-        {
-            std::lock_guard<std::mutex> lock(state_mutex_);
-            UnmountVolumeLocked(volume_id);
-        }
-        read_cache_.RemoveVolume(volume_id);
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        UnmountVolumeLocked(volume_id);
     }
     NotifyPacker();
     return ErrorCode::SUCCESS;
@@ -770,7 +745,7 @@ uint64_t VolumeManager::GenerateVolumeId() {
 }
 
 // ========================================================================
-// 缓存层 API 实现
+// 写入侧缓存 API 实现
 // ========================================================================
 
 void VolumeManager::SetMaxCacheSize(uint64_t max_size) {
@@ -1308,14 +1283,9 @@ ErrorCode VolumeManager::MountVolume(const std::string& volume_path) {
 
 ErrorCode VolumeManager::UnmountVolume(uint64_t volume_id) {
     std::lock_guard<std::mutex> mount(mount_mutex_);
-    {
-        std::lock_guard<std::mutex> lock(state_mutex_);
-        if (delivery_ && delivery_->report.volume_id == volume_id) return ErrorCode::INVALID_PARAMETER;
-        const ErrorCode ret = UnmountVolumeLocked(volume_id);
-        if (ret != ErrorCode::SUCCESS) return ret;
-    }
-    read_cache_.RemoveVolume(volume_id);
-    return ErrorCode::SUCCESS;
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    if (delivery_ && delivery_->report.volume_id == volume_id) return ErrorCode::INVALID_PARAMETER;
+    return UnmountVolumeLocked(volume_id);
 }
 
 ErrorCode VolumeManager::UnmountVolumeLocked(uint64_t volume_id) {
@@ -1325,7 +1295,7 @@ ErrorCode VolumeManager::UnmountVolumeLocked(uint64_t volume_id) {
         return ErrorCode::VOLUME_NOT_FOUND;
     }
 
-    // 从缓存中移除属于该卷镜像的文件元数据
+    // 移除属于该卷的文件元数据索引
     for (auto cache_it = file_metadata_cache_.begin();
          cache_it != file_metadata_cache_.end(); ) {
         if (cache_it->second.volume_id == volume_id) {
@@ -1342,7 +1312,6 @@ ErrorCode VolumeManager::UnmountVolumeLocked(uint64_t volume_id) {
     }
 
     // 从已挂载列表中移除
-    ++read_generation_;
     mounted_volumes_.erase(it);
     mounted_volume_paths_.erase(volume_id);
 

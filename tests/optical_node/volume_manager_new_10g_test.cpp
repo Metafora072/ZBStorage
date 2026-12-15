@@ -14,10 +14,7 @@ namespace fs = std::filesystem;
 using namespace volumemanager;
 
 constexpr uint64_t MiB = 1ULL << 20;
-constexpr uint64_t capacity = 10ULL << 30;
 constexpr uint64_t firstVolume = (1ULL << 32) + 1;
-constexpr uint64_t fileBytes = 32 * MiB;
-constexpr size_t ordinaryFiles = capacity / fileBytes;
 constexpr uint64_t cacheBytes = 256 * MiB;
 
 void Require(bool ok, const std::string& message) {
@@ -29,9 +26,9 @@ void Check(ErrorCode code, const std::string& operation) {
         throw std::runtime_error(operation + " failed (" + GetErrorMessage(code) + ")");
 }
 
-// 只有末尾的 1 MiB 零数据用于容纳压缩帧和元数据开销，其余为确定性高熵数据。
-// 跨卷场景不留空余，并在 10 GiB 后多写一个字节，覆盖非整帧尾部。
-void Generate(const std::string& scenario) {
+// 用末尾的零数据为压缩帧和元数据留空间，其余为确定性高熵数据。
+// 跨卷场景不留空余，并在达到卷容量后多写一个字节，覆盖非整帧尾部。
+void Generate(const std::string& scenario, uint64_t capacity, size_t count) {
     std::mt19937_64 rng(20261215);
     std::vector<uint64_t> block(MiB / sizeof(uint64_t));
     auto writeFile = [&](size_t id, uint64_t bytes, bool zeroTail) {
@@ -52,7 +49,9 @@ void Generate(const std::string& scenario) {
         writeFile(2, MiB / 2, false);
         writeFile(3, 0, false);
     } else {
-        for (size_t i = 1; i <= ordinaryFiles; ++i) writeFile(i, fileBytes, i == ordinaryFiles);
+        // 1 MiB 文件较多时，按每 GiB 一个零数据文件为文件名和索引留空间。
+        const size_t zeroTails = scenario == "small" ? capacity >> 30 : 1;
+        for (size_t i = 1; i <= count; ++i) writeFile(i, capacity / count, i > count - zeroTails);
     }
 }
 
@@ -134,7 +133,7 @@ void Verify(const std::string& path, const std::string& original, uint64_t inode
     }
 }
 
-// 用小样本覆盖缓存边界、后续分组出错时的回滚和同一组 inode 重试。
+// 用小样本覆盖写缓存边界、后续分组出错时的回滚和同一组 inode 重试。
 void CheckCache() {
     VolumeManager vm(32 * MiB);
     vm.temp_dir_ = "tmp/";
@@ -172,24 +171,12 @@ void CheckCache() {
     };
     restore();
     restore();
-    const auto disabled = vm.GetReadCacheStats();
-    Require(!disabled.raw_count && !disabled.compressed_count && !disabled.volume_count &&
-                !disabled.raw_refills && !disabled.compressed_refills && !disabled.volume_refills,
-            "read cache populated by default");
-    vm.SetReadCacheCapacity(2 * MiB, 2 * MiB, 0);
-    restore();
-    restore();
-    const auto enabled = vm.GetReadCacheStats();
-    Require(enabled.raw_hits == 1 && enabled.compressed_refills == 1, "read cache opt-in failed");
-    vm.SetReadCacheCapacity(0, 2 * MiB, 0);
-    restore();
-    Require(vm.GetReadCacheStats().compressed_hits == 1, "single-frame compressed cache miss");
     Check(vm.ReleaseVolumeImage(volume), "release retry");
     Require(fs::is_empty("tmp") && !vm.GetTempBytes(), "retry cleanup incomplete");
     std::cout << "PASS cache\n";
 }
 
-// 小样本独立覆盖乱序多帧、跨片读取、缓存命中、损坏及目录生命周期。
+// 小样本独立覆盖乱序多帧、跨片读取、重复读取、损坏及目录生命周期。
 void CheckSlices() {
     SliceOptions options;
     options.threshold_bytes = MiB;
@@ -246,22 +233,15 @@ void CheckSlices() {
     Check(vm.ReadFile(id, 2, path), "restore empty");
     Verify(path, "input/empty", 2, id, 0);
     fs::remove_all(path);
-    vm.SetReadCacheCapacity(5 * MiB, MiB, 0);
-    Check(vm.ReadFile(id, 1, path), "populate cache");
-    Check(vm.ReadFile(id, 1, other), "raw cache hit");
-    Require(path != other && vm.GetReadCacheStats().raw_hits == 1, "raw cache/auto ID");
+    Check(vm.ReadFile(id, 1, path), "restore sliced file");
+    Check(vm.ReadFile(id, 1, other), "restore sliced file again");
+    Require(path != other, "automatic task ID reused");
     Verify(path, "input/" + name, 1, id, 4);
     Verify(other, "input/" + name, 1, id, 4);
-    fs::remove_all(path);
     fs::remove_all(other);
-    vm.SetReadCacheCapacity(0, MiB, 0);
-    Check(vm.ReadFile(id, 1, path), "compressed cache hit");
-    Require(vm.GetReadCacheStats().compressed_hits == 1, "compressed cache miss");
-    Verify(path, "input/" + name, 1, id, 4);
     std::ofstream(path + "/manifest", std::ios::app) << "extra";
     Require(file.Open(path) == ErrorCode::INVALID_VOLUME_FORMAT, "malformed manifest accepted");
     fs::remove_all(path);
-    vm.SetReadCacheCapacity(0, 0, 0);
 
     FileMetadata meta;
     Check(vm.GetFileMetadata(id, 1, meta), "lookup record");
@@ -303,13 +283,14 @@ void CheckSingleFrameTail() {
     std::string path;
     Require(vm.ReadFile(tail, 9, path, task) == ErrorCode::VOLUME_NOT_FOUND && path.empty() &&
                 !fs::exists("read/task_10002.raw"), "tail published as single frame");
+    // 前一轮解压完成的帧随任务保存，补齐前卷时尾卷已被移除。
+    Check(vm.ReleaseVolumeImage(tail), "release decoded tail");
     Check(vm.MountVolume(Image(firstVolume)), "mount one-frame front");
     Check(vm.ReadFile(tail, 9, path, task), "resume two-frame task");
     Require(path == "read/task_10002", "wrong two-frame path");
+    Check(vm.ReleaseVolumeImage(firstVolume), "release front");
     Verify(path, "input/pair", 9, tail, 2);
     fs::remove_all(path);
-    Check(vm.ReleaseVolumeImage(firstVolume), "release front");
-    Check(vm.ReleaseVolumeImage(tail), "release tail");
 }
 
 void Pack(VolumeManager& vm, const std::string& scenario, size_t count) {
@@ -334,7 +315,7 @@ void Pack(VolumeManager& vm, const std::string& scenario, size_t count) {
     Require(vm.GetCacheFileCount() == 0 && vm.GetCacheSize() == 0, "raw cache not drained");
     Check(vm.ForceSeal(), "ForceSeal");
     // 同时检查整个写入进程的累计峰值，避免只在返回前降到缓存上限。
-    if (scenario == "bulk" || scenario == "chunked")
+    if (scenario == "bulk" || scenario == "chunked" || scenario == "small")
         Require(PrintPeak("seal") < 4 * cacheBytes, "ordinary packing peak RSS reached 1 GiB");
     Require(vm.GetMountedVolumeCount() == 0 && vm.GetTempBytes() == 0, "handoff incomplete");
     Require(fs::is_empty("tmp"), "staging files left behind");
@@ -381,13 +362,11 @@ void Restore(VolumeManager& vm, bool cross, size_t count) {
                     (meta.slice_end == 1 ? ".raw" : ""), "wrong task path");
     }
     if (!cross) {
-        Require(maxOffset > UINT32_MAX, "no nonempty file beyond 4 GiB");
+        const auto requiredOffset = std::min<uint64_t>(UINT32_MAX, vm.volume_size_ / 2);
+        Require(maxOffset > requiredOffset, "expected a nonempty file at a high offset");
         std::cout << "max_offset_bytes=" << maxOffset << "\n";
     }
-    const auto cache = vm.GetReadCacheStats();
-    Require(!cache.raw_count && !cache.compressed_count && !cache.volume_count, "cache retained slices");
-    std::cout << "read_cache_raw_bytes=" << cache.raw_bytes
-              << " read_cache_compressed_bytes=" << cache.compressed_bytes << "\n";
+    Require(fs::is_empty("tmp"), "unexpected local copy of mounted image");
     for (auto id : vm.GetMountedVolumeIds()) {
         Check(vm.ReleaseVolumeImage(id), "ReleaseVolumeImage");
         Require(!fs::exists(Image(id)), "image not deleted");
@@ -407,12 +386,16 @@ int main(int argc, char** argv) try {
         std::cout << "PASS slices\n";
         return 0;
     }
-    Require(argc == 3, "expected scenario and phase");
+    Require(argc == 3 || argc == 4, "expected scenario, phase and optional capacity in GiB");
     const std::string scenario = argv[1], phase = argv[2];
+    const std::string gib = argc == 4 ? argv[3] : "10";
+    Require(gib == "1" || gib == "10", "volume capacity must be 1 or 10 GiB");
+    const uint64_t capacity = (gib == "1" ? 1ULL : 10ULL) << 30;
     const bool cross = scenario == "cross";
-    const size_t count = (cross || scenario == "mixed") ? 3 : ordinaryFiles;
+    const uint64_t fileBytes = scenario == "small" ? MiB : 32 * MiB;
+    const size_t count = (cross || scenario == "mixed") ? 3 : capacity / fileBytes;
     if (phase == "generate") {
-        Generate(scenario);
+        Generate(scenario, capacity, count);
         return 0;
     }
     Receiver receiver;
@@ -426,14 +409,17 @@ int main(int argc, char** argv) try {
             const auto bytes = fs::file_size(Image(id));
             std::cout << "volume=" << id << " bytes=" << bytes << "\n";
             Require(bytes > 0 && bytes <= capacity, "invalid image size");
-            if (id == firstVolume) Require(bytes >= capacity * 99 / 100, "image below 99% capacity");
+            // 不可压缩数据跨卷时，首卷剩余空间可接近一整帧。
+            const auto minimum = cross ? capacity - SliceOptions{}.slice_bytes : capacity * 99 / 100;
+            if (id == firstVolume) Require(bytes >= minimum, "first image is underfilled");
         }
     } else if (phase == "read") {
         Restore(vm, cross, count);
     } else if (phase == "verify") {
+        const auto fullFrames = static_cast<uint32_t>(capacity / SliceOptions{}.slice_bytes);
         for (size_t i = 1; i <= count; ++i) {
             const auto n = (cross || scenario == "mixed")
-                ? (i == 1 ? (cross ? 161u : 160u) : (i == 2 ? 1u : 0u)) : 1u;
+                ? (i == 1 ? fullFrames + (cross ? 1u : 0u) : (i == 2 ? 1u : 0u)) : 1u;
             Verify("read/task_" + std::to_string(10000 + i) + (n == 1 ? ".raw" : ""), "input/" + std::to_string(i),
                    i, cross ? firstVolume + 1 : firstVolume, n);
         }

@@ -52,12 +52,10 @@ public:
     // 向已打开的流写一帧。调用方负责关闭流和发布文件。
     static ErrorCode DecodeFrameToStream(const FrameReader& read, uint64_t offset, uint64_t length,
                                          uint64_t output_limit, std::FILE* file,
-                                         FrameDecodeResult& result,
-                                         std::vector<uint8_t>* raw_cache = nullptr);
+                                         FrameDecodeResult& result);
     static ErrorCode DecodeFrameToFile(const FrameReader& read, uint64_t offset, uint64_t length,
                                        uint64_t output_limit, const std::string& path,
-                                       FrameDecodeResult& result,
-                                       std::vector<uint8_t>* raw_cache = nullptr);
+                                       FrameDecodeResult& result);
 
     /**
      * @brief 解压连续的完整 zstd 帧

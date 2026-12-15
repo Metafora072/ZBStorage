@@ -1,28 +1,41 @@
 #!/usr/bin/env bash
 # Linux，依赖 C++17、libzstd-dev、GNU time 和 timeout。
-# cache 和 slices 用小样本检查缓存、分片目录及区间读取，mixed / cross 测试混装和跨卷续读。
-# chunked / bulk 使用同一组 320 个 32 MiB 文件，每批分别提交 8 个 / 320 个。
-# 默认覆盖一次提交 10 GiB 的 bulk，显式指定 chunked 可与调用方拆批对比。
+# cache 和 slices 用小样本检查写缓存、分片目录及区间读取，mixed / cross 测试混装和跨卷续读。
+# chunked / bulk 使用同一组 32 MiB 文件，分别按 8 个一批和一次提交全部文件测试。
+# small 一次提交一卷的 1 MiB 小文件。
+# 默认单卷容量 10 GiB，可用 --volume-gib 1 在 1 GiB 单卷容量下运行相同场景。
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
 src="$here/../../src/data_node/optical_node/optical_node_manager/VolumeManagerNew"
 # 可选本地依赖目录，提供 include/zstd.h 和 lib/libzstd.so，未提供时使用系统开发包。
 deps="$here/../../build/volume_manager_new_deps"
+
+usage() {
+    echo "usage: $0 [--volume-gib 1|10] [cache|slices|mixed|cross|chunked|bulk|small] ..." >&2
+    exit 2
+}
+volume_gib=10
+if [[ ${1:-} == --volume-gib ]]; then
+    [[ ${2:-} == 1 || ${2:-} == 10 ]] || usage
+    volume_gib=$2
+    shift 2
+fi
 if (( $# == 0 )); then set -- cache slices mixed cross bulk; fi
 large=0
 for scenario in "$@"; do
     case "$scenario" in
         cache|slices) ;;
-        mixed|cross|chunked|bulk) large=1 ;;
-        *) echo "usage: $0 [cache|slices|mixed|cross|chunked|bulk] ..." >&2; exit 2 ;;
+        mixed|cross|chunked|bulk|small) large=1 ;;
+        *) usage ;;
     esac
 done
 
-work=$(mktemp -d "${TMPDIR:-/tmp}/vmnew-10g.XXXXXXXX")
+work=$(mktemp -d "${TMPDIR:-/tmp}/vmnew-${volume_gib}g.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
-if (( large && $(df -Pk "$work" | awk 'END {print $4}') < 32 * 1024 * 1024 )); then
-    echo "测试需要至少 32 GiB 可用磁盘空间，可通过 TMPDIR 指定目录" >&2
+required_gib=$((3 * volume_gib + 2))
+if (( large && $(df -Pk "$work" | awk 'END {print $4}') < required_gib * 1024 * 1024 )); then
+    echo "测试需要至少 $required_gib GiB 可用磁盘空间，可通过 TMPDIR 指定目录" >&2
     exit 1
 fi
 
@@ -38,13 +51,14 @@ for scenario in "$@"; do
             timeout 120s ../driver "$scenario"
             exit 0
         fi
-        ../driver "$scenario" generate
+        echo "volume_capacity_GiB=$volume_gib"
+        ../driver "$scenario" generate "$volume_gib"
         # 两个全新进程分别测 Linux 峰值 RSS，避免造数、比对以及写侧缓存影响读侧。
         for phase in pack read; do
             timeout 900s /usr/bin/time -f "$phase peak_rss_KiB=%M elapsed_s=%e" \
-                ../driver "$scenario" "$phase"
+                ../driver "$scenario" "$phase" "$volume_gib"
         done
-        timeout 900s ../driver "$scenario" verify
+        timeout 900s ../driver "$scenario" verify "$volume_gib"
     )
     rm -rf -- "$work/run"
 done

@@ -194,41 +194,31 @@ ErrorCode CompressionUtils::FindFrameSize(const FrameReader& read, uint64_t offs
 
 ErrorCode CompressionUtils::DecodeFrameToStream(const FrameReader& read, uint64_t offset,
                                                uint64_t length, uint64_t output_limit,
-                                               std::FILE* file, FrameDecodeResult& result,
-                                               std::vector<uint8_t>* raw_cache) {
+                                               std::FILE* file, FrameDecodeResult& result) {
     if (!file) return ErrorCode::INVALID_PARAMETER;
     std::vector<uint8_t> buffer(std::min<uint64_t>(length, ZSTD_DStreamInSize()));
     auto input = [&](uint64_t pos, size_t size) -> const uint8_t* {
         return read(offset + pos, buffer.data(), size) == ErrorCode::SUCCESS ? buffer.data() : nullptr;
     };
     FrameDecodeResult stats;
-    std::vector<uint8_t> frame;
     auto write = [&](const uint8_t* data, size_t size) {
-        // 显式开启原始数据缓存时，随解码保留本帧，避免回读磁盘或合并其他帧。
-        if (raw_cache) frame.insert(frame.end(), data, data + size);
         return std::fwrite(data, 1, size, file) == size ? ErrorCode::SUCCESS : ErrorCode::IO_ERROR;
     };
     auto ret = DecodeFrames(length, std::nullopt, input, write, stats, output_limit);
     if (ret != ErrorCode::SUCCESS) return ret;
     if (stats.frame_count != 1 || !stats.output_bytes) return ErrorCode::INVALID_VOLUME_FORMAT;
     result = stats;
-    if (raw_cache) raw_cache->swap(frame);
     return ErrorCode::SUCCESS;
 }
 
 ErrorCode CompressionUtils::DecodeFrameToFile(const FrameReader& read, uint64_t offset,
                                              uint64_t length, uint64_t output_limit,
-                                             const std::string& path, FrameDecodeResult& result,
-                                             std::vector<uint8_t>* raw_cache) {
+                                             const std::string& path, FrameDecodeResult& result) {
     FrameDecodeResult stats;
-    std::vector<uint8_t> frame;
     const auto status = WriteFileAtomically(path, [&](std::FILE* file) {
-        return DecodeFrameToStream(read, offset, length, output_limit, file, stats, raw_cache ? &frame : nullptr);
+        return DecodeFrameToStream(read, offset, length, output_limit, file, stats);
     });
-    if (status == ErrorCode::SUCCESS) {
-        result = stats;
-        if (raw_cache) raw_cache->swap(frame);
-    }
+    if (status == ErrorCode::SUCCESS) result = stats;
     return status;
 }
 

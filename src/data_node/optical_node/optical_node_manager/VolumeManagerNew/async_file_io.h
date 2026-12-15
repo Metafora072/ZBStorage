@@ -90,9 +90,6 @@ ErrorCode CopyFileAt(const std::string& src_path,
                      uint64_t dst_offset,
                      uint64_t size);
 
-/// 分块复制 size 字节并原子替换目标文件。
-ErrorCode CopyFileAtomically(const std::string& src_path, const std::string& dst_path, uint64_t size);
-
 /**
  * @brief 将文件数据刷到存储设备
  * @param path 文件路径

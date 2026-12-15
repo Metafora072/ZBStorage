@@ -8,7 +8,6 @@
 #include <list>
 #include <set>
 #include <memory>
-#include "read_cache_manager.h"
 #include "prepared_file.h"
 #include <string>
 #include <unordered_map>
@@ -231,7 +230,7 @@ public:
     ErrorCode SetBasePath(const std::string& base_path);
 
     // ========================================================================
-    // 缓存层 API
+    // 写入侧缓存 API
     // ========================================================================
 
     /**
@@ -258,31 +257,11 @@ public:
      */
     ErrorCode FlushCache();
 
-    /**
-     * @brief 设置已封装卷的读取缓存容量。三项默认均为 0，独立于写入侧 SetMaxCacheSize。
-     * @param raw_bytes 解压后原始数据缓存容量
-     * @param compressed_bytes 压缩块缓存容量
-     * @param volume_bytes 卷镜像磁盘副本缓存容量（0 表示禁用）
-     */
-    void SetReadCacheCapacity(uint64_t raw_bytes,
-                              uint64_t compressed_bytes,
-                              uint64_t volume_bytes);
-
-    /**
-     * @brief 清空读取缓存
-     */
-    void ClearReadCache();
-
-    /**
-     * @brief 获取读取缓存统计信息
-     */
-    ReadCacheStats GetReadCacheStats() const;
-
 public:
     std::string base_path_;                          // 基础路径
     std::string temp_dir_;                           // 临时目录
     std::unordered_map<uint64_t, VolumeMetadata> mounted_volumes_;  // 已挂载的卷镜像
-    std::unordered_map<VolumeInodeKey, FileMetadata, VolumeInodeKeyHash> file_metadata_cache_;
+    std::unordered_map<VolumeInodeKey, FileMetadata, VolumeInodeKeyHash> file_metadata_cache_; // 已挂载卷的文件索引
     std::unordered_map<uint64_t, std::string> mounted_volume_paths_;
     std::unordered_map<uint64_t, RawEntry> raw_pending_files_;   // 未压缩条目
     std::unordered_map<uint64_t, PackEntry> pack_pool_;          // 已压缩、待打包条目
@@ -347,10 +326,10 @@ public:
     /** @brief 条目的卷内占用：压缩后大小 + 序列化元数据大小 */
     uint64_t CostOf(const FileMetadata& metadata) const;
 
-    /** @brief 临时盘当前占用：staging、池、在写、目标卷预留、镜像、残留和卷副本 */
+    /** @brief 临时盘当前占用包括暂存、池、在写、目标卷预留、镜像、残留和分片预留 */
     uint64_t TempBytes() const;
 
-    /** @brief 池高水位：预算减去已封镜像、inflight、预留、read_cache 与一个卷容量 */
+    /** @brief 池高水位由临时盘预算扣除池外占用和必要的写卷预留得到 */
     uint64_t HighWater() const;
 
     /** @brief 池低水位：高水位的 80% */
@@ -456,7 +435,6 @@ private:
         std::vector<FileMetadata> files;  // 已填好 volume_id / offset_in_volume
     };
 
-    uint64_t read_generation_ = 0; // mount_mutex_ 下用于阻止卸载后的旧读任务回填缓存
     std::string read_dir_;
     std::mutex mount_mutex_;           // 串行挂载提交和卸载清理，删除文件时释放状态锁
     mutable std::mutex state_mutex_;   // 保护共享元数据和待打包集合
@@ -489,7 +467,6 @@ private:
     std::unordered_set<uint64_t> issued_ids_;  // 已绑定的卷号不能再次分配
     ErrorCode FlushCacheThrough(uint64_t cutoff, bool wait_for_flush);
     ThreadPool thread_pool_;           // 线程池，用于压缩/I/O 并行化
-    ReadCacheManager read_cache_;      // 已封装卷读取路径的分层缓存
 
     std::mutex packer_mutex_;          // 仅用于 packer_cv_ 等待
     std::condition_variable packer_cv_;

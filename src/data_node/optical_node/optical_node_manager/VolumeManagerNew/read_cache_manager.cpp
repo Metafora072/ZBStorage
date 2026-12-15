@@ -5,8 +5,8 @@
 namespace volumemanager {
 
 ReadCacheManager::ReadCacheManager()
-    : raw_capacity_(256 * 1024 * 1024)
-    , compressed_capacity_(512 * 1024 * 1024)
+    : raw_capacity_(0)
+    , compressed_capacity_(0)
     , volume_capacity_(0)
     , raw_bytes_(0)
     , compressed_bytes_(0)
@@ -79,7 +79,7 @@ bool ReadCacheManager::CanCacheRaw(uint64_t size) const {
     return raw_capacity_ && size <= raw_capacity_;
 }
 
-bool ReadCacheManager::GetRaw(const VolumeInodeKey& key, std::vector<uint8_t>& data,
+bool ReadCacheManager::GetRaw(const VolumeInodeKey& key, RawFrames& data,
                               FrameDecodeResult* verified) {
     std::lock_guard<std::mutex> lock(mutex_);
     const bool hit = GetData(key, data, raw_entries_, raw_lru_);
@@ -88,10 +88,12 @@ bool ReadCacheManager::GetRaw(const VolumeInodeKey& key, std::vector<uint8_t>& d
     return hit;
 }
 
-void ReadCacheManager::PutRaw(const VolumeInodeKey& key, const std::vector<uint8_t>& data,
+void ReadCacheManager::PutRaw(const VolumeInodeKey& key, const RawFrames& data,
                               const FrameDecodeResult& verified) {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (PutData(key, data, raw_capacity_, raw_bytes_, raw_entries_, raw_lru_, raw_evictions_)) {
+    uint64_t size = 0;
+    for (const auto& frame : data) size += frame.size();
+    if (PutData(key, data, size, raw_capacity_, raw_bytes_, raw_entries_, raw_lru_, raw_evictions_)) {
         raw_entries_.at(key).verified = verified;
         ++raw_refills_;
     }
@@ -106,7 +108,7 @@ bool ReadCacheManager::GetCompressed(const VolumeInodeKey& key, std::vector<uint
 
 void ReadCacheManager::PutCompressed(const VolumeInodeKey& key, const std::vector<uint8_t>& data) {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (PutData(key, data, compressed_capacity_, compressed_bytes_, compressed_entries_,
+    if (PutData(key, data, data.size(), compressed_capacity_, compressed_bytes_, compressed_entries_,
                 compressed_lru_, compressed_evictions_)) {
         ++compressed_refills_;
     }
@@ -207,7 +209,7 @@ void ReadCacheManager::RemoveVolume(uint64_t volume_id) {
 
         for (auto it = raw_entries_.begin(); it != raw_entries_.end(); ) {
             if (it->first.volume_id == volume_id) {
-                raw_bytes_ -= it->second.data.size();
+                raw_bytes_ -= it->second.bytes;
                 raw_lru_.erase(it->second.lru_it);
                 it = raw_entries_.erase(it);
             } else {
@@ -217,7 +219,7 @@ void ReadCacheManager::RemoveVolume(uint64_t volume_id) {
 
         for (auto it = compressed_entries_.begin(); it != compressed_entries_.end(); ) {
             if (it->first.volume_id == volume_id) {
-                compressed_bytes_ -= it->second.data.size();
+                compressed_bytes_ -= it->second.bytes;
                 compressed_lru_.erase(it->second.lru_it);
                 it = compressed_entries_.erase(it);
             } else {
@@ -255,56 +257,64 @@ ReadCacheStats ReadCacheManager::GetStats() const {
     return stats;
 }
 
+template <class Data>
 bool ReadCacheManager::PutData(
     const VolumeInodeKey& key,
-    const std::vector<uint8_t>& data,
+    const Data& data,
+    uint64_t size,
     uint64_t capacity,
     uint64_t& bytes,
-    std::unordered_map<VolumeInodeKey, DataEntry, VolumeInodeKeyHash>& entries,
+    DataMap<Data>& entries,
     std::list<VolumeInodeKey>& lru,
     uint64_t& eviction_count) {
     auto old = entries.find(key);
     if (old != entries.end()) {
-        bytes -= old->second.data.size();
+        bytes -= old->second.bytes;
         lru.erase(old->second.lru_it);
         entries.erase(old);
     }
 
-    if (capacity == 0 || data.size() > capacity) {
+    if (capacity == 0 || size > capacity) {
         TrimToCapacity(capacity, bytes, entries, lru, eviction_count);
         return false;
     }
 
-    lru.push_front(key);
-    DataEntry entry;
+    DataEntry<Data> entry;
     entry.data = data;
+    entry.bytes = size;
+    lru.push_front(key);
     entry.lru_it = lru.begin();
-    bytes += entry.data.size();
-    entries[key] = entry;
+    try {
+        entries.emplace(key, std::move(entry));
+    } catch (...) {
+        lru.pop_front();
+        throw;
+    }
+    bytes += size;
 
     TrimToCapacity(capacity, bytes, entries, lru, eviction_count);
     return entries.find(key) != entries.end();
 }
 
+template <class Data>
 bool ReadCacheManager::GetData(
     const VolumeInodeKey& key,
-    std::vector<uint8_t>& data,
-    std::unordered_map<VolumeInodeKey, DataEntry, VolumeInodeKeyHash>& entries,
+    Data& data,
+    DataMap<Data>& entries,
     std::list<VolumeInodeKey>& lru) {
     auto it = entries.find(key);
     if (it == entries.end()) return false;
 
-    lru.erase(it->second.lru_it);
-    lru.push_front(key);
-    it->second.lru_it = lru.begin();
+    lru.splice(lru.begin(), lru, it->second.lru_it);
     data = it->second.data;
     return true;
 }
 
+template <class Data>
 void ReadCacheManager::TrimToCapacity(
     uint64_t capacity,
     uint64_t& bytes,
-    std::unordered_map<VolumeInodeKey, DataEntry, VolumeInodeKeyHash>& entries,
+    DataMap<Data>& entries,
     std::list<VolumeInodeKey>& lru,
     uint64_t& eviction_count) {
     while (bytes > capacity && !lru.empty()) {
@@ -312,7 +322,7 @@ void ReadCacheManager::TrimToCapacity(
         lru.pop_back();
         auto it = entries.find(key);
         if (it != entries.end()) {
-            bytes -= it->second.data.size();
+            bytes -= it->second.bytes;
             entries.erase(it);
             ++eviction_count;
         }

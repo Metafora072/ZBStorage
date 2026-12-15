@@ -97,14 +97,16 @@ ErrorCode CopyBytes(int src_fd, int dst_fd, uint64_t dst_offset, uint64_t size) 
 
 } // namespace
 
-ErrorCode AsyncReadAll(const std::string& path, std::vector<uint8_t>& content) {
+ErrorCode AsyncReadAll(const std::string& path, std::vector<uint8_t>& content,
+                       std::optional<uint64_t> expected_size) {
     int fd = open(path.c_str(), O_RDONLY);
     if (fd < 0) {
         return ErrorCode::FILE_NOT_FOUND;
     }
 
     struct stat st;
-    if (fstat(fd, &st) != 0) {
+    if (fstat(fd, &st) != 0 || st.st_size < 0 ||
+        (expected_size && static_cast<uint64_t>(st.st_size) != *expected_size)) {
         close(fd);
         return ErrorCode::IO_ERROR;
     }

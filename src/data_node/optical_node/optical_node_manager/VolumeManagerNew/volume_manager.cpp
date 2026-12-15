@@ -776,10 +776,12 @@ uint64_t VolumeManager::GenerateVolumeId() {
 void VolumeManager::SetMaxCacheSize(uint64_t max_size) {
     bool need_flush = false;
     {
-        std::lock_guard<std::mutex> lock(state_mutex_);
+        std::unique_lock<std::mutex> lock(state_mutex_);
+        // 缩容前让已按旧上限派发的读取完成交接。
+        budget_cv_.wait(lock, [&] { return max_size >= max_raw_cache_size_ || !raw_reading_bytes_; });
         max_raw_cache_size_ = max_size;
         cache_enabled_ = (max_size > 0);
-        need_flush = (!cache_enabled_ && !raw_pending_files_.empty());
+        need_flush = raw_cache_size_ > max_size || (!cache_enabled_ && !raw_pending_files_.empty());
     }
     if (need_flush) {
         FlushCache();
@@ -1018,7 +1020,6 @@ ErrorCode VolumeManager::AddFilesToCollect(const std::vector<std::string>& paths
             job.sliced->metadata = m;
         }
     }
-    bool use_cache;
     {
         std::lock_guard<std::mutex> lock(state_mutex_);
         for (auto& job : jobs) {
@@ -1052,7 +1053,6 @@ ErrorCode VolumeManager::AddFilesToCollect(const std::vector<std::string>& paths
             throw;
         }
         for (auto& job : jobs) if (job.sliced) job.sliced->running = true;
-        use_cache = cache_enabled_;
     }
     // 同批次内先恢复旧序号，避免后受理文件等待封卷时挡住它需要的旧任务。
     std::sort(jobs.begin(), jobs.end(), [](const auto& a, const auto& b) {
@@ -1068,7 +1068,7 @@ ErrorCode VolumeManager::AddFilesToCollect(const std::vector<std::string>& paths
         size_t end = begin + 1;
         while (end < jobs.size() && !jobs[end].sliced) ++end;
         try {
-            ret = CollectOrdinary(jobs, begin, end, use_cache);
+            ret = CollectOrdinary(jobs, begin, end);
         } catch (const std::bad_alloc&) {
             ret = ErrorCode::OUT_OF_MEMORY;
         } catch (...) {
@@ -1098,17 +1098,83 @@ ErrorCode VolumeManager::AddFilesToCollect(const std::vector<std::string>& paths
     return ErrorCode::OUT_OF_MEMORY;
 }
 
-ErrorCode VolumeManager::CollectOrdinary(std::vector<CollectJob>& jobs, size_t begin, size_t end,
-                                        bool use_cache) {
-    auto ret = RunFileTasks(thread_pool_, end - begin, [&](size_t i) {
-        auto& job = jobs[begin + i];
-        if (use_cache) return AsyncReadAll(job.path, job.raw);
-        std::vector<uint8_t> raw;
-        auto read = AsyncReadAll(job.path, raw);
-        return read == ErrorCode::SUCCESS
-            ? PrepareOrdinary(job.metadata, raw, job.staged, job.admission->id) : read;
-    });
-    if (ret == ErrorCode::SUCCESS && !use_cache) {
+ErrorCode VolumeManager::ReadOrdinary(std::vector<CollectJob>& jobs, size_t begin, size_t end,
+                                     bool& cached) {
+    for (size_t pos = begin; pos < end;) {
+        std::unique_lock<std::mutex> lock(state_mutex_);
+        const auto limit = max_raw_cache_size_;
+        uint64_t bytes = 0;
+        size_t stop = pos;
+        while (stop < end && FitsBudget(limit, bytes, jobs[stop].metadata.file_size)) {
+            bytes += jobs[stop++].metadata.file_size;
+        }
+        // 仅在整段能一次装入时保留原始数据，避免最后一组与之前的暂存条目分开提交。
+        cached = limit && pos == begin && stop == end;
+        // 关闭缓存时沿用即时压缩路径。若受理后缩容，原本符合阈值的单个
+        // 文件可能已大于新上限，该文件独占读取额度并即时压缩。
+        if (!limit) {
+            stop = end;
+        } else if (stop == pos) {
+            bytes = limit;
+            ++stop;
+        }
+
+        // 先腾出空间，再派发读取。并发调用共享额度，工作线程不持有额度等待其他任务。
+        if (limit && !FitsBudget(limit, raw_cache_size_, bytes)) {
+            lock.unlock();
+            const auto ret = FlushCache();
+            if (ret != ErrorCode::SUCCESS) return ret;
+            continue;
+        }
+        if (limit && !FitsBudget(limit - raw_cache_size_, raw_reading_bytes_, bytes)) {
+            budget_cv_.wait(lock);
+            continue;
+        }
+        raw_reading_bytes_ += bytes;
+        lock.unlock();
+        const auto ret = RunFileTasks(thread_pool_, stop - pos, [&](size_t i) {
+            auto& job = jobs[pos + i];
+            if (cached) return AsyncReadAll(job.path, job.raw, job.metadata.file_size);
+            std::vector<uint8_t> raw;
+            auto read = AsyncReadAll(job.path, raw, job.metadata.file_size);
+            if (read != ErrorCode::SUCCESS) return read;
+            return PrepareOrdinary(job.metadata, raw, job.staged, job.admission->id);
+        });
+        if (cached && ret != ErrorCode::SUCCESS) {
+            for (size_t i = pos; i < stop; ++i) std::vector<uint8_t>().swap(jobs[i].raw);
+        }
+        lock.lock();
+        raw_reading_bytes_ -= bytes;
+        budget_cv_.notify_all();
+        if (ret != ErrorCode::SUCCESS) return ret;
+        if (cached) {
+            for (size_t i = begin; i < end; ++i) {
+                auto& job = jobs[i];
+                const auto inode = job.metadata.inode_id;
+                auto& raw = raw_pending_files_[inode];
+                try { pending_inode_ids_.insert(inode); }
+                catch (...) { raw_pending_files_.erase(inode); throw; }
+                raw = {std::move(job.metadata), std::move(job.raw), job.admission->id};
+                raw_cache_size_ += raw.data.size();
+            }
+        }
+        pos = stop;
+    }
+    return ErrorCode::SUCCESS;
+}
+
+ErrorCode VolumeManager::CollectOrdinary(std::vector<CollectJob>& jobs, size_t begin, size_t end) {
+    // 超限时各组只保留 staging，整段读完前不让后台打包线程看到其中任何一组。
+    bool cached = false;
+    ErrorCode ret;
+    try {
+        ret = ReadOrdinary(jobs, begin, end, cached);
+    } catch (const std::bad_alloc&) {
+        ret = ErrorCode::OUT_OF_MEMORY;
+    } catch (...) {
+        ret = ErrorCode::IO_ERROR;
+    }
+    if (ret == ErrorCode::SUCCESS && !cached) {
         std::lock_guard<std::mutex> lock(state_mutex_);
         size_t i = begin;
         for (; i < end; ++i) {
@@ -1132,29 +1198,6 @@ ErrorCode VolumeManager::CollectOrdinary(std::vector<CollectJob>& jobs, size_t b
             if (e.cost) DiscardStaging(e.staging_path, e.cost, e.metadata.compressed_size, e.admission);
         }
         return ret;
-    }
-    if (use_cache) {
-        uint64_t bytes = 0;
-        for (size_t i = begin; i < end; ++i) bytes = AddBytes(bytes, jobs[i].raw.size());
-        bool flush;
-        {
-            std::lock_guard<std::mutex> lock(state_mutex_);
-            flush = !FitsBudget(max_raw_cache_size_, raw_cache_size_, bytes);
-        }
-        if (flush) {
-            ret = FlushCacheThrough(jobs[begin].admission->id, true);
-            if (ret != ErrorCode::SUCCESS) return ret;
-        }
-        std::lock_guard<std::mutex> lock(state_mutex_);
-        for (size_t i = begin; i < end; ++i) {
-            auto& job = jobs[i];
-            const auto inode = job.metadata.inode_id;
-            auto& raw = raw_pending_files_[inode];
-            try { pending_inode_ids_.insert(inode); }
-            catch (...) { raw_pending_files_.erase(inode); throw; }
-            raw = {std::move(job.metadata), std::move(job.raw), job.admission->id};
-            raw_cache_size_ += raw.data.size();
-        }
     }
     NotifyPacker();
     return ErrorCode::SUCCESS;

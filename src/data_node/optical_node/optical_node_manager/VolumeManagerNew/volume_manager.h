@@ -9,6 +9,7 @@
 #include <set>
 #include <memory>
 #include "read_cache_manager.h"
+#include "prepared_file.h"
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -98,12 +99,15 @@ class VolumeManager;
 class FileReadTask {
 public:
     FileReadTask();
+    // 非零任务号对应 task_<id>.raw 或 task_<id>/。默认由管理器自动分配。
+    explicit FileReadTask(uint64_t task_id);
     ~FileReadTask();
     FileReadTask(const FileReadTask&) = delete;
     FileReadTask& operator=(const FileReadTask&) = delete;
 private:
     friend class VolumeManager;
     struct State;
+    uint64_t task_id_ = 0;
     std::unique_ptr<State> state_;
 };
 
@@ -162,6 +166,8 @@ public:
 
     /**
      * @brief 批量将文件纳入待封装文件集（并行处理，利用线程池加速）
+     * 连续普通文件合计超过原始缓存容量时，按字节分组读取并压缩落盘，
+     * 整段成功后统一入池，不要求调用方自行拆批。
      * @param file_paths 文件相对路径列表
      * @param inode_ids 上层指定的 inode，与 file_paths 一一对应
      * @return ErrorCode 操作结果；普通文件批次收齐已派发任务后返回
@@ -170,10 +176,11 @@ public:
                                 const std::vector<uint64_t>& inode_ids);
 
     /**
-     * @brief 从单卷或尾卷入口还原完整文件
+     * @brief 从单卷或尾卷入口还原数据，校验成功后原子发布文件或目录
      * @param volume_id 所属卷，必须为有效卷 ID
      * @param inode_id 卷内 inode
-     * @param output_path 输出中间文件的相对路径
+     * @param output_path 单帧返回 task_<id>.raw，其他文件返回含 manifest 的 task_<id>/。
+     *        仅成功时写入。两种路径都可用 PreparedFile::Open 打开，读取结束后由调用方清理。
      * @return ErrorCode 操作结果；volume_id 为 0（未打包）时返回 INVALID_VOLUME_ID
      */
     ErrorCode ReadFile(uint64_t volume_id, uint64_t inode_id, std::string& output_path);
@@ -181,6 +188,9 @@ public:
     // 缺卷返回 VOLUME_NOT_FOUND；挂载后用同一任务重试，可复用已验证的帧。
     ErrorCode ReadFile(uint64_t volume_id, uint64_t inode_id, std::string& output_path,
                        FileReadTask& task);
+
+    // 新任务的输出根目录，默认使用 temp_dir_ 下的 read/。已开始的任务不受影响。
+    ErrorCode SetReadDir(const std::string& directory);
 
     /** @brief 查询指定分片的元数据，含 slice 范围及尾卷表。 */
     ErrorCode GetFileMetadata(uint64_t volume_id, uint64_t inode_id,
@@ -249,10 +259,10 @@ public:
     ErrorCode FlushCache();
 
     /**
-     * @brief 设置读取缓存容量
+     * @brief 设置已封装卷的读取缓存容量。三项默认均为 0，独立于写入侧 SetMaxCacheSize。
      * @param raw_bytes 解压后原始数据缓存容量
      * @param compressed_bytes 压缩块缓存容量
-     * @param volume_bytes 卷镜像路径缓存开关/预留容量（0 表示禁用）
+     * @param volume_bytes 卷镜像磁盘副本缓存容量（0 表示禁用）
      */
     void SetReadCacheCapacity(uint64_t raw_bytes,
                               uint64_t compressed_bytes,
@@ -447,6 +457,7 @@ private:
     };
 
     uint64_t read_generation_ = 0; // mount_mutex_ 下用于阻止卸载后的旧读任务回填缓存
+    std::string read_dir_;
     std::mutex mount_mutex_;           // 串行挂载提交和卸载清理，删除文件时释放状态锁
     mutable std::mutex state_mutex_;   // 保护共享元数据和待打包集合
     // 每次只有一个执行者推进写卷/交接。占用期间没有互斥锁跨越回调。
@@ -491,6 +502,7 @@ private:
     std::unordered_set<uint64_t> pending_inode_ids_;    // raw/pool/in-flight 内的 inode，用于 O(1) 去重
     std::unordered_set<uint64_t> accounted_volume_ids_; // 由本模块写入并计入 image_bytes_ 的卷
     uint64_t max_raw_cache_size_;    // 未压缩暂存上限（0 = 禁用缓存）
+    uint64_t raw_reading_bytes_ = 0; // 普通文件并发读取已预留、尚未转入缓存或释放的字节
     bool cache_enabled_;             // 缓存是否启用
 
     std::mutex cleanup_mutex_; // 串行重试，防止重复删除已复用的路径
@@ -533,7 +545,8 @@ private:
         std::vector<uint8_t> raw;
         PackEntry staged;
     };
-    ErrorCode CollectOrdinary(std::vector<CollectJob>& jobs, size_t begin, size_t end, bool use_cache);
+    ErrorCode ReadOrdinary(std::vector<CollectJob>& jobs, size_t begin, size_t end, bool& cached);
+    ErrorCode CollectOrdinary(std::vector<CollectJob>& jobs, size_t begin, size_t end);
 };
 
 } // namespace volumemanager

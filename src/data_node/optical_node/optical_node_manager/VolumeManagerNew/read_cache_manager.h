@@ -42,9 +42,11 @@ public:
     void Clear();
 
     bool CanCacheRaw(uint64_t size) const;
-    bool GetRaw(const VolumeInodeKey& key, std::vector<uint8_t>& data,
+    // 即使命中整条记录，也按原始帧边界交付数据。
+    using RawFrames = std::vector<std::vector<uint8_t>>;
+    bool GetRaw(const VolumeInodeKey& key, RawFrames& data,
                 FrameDecodeResult* verified = nullptr);
-    void PutRaw(const VolumeInodeKey& key, const std::vector<uint8_t>& data,
+    void PutRaw(const VolumeInodeKey& key, const RawFrames& data,
                 const FrameDecodeResult& verified = {});
 
     bool GetCompressed(const VolumeInodeKey& key, std::vector<uint8_t>& data);
@@ -60,11 +62,16 @@ public:
     ReadCacheStats GetStats() const;
 
 private:
+    template <class Data>
     struct DataEntry {
         FrameDecodeResult verified{};
-        std::vector<uint8_t> data;
+        Data data;
+        uint64_t bytes = 0;
         std::list<VolumeInodeKey>::iterator lru_it;
     };
+
+    template <class Data>
+    using DataMap = std::unordered_map<VolumeInodeKey, DataEntry<Data>, VolumeInodeKeyHash>;
 
     struct VolumeEntry {
         std::string path;
@@ -72,22 +79,26 @@ private:
         std::list<uint64_t>::iterator lru_it;
     };
 
+    template <class Data>
     bool PutData(const VolumeInodeKey& key,
-                 const std::vector<uint8_t>& data,
+                 const Data& data,
+                 uint64_t size,
                  uint64_t capacity,
                  uint64_t& bytes,
-                 std::unordered_map<VolumeInodeKey, DataEntry, VolumeInodeKeyHash>& entries,
+                 DataMap<Data>& entries,
                  std::list<VolumeInodeKey>& lru,
                  uint64_t& eviction_count);
 
+    template <class Data>
     bool GetData(const VolumeInodeKey& key,
-                 std::vector<uint8_t>& data,
-                 std::unordered_map<VolumeInodeKey, DataEntry, VolumeInodeKeyHash>& entries,
+                 Data& data,
+                 DataMap<Data>& entries,
                  std::list<VolumeInodeKey>& lru);
 
+    template <class Data>
     void TrimToCapacity(uint64_t capacity,
                         uint64_t& bytes,
-                        std::unordered_map<VolumeInodeKey, DataEntry, VolumeInodeKeyHash>& entries,
+                        DataMap<Data>& entries,
                         std::list<VolumeInodeKey>& lru,
                         uint64_t& eviction_count);
     void TrimVolumesToCapacity(std::vector<std::string>& evicted_paths);
@@ -115,8 +126,8 @@ private:
     uint64_t compressed_evictions_;
     uint64_t volume_evictions_;
 
-    std::unordered_map<VolumeInodeKey, DataEntry, VolumeInodeKeyHash> raw_entries_;
-    std::unordered_map<VolumeInodeKey, DataEntry, VolumeInodeKeyHash> compressed_entries_;
+    DataMap<RawFrames> raw_entries_;
+    DataMap<std::vector<uint8_t>> compressed_entries_;
     std::list<VolumeInodeKey> raw_lru_;
     std::list<VolumeInodeKey> compressed_lru_;
 

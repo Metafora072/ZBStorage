@@ -1,6 +1,7 @@
 #pragma once
 
 #include "error_codes.h"
+#include <cstdio>
 #include <cstdint>
 #include <functional>
 #include <string>
@@ -48,9 +49,15 @@ public:
     using FrameReader = std::function<ErrorCode(uint64_t, uint8_t*, size_t)>;
     static ErrorCode FindFrameSize(const FrameReader& read, uint64_t offset,
                                    uint64_t remaining, uint64_t& length);
+    // 向已打开的流写一帧。调用方负责关闭流和发布文件。
+    static ErrorCode DecodeFrameToStream(const FrameReader& read, uint64_t offset, uint64_t length,
+                                         uint64_t output_limit, std::FILE* file,
+                                         FrameDecodeResult& result,
+                                         std::vector<uint8_t>* raw_cache = nullptr);
     static ErrorCode DecodeFrameToFile(const FrameReader& read, uint64_t offset, uint64_t length,
                                        uint64_t output_limit, const std::string& path,
-                                       FrameDecodeResult& result);
+                                       FrameDecodeResult& result,
+                                       std::vector<uint8_t>* raw_cache = nullptr);
 
     /**
      * @brief 解压连续的完整 zstd 帧

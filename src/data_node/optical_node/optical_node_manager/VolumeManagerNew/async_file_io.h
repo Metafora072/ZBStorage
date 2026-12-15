@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <functional>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -23,9 +24,11 @@ ErrorCode ReadExactAt(int fd, uint64_t offset, uint8_t* buffer, uint64_t size);
  * @brief 读取整个文件内容到内存
  * @param path 文件路径
  * @param content 输出内容
+ * @param expected_size 若指定，在分配缓冲区前核对打开文件的长度
  * @return ErrorCode 操作结果
  */
-ErrorCode AsyncReadAll(const std::string& path, std::vector<uint8_t>& content);
+ErrorCode AsyncReadAll(const std::string& path, std::vector<uint8_t>& content,
+                       std::optional<uint64_t> expected_size = std::nullopt);
 
 /**
  * @brief 从指定偏移读取指定大小的数据

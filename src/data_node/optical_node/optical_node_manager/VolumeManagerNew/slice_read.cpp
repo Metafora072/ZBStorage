@@ -1,9 +1,7 @@
 #include "volume_manager.h"
-#include "slice_read_assembly.h"
+#include "slice_output.h"
 #include <algorithm>
-#include <cstdlib>
 #include <filesystem>
-#include <map>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <cstring>
@@ -16,7 +14,8 @@ using File = std::unique_ptr<std::FILE, decltype(&std::fclose)>;
 
 struct RecordInput {
     File file{nullptr, std::fclose};
-    Bytes compressed, raw;
+    Bytes compressed;
+    ReadCacheManager::RawFrames raw;
     FrameDecodeResult verified;
     bool raw_hit = false, compressed_hit = false, fill_raw = false;
     uint64_t generation = 0;
@@ -24,9 +23,9 @@ struct RecordInput {
     ErrorCode Open(ReadCacheManager& cache, const FileMetadata& m, const std::string& path,
                    const std::string& cache_dir, bool small) {
         const VolumeInodeKey key{m.volume_id, m.inode_id};
-        raw_hit = small && cache.GetRaw(key, raw, &verified);
+        raw_hit = small && m.file_size && cache.GetRaw(key, raw, &verified);
         if (raw_hit) return ErrorCode::SUCCESS;
-        fill_raw = small && cache.CanCacheRaw(m.file_size);
+        fill_raw = small && m.file_size && cache.CanCacheRaw(m.file_size);
         compressed_hit = small && cache.GetCompressed(key, compressed);
         if (compressed_hit) return compressed.size() == m.compressed_size
             ? ErrorCode::SUCCESS : ErrorCode::INVALID_VOLUME_FORMAT;
@@ -62,8 +61,8 @@ struct Part {
 struct Job {
     uint32_t index;
     uint64_t compressed_size;
-    std::string path;
     FrameDecodeResult decoded;
+    Bytes raw;
     std::future<ErrorCode> worker;
     bool done = false;
 };
@@ -94,102 +93,16 @@ bool Matches(const FrameDecodeResult& stats, const FileMetadata& m) {
 }
 } // namespace
 
-SliceReadAssembly::~SliceReadAssembly() {
-    std::error_code ec;
-    if (!directory_.empty()) std::filesystem::remove_all(directory_, ec);
-}
-
-ErrorCode SliceReadAssembly::Open(const std::string& root) {
-    std::string pattern = root + ".vm-restore-XXXXXX";
-    if (!mkdtemp(pattern.data())) return ErrorCode::IO_ERROR;
-    directory_.swap(pattern);
-    prefix_ = directory_ + "/assembled";
-    bool created;
-    return WriteNewFile(prefix_, {}, created);
-}
-
-std::string SliceReadAssembly::FramePath(uint64_t volume, uint32_t index) const {
-    return directory_ + "/v" + std::to_string(volume) + "_i" + std::to_string(inode_) +
-           "_s" + std::to_string(index);
-}
-
-ErrorCode SliceReadAssembly::Accept(uint64_t volume, uint32_t begin, uint32_t end, uint64_t bytes) {
-    if (end <= begin || !bytes) return ErrorCode::INVALID_VOLUME_FORMAT;
-    if (begin < next_) {
-        auto range = appended_.find(volume);
-        return range != appended_.end() && range->second.begin <= begin && end <= range->second.end
-            ? ErrorCode::SUCCESS : ErrorCode::INVALID_VOLUME_FORMAT;
-    }
-    auto pos = ready_.lower_bound(begin);
-    if (pos != ready_.end() && pos->first == begin) {
-        const auto& p = pos->second;
-        return p.volume == volume && p.end == end && p.bytes == bytes
-            ? ErrorCode::SUCCESS : ErrorCode::INVALID_VOLUME_FORMAT;
-    }
-    if ((pos != ready_.end() && end > pos->first) ||
-        (pos != ready_.begin() && std::prev(pos)->second.end > begin))
-        return ErrorCode::INVALID_VOLUME_FORMAT;
-    ready_.emplace_hint(pos, begin, Piece{volume, end, bytes});
-    while (!ready_.empty() && ready_.begin()->first == next_) {
-        const auto& item = ready_.begin()->second;
-        if (item.bytes > total_ - bytes_) return ErrorCode::INVALID_VOLUME_FORMAT;
-        auto range = appended_.try_emplace(item.volume, Appended{next_, next_, bytes_}).first;
-        if (range->second.end != next_) return ErrorCode::INVALID_VOLUME_FORMAT;
-        auto path = FramePath(item.volume, next_);
-        auto ret = CopyFileAt(path, prefix_, bytes_, item.bytes);
-        if (ret == ErrorCode::SUCCESS) ret = AsyncDeleteFile(path);
-        if (ret != ErrorCode::SUCCESS) return ret;
-        range->second.end = next_ = item.end;
-        bytes_ += item.bytes;
-        ready_.erase(ready_.begin());
-    }
-    return ErrorCode::SUCCESS;
-}
-
-// 一条已校验的记录要么全部进入前缀，要么仍按帧暂存。只在需要回填
-// 小条目缓存时读取，直接写入目标缓冲，避免同时持有两份整条解压数据。
-ErrorCode SliceReadAssembly::ReadRawRange(const FileMetadata& m, Bytes& raw) const {
-    if (!m.file_size) { raw.clear(); return ErrorCode::SUCCESS; }
-    auto range = appended_.find(m.volume_id);
-    if (range != appended_.end()) {
-        if (range->second.begin != m.slice_start || range->second.end != m.slice_end)
-            return ErrorCode::INVALID_VOLUME_FORMAT;
-        return AsyncReadAt(prefix_, range->second.offset, m.file_size, raw);
-    }
-    raw.resize(m.file_size);
-    size_t written = 0;
-    auto it = ready_.lower_bound(m.slice_start);
-    for (uint32_t i = m.slice_start; i < m.slice_end; ++i, ++it) {
-        if (it == ready_.end() || it->first != i || it->second.volume != m.volume_id ||
-            it->second.bytes > raw.size() - written) return ErrorCode::INVALID_VOLUME_FORMAT;
-        File frame(std::fopen(FramePath(m.volume_id, i).c_str(), "rb"), std::fclose);
-        if (!frame) return ErrorCode::IO_ERROR;
-        auto ret = ReadExactAt(fileno(frame.get()), 0, raw.data() + written, it->second.bytes);
-        if (ret != ErrorCode::SUCCESS) return ret;
-        written += it->second.bytes;
-    }
-    return written == raw.size() ? ErrorCode::SUCCESS : ErrorCode::INVALID_VOLUME_FORMAT;
-}
-
-ErrorCode SliceReadAssembly::Publish(uint32_t end, const std::string& destination) {
-    if (!ready_.empty() || next_ != end || bytes_ != total_) return ErrorCode::INVALID_VOLUME_FORMAT;
-    struct stat st;
-    if (stat(destination.c_str(), &st) == 0 && chmod(prefix_.c_str(), st.st_mode & 0777) != 0)
-        return ErrorCode::IO_ERROR;
-    return std::rename(prefix_.c_str(), destination.c_str()) == 0 ? ErrorCode::SUCCESS : ErrorCode::IO_ERROR;
-}
-
 struct FileReadTask::State {
     VolumeManager* owner;
     FileMetadata entry;
     std::vector<Part> parts;
-    std::string destination;
-    SliceReadAssembly assembly;
+    SliceOutput slices;
 
     State(VolumeManager* manager, FileMetadata tail)
-        : owner(manager), entry(std::move(tail)), assembly(entry.inode_id, entry.total_file_size) {}
+        : owner(manager), entry(std::move(tail)) {}
 
-    ErrorCode Initialize(const std::string& root) {
+    ErrorCode Initialize(const std::string& root, uint64_t task_id) {
         if (entry.file_name.find('/') != std::string::npos || entry.file_name.find('\0') != std::string::npos)
             return ErrorCode::INVALID_VOLUME_FORMAT;
         if (entry.volume_table.empty()) {
@@ -199,9 +112,8 @@ struct FileReadTask::State {
         } else {
             for (auto id : entry.volume_table) parts.push_back({id});
         }
-        destination = root + "file_" + std::to_string(entry.volume_id) + "_" +
-                      std::to_string(entry.inode_id) + "_" + entry.file_name;
-        return assembly.Open(root);
+        // 尾卷可能只有一帧，slice_end 才是整份文件的帧数。
+        return slices.Open(root, task_id, entry.slice_end == 1);
     }
 
     bool ValidPart(size_t i, const FileMetadata& m) const {
@@ -221,13 +133,22 @@ struct FileReadTask::State {
 
     ErrorCode Decode(ThreadPool& pool, const FileMetadata& m, RecordInput& source) {
         if (source.raw_hit) {
-            if (!Matches(source.verified, m) || source.raw.size() != m.file_size)
+            if (!Matches(source.verified, m) || source.raw.size() != source.verified.frame_count)
                 return ErrorCode::INVALID_VOLUME_FORMAT;
-            if (source.raw.empty()) return ErrorCode::SUCCESS;
-            auto path = assembly.FramePath(m.volume_id, m.slice_start);
-            auto ret = AsyncWriteAll(path, source.raw);
-            return ret == ErrorCode::SUCCESS
-                ? assembly.Accept(m.volume_id, m.slice_start, m.slice_end, m.file_size) : ret;
+            uint64_t remaining = m.file_size;
+            uint32_t index = m.slice_start;
+            for (const auto& frame : source.raw) {
+                if (frame.empty() || frame.size() > remaining) return ErrorCode::INVALID_VOLUME_FORMAT;
+                auto ret = slices.WriteFrame(index, [&](std::FILE* file) {
+                    return std::fwrite(frame.data(), 1, frame.size(), file) == frame.size()
+                        ? ErrorCode::SUCCESS : ErrorCode::IO_ERROR;
+                });
+                if (ret != ErrorCode::SUCCESS) return ret;
+                ret = slices.Accept(m.volume_id, index++, frame.size());
+                if (ret != ErrorCode::SUCCESS) return ret;
+                remaining -= frame.size();
+            }
+            return remaining ? ErrorCode::INVALID_VOLUME_FORMAT : ErrorCode::SUCCESS;
         }
 
         CompressionUtils::FrameReader read = [&](uint64_t pos, uint8_t* data, size_t size) {
@@ -250,12 +171,14 @@ struct FileReadTask::State {
                 auto& job = window.jobs.emplace_back();
                 job.index = static_cast<uint32_t>(index++);
                 job.compressed_size = length;
-                job.path = assembly.FramePath(m.volume_id, job.index);
+                if (source.fill_raw) source.raw.emplace_back();
                 job.worker = pool.Enqueue([&, offset, length, &frame = job] {
                     ErrorCode result;
                     try {
-                        result = CompressionUtils::DecodeFrameToFile(read, offset, length, m.file_size,
-                                                                     frame.path, frame.decoded);
+                        result = slices.WriteFrame(frame.index, [&](std::FILE* file) {
+                            return CompressionUtils::DecodeFrameToStream(read, offset, length, m.file_size,
+                                file, frame.decoded, source.fill_raw ? &frame.raw : nullptr);
+                        });
                     } catch (const std::bad_alloc&) {
                         result = ErrorCode::OUT_OF_MEMORY;
                     } catch (...) {
@@ -278,18 +201,27 @@ struct FileReadTask::State {
             stats.output_bytes += job.decoded.output_bytes;
             stats.compressed_bytes += job.compressed_size;
             ++stats.frame_count;
-            ret = assembly.Accept(m.volume_id, job.index, job.index + 1, job.decoded.output_bytes);
+            ret = slices.Accept(m.volume_id, job.index, job.decoded.output_bytes);
+            if (source.fill_raw) source.raw[job.index - m.slice_start] = std::move(job.raw);
             if (ret != ErrorCode::SUCCESS) return ret;
             window.jobs.erase(ready);
         }
         if (!Matches(stats, m)) return ErrorCode::INVALID_VOLUME_FORMAT;
         source.verified = stats;
-        return source.fill_raw ? assembly.ReadRawRange(m, source.raw) : ErrorCode::SUCCESS;
+        return ErrorCode::SUCCESS;
     }
 };
 
 FileReadTask::FileReadTask() = default;
+FileReadTask::FileReadTask(uint64_t task_id) : task_id_(task_id) {}
 FileReadTask::~FileReadTask() = default;
+
+ErrorCode VolumeManager::SetReadDir(const std::string& directory) {
+    if (directory.empty() || directory.find('\0') != std::string::npos) return ErrorCode::INVALID_PATH;
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    read_dir_ = directory;
+    return ErrorCode::SUCCESS;
+}
 
 ErrorCode VolumeManager::ReadFile(uint64_t id, uint64_t inode, std::string& output) {
     FileReadTask task;
@@ -303,15 +235,17 @@ ErrorCode VolumeManager::ReadFile(uint64_t id, uint64_t inode, std::string& outp
                         task.state_->entry.inode_id != inode)) return ErrorCode::INVALID_PARAMETER;
     if (!task.state_) {
         FileMetadata entry;
+        std::string root;
         {
             std::lock_guard<std::mutex> lock(state_mutex_);
             if (!mounted_volumes_.count(id)) return ErrorCode::VOLUME_NOT_FOUND;
             auto it = file_metadata_cache_.find({id, inode});
             if (it == file_metadata_cache_.end()) return ErrorCode::INODE_NOT_FOUND;
             entry = it->second;
+            root = read_dir_.empty() ? (std::filesystem::path(temp_dir_) / "read").string() : read_dir_;
         }
         auto state = std::make_unique<FileReadTask::State>(this, std::move(entry));
-        auto ret = state->Initialize(temp_dir_);
+        auto ret = state->Initialize(root, task.task_id_);
         if (ret != ErrorCode::SUCCESS) return ret;
         task.state_ = std::move(state);
     }
@@ -347,7 +281,7 @@ ErrorCode VolumeManager::ReadFile(uint64_t id, uint64_t inode, std::string& outp
             }
             auto ret = state.Decode(thread_pool_, m, source);
             if (ret != ErrorCode::SUCCESS) return ret;
-            if (small && !source.raw_hit) {
+            if (small && m.file_size && !source.raw_hit) {
                 std::lock_guard<std::mutex> mount(mount_mutex_);
                 if (read_generation_ == source.generation) {
                     if (!source.compressed_hit) read_cache_.PutCompressed({part.id, inode}, source.compressed);
@@ -357,11 +291,7 @@ ErrorCode VolumeManager::ReadFile(uint64_t id, uint64_t inode, std::string& outp
             part = {part.id, m.slice_start, m.slice_end, true};
         }
         if (missing) return ErrorCode::VOLUME_NOT_FOUND;
-        std::string result = state.destination;
-        auto ret = state.assembly.Publish(state.entry.slice_end, result);
-        if (ret != ErrorCode::SUCCESS) return ret;
-        output.swap(result);
-        return ErrorCode::SUCCESS;
+        return state.slices.Publish(state.entry, output);
     };
     for (;;) {
         const auto ret = advance();

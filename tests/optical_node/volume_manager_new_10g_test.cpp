@@ -35,6 +35,28 @@ void Check(ErrorCode code, const std::string& operation) {
         throw std::runtime_error(operation + " failed (" + GetErrorMessage(code) + ")");
 }
 
+void CheckNodeErrorCodes() {
+    // 下标是节点运行快照中的数值，旧卷管理器移除后仍要能按原义恢复。
+    constexpr ErrorCode codes[] = {
+        ErrorCode::SUCCESS, ErrorCode::FILE_NOT_FOUND, ErrorCode::INVALID_PATH,
+        ErrorCode::VOLUME_FULL, ErrorCode::VOLUME_NOT_FOUND, ErrorCode::VOLUME_ALREADY_EXISTS,
+        ErrorCode::INVALID_VOLUME_FORMAT, ErrorCode::INODE_NOT_FOUND, ErrorCode::SERIALIZATION_ERROR,
+        ErrorCode::IO_ERROR, ErrorCode::OUT_OF_MEMORY, ErrorCode::INVALID_VOLUME_ID,
+        ErrorCode::READ_DELAY, ErrorCode::TASK_NOT_FOUND, ErrorCode::TASK_NOT_FINISH,
+        ErrorCode::TASK_ALREADY_FINISH, ErrorCode::INVALID_PARAMETER, ErrorCode::MANAGER_NOT_READY,
+        ErrorCode::VOLUME_FULL_NO_READABLE, ErrorCode::READ_FAILED, ErrorCode::WRITE_FAILED,
+        ErrorCode::COMPRESS_FAILED, ErrorCode::PACK_FAILED, ErrorCode::BURN_FAILED,
+        ErrorCode::TEMP_QUOTA_EXCEEDED
+    };
+    const std::string unknown = GetErrorMessage(static_cast<ErrorCode>(-1));
+    int32_t value = 0;
+    for (const auto code : codes) {
+        Require(static_cast<int32_t>(code) == value, "changed error code " + std::to_string(value));
+        Require(GetErrorMessage(code) != unknown, "missing error message " + std::to_string(value));
+        ++value;
+    }
+}
+
 // 光盘节点接管写侧目录。只有测试程序将卷数据流还原到独立的读侧 image_dir。
 std::string Image(uint64_t id) {
     return "image_dir/volume_" + std::to_string(id) + ".vimg";
@@ -987,6 +1009,7 @@ void Restore(VolumeManager& vm, bool cross, size_t count) {
 
 int main(int argc, char** argv) try {
     if (argc == 2 && std::string(argv[1]) == "metadata") {
+        CheckNodeErrorCodes();
         CheckPackSelector();
         CheckDirectories();
         CheckMetadata();

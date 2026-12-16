@@ -17,9 +17,9 @@ SliceBudgetStats VolumeManager::GetSliceBudgetStats() const {
 bool VolumeManager::CanAdmitSliceLocked() const {
     if (!volume_size_) return false;
     const uint64_t n = temp_budget_ / volume_size_;
-    if (n < 3 || candidate_bytes_ / volume_size_ >= n - 2) return false;
+    if (n < 2 || candidate_bytes_ / volume_size_ >= n - 1) return false;
     uint64_t free = temp_budget_;
-    for (uint64_t cost : {TempBytes(), volume_size_, reserved_image_ ? uint64_t{0} : volume_size_,
+    for (uint64_t cost : {TempBytes(), volume_size_,
                           slices_.flight_bytes - flight_reserved_}) {
         if (cost > free) return false;
         free -= cost;
@@ -31,8 +31,7 @@ bool VolumeManager::PressurePackLocked() const {
     if (slice_waiters_.empty() || !HasPoolThroughLocked(SealLimitLocked()) || delivery_ || pack_in_progress_ || !volume_size_)
         return false;
     const auto n = temp_budget_ / volume_size_;
-    return n >= 3 && candidate_bytes_ / volume_size_ < n - 2 && !CanAdmitSliceLocked() &&
-           TempBytes() <= temp_budget_ - volume_size_;
+    return n >= 2 && candidate_bytes_ / volume_size_ < n - 1 && !CanAdmitSliceLocked();
 }
 
 // 调度线程在派发前同时预留内存和落盘空间，worker 完成落盘即释放内存。
@@ -54,6 +53,7 @@ private:
         uint64_t raw_size;
         std::string path;
         std::future<ErrorCode> worker;
+        StagingRef file;
         bool priority = false;
         bool created = false;
         uint64_t charge = 0;
@@ -88,7 +88,7 @@ ErrorCode VolumeManager::SliceSession::Acquire(std::unique_lock<std::mutex>& loc
     const uint64_t epoch = vm.pack_failure_epoch_;
     for (;;) {
         if (epoch != vm.pack_failure_epoch_) return vm.last_pack_failure_;
-        if (!vm.volume_size_ || vm.temp_budget_ / vm.volume_size_ < 3)
+        if (!vm.volume_size_ || vm.temp_budget_ / vm.volume_size_ < 2)
             return ErrorCode::TEMP_QUOTA_EXCEEDED;
         if (vm.slice_waiters_.front() == this) {
             // 正在交接前卷的文件仍持有换卷帧。先让它重新准入，
@@ -201,7 +201,7 @@ ErrorCode VolumeManager::SliceSession::WriteFrame(Slot& slot, uint64_t offset) {
         slot.charge = written;
         vm.budget_cv_.notify_all();
     }
-    return WriteNewFile(slot.path, compressed, written, slot.created);
+    return vm.staging_sync_.Write(slot.path, compressed, written, slot.created, slot.file);
 }
 
 void VolumeManager::SliceSession::ReturnFlightLocked(Slot& slot) {
@@ -277,8 +277,12 @@ void VolumeManager::SliceSession::DropCandidateLocked() {
 }
 
 VolumeManager::SliceSession::~SliceSession() {
-    for (auto& slot : window) {
+    for (auto& slot : window)
         if (slot.worker.valid()) slot.worker.wait();
+    if (!window.empty() || !candidate.frames.empty()) vm.staging_sync_.Flush();
+    for (const auto& frame : candidate.frames) frame.file->synced.wait();
+    for (auto& slot : window) {
+        if (slot.file) slot.file->synced.wait();
         const auto remaining = slot.created ? vm.RemoveOrMeasure(slot.path, slot.charge) : std::nullopt;
         std::lock_guard<std::mutex> lock(vm.state_mutex_);
         if (remaining) {
@@ -308,6 +312,7 @@ ErrorCode VolumeManager::SliceSession::Run(const SliceFrontConsumer& seal, Stage
     vm.RetryResidualCleanup();
     {
         std::unique_lock<std::mutex> lock(vm.state_mutex_);
+        if (vm.temp_dir_.empty()) return ErrorCode::INVALID_PATH;
         if (!progress) {
             if (vm.admissions_.count(metadata.inode_id) || vm.pending_inode_ids_.count(metadata.inode_id) ||
                 !vm.collecting_inode_ids_.insert(metadata.inode_id).second) return ErrorCode::INVALID_PARAMETER;
@@ -334,6 +339,13 @@ ErrorCode VolumeManager::SliceSession::Run(const SliceFrontConsumer& seal, Stage
     if (!S_ISREG(st.st_mode) || static_cast<uint64_t>(st.st_size) != metadata.file_size ||
         (progress && !progress->MatchesSource(st.st_mtim)))
         return ErrorCode::INVALID_PARAMETER;
+    // 独立分片入口把帧直接交给调用者，须在回调或归还尾部之前完成同步。
+    auto syncCandidate = [&]() {
+        vm.staging_sync_.Flush();
+        for (const auto& frame : candidate.frames)
+            if (frame.file->synced.get() != ErrorCode::SUCCESS) return ErrorCode::IO_ERROR;
+        return ErrorCode::SUCCESS;
+    };
     uint64_t next = progress ? progress->next_slice : 0;
     while (next < count || !window.empty()) {
         auto ret = FillWindow(next, count);
@@ -346,6 +358,7 @@ ErrorCode VolumeManager::SliceSession::Run(const SliceFrontConsumer& seal, Stage
         if (ret != ErrorCode::SUCCESS) return ret;
         if (front) {
             ret = Describe(*front);
+            if (ret == ErrorCode::SUCCESS && !progress) ret = syncCandidate();
             if (ret == ErrorCode::SUCCESS) ret = progress ? QueueFront() : seal(candidate);
             if (ret != ErrorCode::SUCCESS || deferred) return ret;
             DeleteCandidate();
@@ -354,7 +367,7 @@ ErrorCode VolumeManager::SliceSession::Run(const SliceFrontConsumer& seal, Stage
             ret = Acquire(lock);
             if (ret != ErrorCode::SUCCESS) return ret;
         }
-        candidate.frames.push_back({head.path, head.charge});
+        candidate.frames.push_back({head.path, head.charge, head.file});
         candidate.raw_bytes += head.raw_size;
         {
             std::lock_guard<std::mutex> lock(vm.state_mutex_);
@@ -366,6 +379,7 @@ ErrorCode VolumeManager::SliceSession::Run(const SliceFrontConsumer& seal, Stage
     SliceVolumeRange last;
     auto ret = planner.Finish(last);
     if (ret == ErrorCode::SUCCESS) ret = Describe(last);
+    if (ret == ErrorCode::SUCCESS && !progress) ret = syncCandidate();
     if (ret != ErrorCode::SUCCESS) return ret;
     std::lock_guard<std::mutex> lock(vm.state_mutex_);
     if (progress) {

@@ -2,7 +2,6 @@
 #include "slice_output.h"
 #include <algorithm>
 #include <cstring>
-#include <filesystem>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -177,13 +176,6 @@ FileReadTask::FileReadTask() = default;
 FileReadTask::FileReadTask(uint64_t task_id) : task_id_(task_id) {}
 FileReadTask::~FileReadTask() = default;
 
-ErrorCode VolumeManager::SetReadDir(const std::string& directory) {
-    if (directory.empty() || directory.find('\0') != std::string::npos) return ErrorCode::INVALID_PATH;
-    std::lock_guard<std::mutex> lock(state_mutex_);
-    read_dir_ = directory;
-    return ErrorCode::SUCCESS;
-}
-
 ErrorCode VolumeManager::ReadFile(uint64_t id, uint64_t inode, std::string& output) {
     FileReadTask task;
     return ReadFile(id, inode, output, task);
@@ -199,11 +191,12 @@ ErrorCode VolumeManager::ReadFile(uint64_t id, uint64_t inode, std::string& outp
         std::string root;
         {
             std::lock_guard<std::mutex> lock(state_mutex_);
+            if (read_dir_.empty()) return ErrorCode::INVALID_PATH;
             if (!mounted_volumes_.count(id)) return ErrorCode::VOLUME_NOT_FOUND;
             auto it = file_metadata_cache_.find({id, inode});
             if (it == file_metadata_cache_.end()) return ErrorCode::INODE_NOT_FOUND;
             entry = it->second;
-            root = read_dir_.empty() ? (std::filesystem::path(temp_dir_) / "read").string() : read_dir_;
+            root = read_dir_;
         }
         auto state = std::make_unique<FileReadTask::State>(this, std::move(entry));
         auto ret = state->Initialize(root, task.task_id_);

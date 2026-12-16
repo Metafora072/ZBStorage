@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <fcntl.h>
 #include <unistd.h>
+#include <filesystem>
 #include <fstream>
 #include <future>
 #include <random>
@@ -24,9 +25,12 @@ namespace volumemanager {
 uint64_t GenerateUniqueId();
 bool FileExists(const std::string& path);
 uint64_t GetFreeBytes(const std::string& path);
-ErrorCode CreateDirectories(const std::string& path);
 
 namespace {
+bool ValidDirectoryPath(const std::string& directory) {
+    return !directory.empty() && directory.find('\0') == std::string::npos;
+}
+
 uint64_t AddBytes(uint64_t a, uint64_t b) {
     return b > UINT64_MAX - a ? UINT64_MAX : a + b;
 }
@@ -122,9 +126,7 @@ std::optional<uint64_t> VolumeManager::RemoveOrMeasure(const std::string& path, 
 
 VolumeManager::VolumeManager(uint64_t volume_size, uint64_t pack_factor, SliceOptions slices,
                              uint64_t processing_bytes)
-    : base_path_("./")
-    , temp_dir_("/tmp/volume_manager/")
-    , raw_cache_size_(0)
+    : raw_cache_size_(0)
     , volume_size_(volume_size)
     , pack_factor_(pack_factor == 0 ? 3 : pack_factor)
     , slices_(slices)
@@ -151,9 +153,6 @@ VolumeManager::VolumeManager(uint64_t volume_size, uint64_t pack_factor, SliceOp
         slices_.flight_bytes = std::min(volume_size_, bound > UINT64_MAX / slices_.window
             ? UINT64_MAX : bound * slices_.window);
     }
-
-    // 初始化临时目录
-    InitializeTempDir();
 }
 
 VolumeManager::~VolumeManager() {
@@ -166,14 +165,7 @@ VolumeManager::~VolumeManager() {
         packer_thread_.join();
     }
 
-    // 卸载所有卷镜像
-    for (auto& volume_pair : mounted_volumes_) {
-        // 清理相关的中间文件
-        (void)volume_pair;
-    }
-    mounted_volumes_.clear();
-    file_metadata_cache_.clear();
-    mounted_volume_paths_.clear();
+    // 后台打包已停止，成员析构时同步线程排空队列。已交付的目录由上层持有。
 }
 
 void VolumeManager::SetPackReporter(IPackReporter* reporter) {
@@ -185,14 +177,13 @@ uint64_t VolumeManager::CostOf(const FileMetadata& metadata) const {
 }
 
 uint64_t VolumeManager::TempBytes() const {
-    return pool_bytes_ + inflight_bytes_ + image_bytes_ + reserved_image_ +
+    return pool_bytes_ + inflight_bytes_ +
            staging_bytes_ + retired_segment_bytes_ + residual_bytes_ + candidate_bytes_ + flight_reserved_;
 }
 
 uint64_t VolumeManager::HighWater() const {
     const uint64_t other = TempBytes() - pool_bytes_;
-    const uint64_t headroom = reserved_image_ ? 0 : volume_size_;
-    return FitsBudget(temp_budget_, other, headroom) ? temp_budget_ - other - headroom : 0;
+    return other < temp_budget_ ? temp_budget_ - other : 0;
 }
 
 uint64_t VolumeManager::LowWater() const {
@@ -207,7 +198,7 @@ bool VolumeManager::OverLowWater() const {
 
 void VolumeManager::NotifyPacker() {
     budget_cv_.notify_all();
-    // 首次使用时才启动后台线程，保证 base_path_ / temp_dir_ 已完成配置
+    // 首次使用时才启动后台线程。
     std::call_once(packer_start_once_, [this]() {
         packer_thread_ = std::thread([this]() { PackerLoop(); });
     });
@@ -257,8 +248,7 @@ size_t VolumeManager::GetInflightCount() const {
 }
 
 uint64_t VolumeManager::GetReservedImageBytes() const {
-    std::lock_guard<std::mutex> lock(state_mutex_);
-    return reserved_image_;
+    return 0;
 }
 
 ErrorCode VolumeManager::FlushPendingFiles(std::string& output_path) {
@@ -299,7 +289,7 @@ ErrorCode VolumeManager::BindVolumeId(IPackReporter* receiver, uint64_t& id) {
     } else {
         id = GenerateVolumeId();
     }
-    if (id == INVALID_VOLUME_ID || FileExists(temp_dir_ + "volume_" + std::to_string(id) + ".vimg")) {
+    if (id == INVALID_VOLUME_ID || FileExists(temp_dir_ + std::to_string(id))) {
         return ErrorCode::INVALID_VOLUME_ID;
     }
     std::lock_guard<std::mutex> lock(state_mutex_);
@@ -307,15 +297,6 @@ ErrorCode VolumeManager::BindVolumeId(IPackReporter* receiver, uint64_t& id) {
         return ErrorCode::INVALID_VOLUME_ID;
     }
     writing_ids_.insert(id);
-    return ErrorCode::SUCCESS;
-}
-
-ErrorCode VolumeManager::ReserveImageLocked() {
-    const uint64_t used = TempBytes();
-    if (!FitsBudget(temp_budget_, used, volume_size_)) {
-        return ErrorCode::TEMP_QUOTA_EXCEEDED;
-    }
-    reserved_image_ = volume_size_;
     return ErrorCode::SUCCESS;
 }
 
@@ -358,13 +339,6 @@ ErrorCode VolumeManager::SelectAndBind(PackTrigger trigger) {
         })) continue;
         if (selected.ids.empty()) return ErrorCode::VOLUME_FULL;
         writes_.push_back(std::move(write));
-        const ErrorCode ret = ReserveImageLocked();
-        if (ret != ErrorCode::SUCCESS) {
-            for (size_t index : selected.ids)
-                FailAdmissionLocked(identities[index].inode, identities[index].admission, ret);
-            writes_.pop_back();
-            return ret;
-        }
         for (size_t index : selected.ids) {
             auto& node = nodes.emplace_back(pack_pool_.extract(identities[index].inode));
             pool_bytes_ -= node.mapped().cost;
@@ -390,7 +364,6 @@ ErrorCode VolumeManager::SelectAndBind(PackTrigger trigger) {
         }
         inflight_count_ -= nodes.size();
         writes_.pop_back();
-        reserved_image_ = 0;
         return ret;
     }
     return ErrorCode::SUCCESS;
@@ -399,24 +372,12 @@ ErrorCode VolumeManager::SelectAndBind(PackTrigger trigger) {
 ErrorCode VolumeManager::WriteBoundVolume() {
     BoundWrite& write = writes_.front();
     RetryResidualCleanup();
-    {
-        std::lock_guard<std::mutex> lock(state_mutex_);
-        if (residual_files_.count(temp_dir_ + "volume_" + std::to_string(write.id) + ".vimg")) {
-            return ErrorCode::IO_ERROR;
-        }
-        if (!reserved_image_) {
-            const ErrorCode ret = ReserveImageLocked();
-            if (ret != ErrorCode::SUCCESS) return ret;
-        }
-    }
-
     // 独占前卷在定界后入写队列。取号失败保留同一候选，绑定后重试复用 ID。
     if (!write.id) {
         const auto ret = BindVolumeId(write.receiver, write.id);
         if (ret != ErrorCode::SUCCESS) {
             std::lock_guard<std::mutex> lock(state_mutex_);
             write.id = INVALID_VOLUME_ID;
-            reserved_image_ = 0;
             return ret;
         }
     }
@@ -438,14 +399,13 @@ ErrorCode VolumeManager::WriteBoundVolume() {
     }
 
     if (result.code != ErrorCode::SUCCESS) {
-        const auto remaining = result.image_created
-            ? RemoveOrMeasure(result.image_path, result.image_size) : std::nullopt;
-        {
-            std::lock_guard<std::mutex> lock(state_mutex_);
-            RecordResidualLocked(result.image_path, remaining, *std::min_element(
-                report.admission_ids.begin(), report.admission_ids.end()));
-            reserved_image_ = 0; // 原批、绑定 ID 和 staging 留作重试
+        // 构建可能在检查硬链接时提前退出，仍须收齐本批次的写入描述符。
+        staging_sync_.Flush();
+        for (const auto& entry : write.entries) {
+            if (entry.file) entry.file->synced.wait();
+            for (const auto& frame : entry.frames) frame.file->synced.wait();
         }
+        // 发布失败时原暂存路径、绑定卷号和批次仍可用于重试。
         if (write.receiver) {
             for (const auto& entry : write.entries) {
                 report.fragments.push_back(entry.metadata);
@@ -457,7 +417,8 @@ ErrorCode VolumeManager::WriteBoundVolume() {
         return result.code;
     }
 
-    report.volume_path = result.image_path;
+    report.volume_path = std::move(result.directory);
+    report.image_size = result.image_size;
     report.user_data_size = result.user_data_size;
     for (auto& entry : write.entries) {
         if (entry.segment || !entry.staging_path.empty()) {
@@ -484,23 +445,14 @@ ErrorCode VolumeManager::WriteBoundVolume() {
     }
     {
         std::lock_guard<std::mutex> lock(state_mutex_);
-        uint64_t cursor = result.volume.metadata_offset;
-        for (size_t i = 0; i < report.fragments.size(); ++i) {
-            const auto& meta = report.fragments[i];
-            auto& index = file_metadata_cache_[{write.id, meta.inode_id}];
-            static_cast<FileRecord&>(index) = meta;
-            index.global_offset = static_cast<uint32_t>(cursor + FILE_METADATA_FIXED_SIZE + sizeof(uint32_t));
-            index.global_size = static_cast<uint32_t>(meta.global_metadata.size());
-            cursor += RecordBytes(meta);
-            if (!write.receiver) CompleteRecordLocked(meta, report.admission_ids[i]);
+        // 发布后的目录由上层接管，不能进入读侧挂载表或重复计入暂存预算。
+        if (write.receiver) {
+            delivery_ = Delivery{std::move(report), write.receiver};
+        } else {
+            for (size_t i = 0; i < report.fragments.size(); ++i)
+                CompleteRecordLocked(report.fragments[i], report.admission_ids[i]);
+            writing_ids_.erase(write.id);
         }
-        reserved_image_ = 0;
-        image_bytes_ += result.image_size;
-        accounted_volume_ids_.insert(write.id);
-        mounted_volumes_[write.id] = result.volume;
-        mounted_volume_paths_[write.id] = result.image_path;
-        writing_ids_.erase(write.id);
-        if (write.receiver) delivery_ = Delivery{std::move(report), write.receiver};
         ++round_;
     }
     writes_.pop_front();
@@ -524,18 +476,17 @@ void VolumeManager::CompleteRecordLocked(const FileMetadata& meta, uint64_t admi
 }
 
 ErrorCode VolumeManager::DeliverVolume() {
-    if (!delivery_) return ErrorCode::SUCCESS; // 本地模式由调用者显式释放镜像
+    if (!delivery_) return ErrorCode::SUCCESS; // 本地模式由调用者接管目录
     const PackReport& report = delivery_->report;
     const ErrorCode ack = NotifyReceiver(*delivery_->receiver, report);
     if (ack != ErrorCode::SUCCESS) return ack;
     const uint64_t id = report.volume_id;
     {
-        std::lock_guard<std::mutex> mount(mount_mutex_);
         std::lock_guard<std::mutex> lock(state_mutex_);
         for (size_t i = 0; i < report.fragments.size(); ++i)
             CompleteRecordLocked(report.fragments[i], report.admission_ids[i]);
         delivery_.reset();
-        UnmountVolumeLocked(id); // 路径已归接收方所有
+        writing_ids_.erase(id);
     }
     NotifyPacker();
     return ErrorCode::SUCCESS;
@@ -643,11 +594,9 @@ ErrorCode VolumeManager::ReleaseVolumeImage(uint64_t volume_id) {
 VolumeManager::WriteResult VolumeManager::WriteVolume(uint64_t volume_id,
                                                       std::vector<PackEntry>& batch) {
     WriteResult result;
-    result.volume_id = volume_id;
 
     // 批次在写卷期间独占，成功后才移动到交接报告，失败时保留供重试。
     uint64_t metadata_size = 0;
-    size_t max_record = 0;
     for (auto& entry : batch) {
         auto& file_meta = entry.metadata;
         file_meta.volume_id = volume_id;
@@ -664,7 +613,6 @@ VolumeManager::WriteResult VolumeManager::WriteVolume(uint64_t volume_id,
             return result;
         }
         metadata_size += bytes;
-        max_record = std::max<size_t>(max_record, bytes);
     }
 
     const uint64_t metadata_offset = VOLUME_METADATA_SIZE;
@@ -692,128 +640,40 @@ VolumeManager::WriteResult VolumeManager::WriteVolume(uint64_t volume_id,
     volume_meta.user_data_offset = user_data_offset;
     volume_meta.user_data_size = user_data_size;
 
-    result.image_path = temp_dir_ + "volume_" + std::to_string(volume_id) + ".vimg";
+    result.directory = temp_dir_ + std::to_string(volume_id);
     result.image_size = user_data_offset + user_data_size;
     result.user_data_size = user_data_size;
-
-    // 同段条目在选批后可能分散在镜像的不同位置。按源段合并读，目标偏移仍由选批顺序决定。
-    std::vector<const PackEntry*> standalone;
-    std::vector<std::vector<const PackEntry*>> segments;
-    std::unordered_map<const StagingSegment*, size_t> segment_index;
-    for (const auto& entry : batch) {
-        if (!entry.segment) {
-            standalone.push_back(&entry);
-            continue;
-        }
-        auto [it, inserted] = segment_index.emplace(entry.segment.get(), segments.size());
-        if (inserted) segments.emplace_back();
-        segments[it->second].push_back(&entry);
-    }
-
-    // 卷头、并行 pwrite 及 fsync 始终使用本次独占创建的同一个文件。
-    std::unique_ptr<std::FILE, decltype(&std::fclose)> image(nullptr, std::fclose);
-    // 复用一条记录的缓冲区，利用 stdio 合并小写入，避免创建整卷元数据副本。
-    {
-        std::vector<uint8_t> buffer;
-        buffer.reserve(std::max<size_t>(max_record, VOLUME_METADATA_SIZE));
-        result.code = Serializer::SerializeVolumeMetadata(volume_meta, buffer);
-        if (result.code != ErrorCode::SUCCESS) return result;
-        const int fd = ::open(result.image_path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
-        if (fd < 0) {
-            result.code = errno == EEXIST ? ErrorCode::INVALID_VOLUME_ID : ErrorCode::IO_ERROR;
-            return result;
-        }
-        result.image_created = true;
-        image.reset(::fdopen(fd, "wb"));
-        if (!image) {
-            ::close(fd);
-            result.code = ErrorCode::IO_ERROR;
-            return result;
-        }
-        auto append = [&] { return std::fwrite(buffer.data(), 1, buffer.size(), image.get()) == buffer.size(); };
-        if (!append()) {
-            result.code = ErrorCode::IO_ERROR;
-            return result;
-        }
-        uint64_t written = buffer.size();
-        for (const auto& entry : batch) {
-            result.code = Serializer::SerializeFileMetadata(entry.metadata, buffer);
-            if (result.code != ErrorCode::SUCCESS) return result;
-            if (!append()) {
-                result.code = ErrorCode::IO_ERROR;
-                return result;
-            }
-            written += buffer.size();
-        }
-        if (std::fflush(image.get()) != 0) {
-            result.code = ErrorCode::IO_ERROR;
-            return result;
-        }
-        if (written != user_data_offset) {
-            result.code = ErrorCode::SERIALIZATION_ERROR;
-            return result;
-        }
-    }
-
-    const int image_fd = ::fileno(image.get());
-    result.code = RunFileTasks(thread_pool_, segments.size() + standalone.size(), [&](size_t i) {
-        if (i < segments.size()) {
-            const auto& entries = segments[i];
-            const auto& seg = *entries.front()->segment;
-            std::vector<uint8_t> bytes;
-            auto ret = AsyncReadAll(seg.path, bytes, seg.size);
-            if (ret != ErrorCode::SUCCESS) return ret;
-            for (const auto* entry : entries) {
-                const auto& m = entry->metadata;
-                if (!FitsBudget(bytes.size(), entry->segment_offset, m.compressed_size))
-                    return ErrorCode::IO_ERROR;
-                if (!m.compressed_size) continue;
-                ret = WriteExactAt(image_fd, m.offset_in_volume, bytes.data() + entry->segment_offset,
-                                   m.compressed_size);
-                if (ret != ErrorCode::SUCCESS) return ret;
-            }
-            return ErrorCode::SUCCESS;
-        }
-        const auto& entry = *standalone[i - segments.size()];
-        const auto& file = entry.metadata;
-        if (!entry.staging_path.empty())
-            return CopyFileAt(entry.staging_path, image_fd, file.offset_in_volume, file.compressed_size);
-        uint64_t offset = file.offset_in_volume;
-        for (const auto& frame : entry.frames) {
-            const auto ret = CopyFileAt(frame.path, image_fd, offset, frame.compressed_bytes);
-            if (ret != ErrorCode::SUCCESS) return ret;
-            offset += frame.compressed_bytes;
-        }
-        return offset - file.offset_in_volume == file.compressed_size
-            ? ErrorCode::SUCCESS : ErrorCode::INVALID_PARAMETER;
-    });
-    if (result.code != ErrorCode::SUCCESS) return result;
-
-    if (::fsync(image_fd) != 0 || std::fclose(image.release()) != 0) {
-        result.code = ErrorCode::IO_ERROR;
-        return result;
-    }
-
-    result.volume = volume_meta;
-    result.code = ErrorCode::SUCCESS;
+    staging_sync_.Flush();
+    result.code = PublishBundle(result.directory, volume_meta, batch);
     return result;
 }
 
-ErrorCode VolumeManager::InitializeTempDir() {
-    return CreateDirectories(temp_dir_);
+ErrorCode VolumeManager::SetInputFileDir(std::string directory) {
+    if (!ValidDirectoryPath(directory)) return ErrorCode::INVALID_PATH;
+    if (directory.back() != '/') directory += '/';
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    input_file_dir_ = std::move(directory);
+    return ErrorCode::SUCCESS;
 }
 
-ErrorCode VolumeManager::SetBasePath(const std::string& base_path) {
-    if (base_path.empty()) {
-        return ErrorCode::INVALID_PATH;
-    }
-    base_path_ = base_path;
+ErrorCode VolumeManager::SetTempDir(std::string directory) {
+    if (!ValidDirectoryPath(directory)) return ErrorCode::INVALID_PATH;
+    if (directory.back() != '/') directory += '/';
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    // 压缩和写卷会在锁外使用临时目录，同一批任务不能中途切换路径。
+    if (!admissions_.empty() || !collecting_inode_ids_.empty() || pack_active_)
+        return directory == temp_dir_ ? ErrorCode::SUCCESS : ErrorCode::INVALID_PARAMETER;
+    std::error_code ec;
+    std::filesystem::create_directories(directory, ec);
+    if (ec) return ErrorCode::IO_ERROR;
+    temp_dir_ = std::move(directory);
+    return ErrorCode::SUCCESS;
+}
 
-    // 确保基础路径以/结尾
-    if (base_path_.back() != '/' && base_path_.back() != '\\') {
-        base_path_ += '/';
-    }
-
+ErrorCode VolumeManager::SetReadDir(const std::string& directory) {
+    if (!ValidDirectoryPath(directory)) return ErrorCode::INVALID_PATH;
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    read_dir_ = directory;
     return ErrorCode::SUCCESS;
 }
 
@@ -894,6 +754,10 @@ void VolumeManager::DiscardStaging(const std::string& path, uint64_t charge, uin
 
 // 已同步写卷或整组提交回滚后，逐条释放。段内有其他条目时只转账，不修改文件。
 void VolumeManager::ReleaseOrdinary(const PackEntry& entry, bool inflight) {
+    if (!inflight && entry.file) {
+        staging_sync_.Flush();
+        entry.file->synced.wait();
+    }
     const auto& seg = entry.segment;
     std::unique_lock<std::mutex> lock(state_mutex_);
     if (seg && --seg->live) {
@@ -918,14 +782,13 @@ void VolumeManager::ReleaseOrdinary(const PackEntry& entry, bool inflight) {
 }
 
 ErrorCode VolumeManager::WriteStaging(const std::string& path, const std::vector<uint8_t>& data,
-                                      uint64_t charge, uint64_t admission, size_t entries) {
+                                      uint64_t charge, uint64_t admission, size_t entries,
+                                      StagingRef& file) {
     RetryResidualCleanup();
-    uint64_t headroom;
     {
         std::lock_guard<std::mutex> lock(state_mutex_);
         if (residual_files_.count(path)) return ErrorCode::IO_ERROR;
-        headroom = reserved_image_ ? 0 : volume_size_;
-        if (headroom > temp_budget_ || !FitsBudget(temp_budget_ - headroom, TempBytes(), charge)) {
+        if (!FitsBudget(temp_budget_, TempBytes(), charge)) {
             return ErrorCode::TEMP_QUOTA_EXCEEDED;
         }
         staging_bytes_ += charge;
@@ -934,8 +797,8 @@ ErrorCode VolumeManager::WriteStaging(const std::string& path, const std::vector
 
     bool created = false;
     ErrorCode ret = ErrorCode::IO_ERROR;
-    if (FitsBudget(GetFreeBytes(temp_dir_), headroom, data.size())) {
-        ret = WriteNewFile(path, data, created);
+    if (GetFreeBytes(temp_dir_) >= data.size()) {
+        ret = staging_sync_.Write(path, data.data(), data.size(), created, file);
     }
     if (ret != ErrorCode::SUCCESS) {
         if (created) {
@@ -1036,10 +899,12 @@ ErrorCode VolumeManager::StageOrdinary(size_t count, Input input, Publish publis
         else entries.front().staging_path = temp_dir_ +
             FileIdName(INVALID_VOLUME_ID, entries.front().metadata.inode_id) + ".zst";
         const auto& path = segment ? segment->path : entries.front().staging_path;
-        auto ret = WriteStaging(path, compressed, charge, admission, group.count);
+        StagingRef file;
+        auto ret = WriteStaging(path, compressed, charge, admission, group.count, file);
         if (ret != ErrorCode::SUCCESS) return ret;
-        // 只有完整暂存文件写入并关闭后才允许其中任一条目入池。
+        // 写入已结束。交接前按文件等待后台同步，段内所有条目复用同步结果。
         for (size_t j = 0; j < group.count; ++j) {
+            entries[j].file = file;
             auto status = publish(group.first + j, entries[j]);
             if (ret == ErrorCode::SUCCESS) ret = status;
         }
@@ -1219,6 +1084,12 @@ bool VolumeManager::NeedsSlices(const FileMetadata& metadata) const {
 }
 
 ErrorCode VolumeManager::AddFilesToCollect(std::vector<CollectFileInfo> files) try {
+    std::string input_dir;
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        if (input_file_dir_.empty() || temp_dir_.empty()) return ErrorCode::INVALID_PATH;
+        input_dir = input_file_dir_;
+    }
     std::unordered_set<uint64_t> unique;
     std::vector<CollectJob> jobs(files.size());
     for (size_t i = 0; i < files.size(); ++i) {
@@ -1227,7 +1098,7 @@ ErrorCode VolumeManager::AddFilesToCollect(std::vector<CollectFileInfo> files) t
         if (input.file_path.empty() || input.file_path.find('\0') != std::string::npos)
             return ErrorCode::INVALID_PATH;
         auto& job = jobs[i];
-        job.path = base_path_ + input.file_path;
+        job.path = input_dir + input.file_path;
         struct stat st{};
         if (stat(job.path.c_str(), &st) != 0)
             return errno == ENOENT ? ErrorCode::FILE_NOT_FOUND : ErrorCode::IO_ERROR;
@@ -1546,12 +1417,6 @@ ErrorCode VolumeManager::UnmountVolumeLocked(uint64_t volume_id) {
         }
     }
 
-    // 只归还由本模块写入的镜像额度；外部 MountVolume 的镜像不计账
-    if (accounted_volume_ids_.erase(volume_id) > 0) {
-        const uint64_t image_size = it->second.user_data_offset + it->second.user_data_size;
-        image_bytes_ = image_bytes_ >= image_size ? image_bytes_ - image_size : 0;
-    }
-
     // 从已挂载列表中移除
     mounted_volumes_.erase(it);
     mounted_volume_paths_.erase(volume_id);
@@ -1589,6 +1454,7 @@ ErrorCode VolumeManager::GetFileMetadata(uint64_t volume_id, uint64_t inode_id,
 ErrorCode VolumeManager::ReadAllInodesAndDirectories(uint64_t volume_id,
                                                         std::string& output_path) {
     std::lock_guard<std::mutex> lock(state_mutex_);
+    if (temp_dir_.empty()) return ErrorCode::INVALID_PATH;
     // 查找卷镜像
     auto volume_it = mounted_volumes_.find(volume_id);
     if (volume_it == mounted_volumes_.end()) {

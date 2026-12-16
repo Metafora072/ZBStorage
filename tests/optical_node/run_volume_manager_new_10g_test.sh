@@ -54,8 +54,8 @@ for scenario in "$@"; do
         fi
         echo "volume_capacity_GiB=$volume_gib"
         ../driver "$scenario" generate "$volume_gib"
-        # 两个全新进程分别测 Linux 峰值 RSS，避免造数、比对以及写侧缓存影响读侧。
-        for phase in pack read; do
+        # 打包、模拟光盘节点拼接、挂载读回分进程计时，拼接不计入管理器写入。
+        for phase in pack assemble read; do
             timeout 900s /usr/bin/time -f "$phase peak_rss_KiB=%M elapsed_s=%e" \
                 ../driver "$scenario" "$phase" "$volume_gib"
         done

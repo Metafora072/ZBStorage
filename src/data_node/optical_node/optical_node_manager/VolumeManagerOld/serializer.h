@@ -2,7 +2,8 @@
 
 #include "volume_metadata.h"
 #include "error_codes.h"
-#include <istream>
+#include <cstdint>
+#include <string>
 #include <vector>
 
 /**
@@ -60,9 +61,24 @@ public:
      */
     static bool ValidateVolumeMetadata(const VolumeMetadata& metadata);
 
-    // 从挂载流读取一条索引。cursor 是绝对偏移，end 是元数据区的排他上界。
-    static ErrorCode ReadFileIndex(std::istream& input, uint64_t& cursor,
-                                   uint64_t end, FileIndex& index);
+private:
+    /**
+     * @brief 写入字符串到二进制数据
+     * @param str 字符串
+     * @param output 输出数据
+     */
+    static void WriteString(const std::string& str, std::vector<uint8_t>& output);
+
+    /**
+     * @brief 从二进制数据读取字符串
+     * @param input 输入数据
+     * @param offset 读取偏移
+     * @param str 输出字符串
+     * @return ErrorCode 操作结果
+     */
+    static ErrorCode ReadString(const std::vector<uint8_t>& input,
+                                 uint32_t& offset,
+                                 std::string& str);
 };
 
 } // namespace volumemanager

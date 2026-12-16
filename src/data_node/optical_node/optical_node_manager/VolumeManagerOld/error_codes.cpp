@@ -52,8 +52,6 @@ const char* GetErrorMessage(ErrorCode code) {
             return "封装阶段失败";
         case ErrorCode::BURN_FAILED:
             return "刻录阶段失败";
-        case ErrorCode::TEMP_QUOTA_EXCEEDED:
-            return "临时盘预算不足";
         default:
             return "未知错误";
     }

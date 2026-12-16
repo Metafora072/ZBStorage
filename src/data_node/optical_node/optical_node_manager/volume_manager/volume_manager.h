@@ -2,9 +2,24 @@
 
 #include "volume_metadata.h"
 #include "error_codes.h"
-#include <cstdint>
+#include "async_file_io.h"
+#include "thread_pool.h"
+#include "staging_sync.h"
+#include "slice_volume_planner.h"
+#include <ctime>
+#include <list>
+#include <set>
+#include <memory>
+#include "prepared_file.h"
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
+#include <atomic>
+#include <deque>
+#include <optional>
+#include <mutex>
+#include <condition_variable>
+#include <thread>
 #include <vector>
 
 /**
@@ -14,6 +29,138 @@
 
 namespace volumemanager {
 
+enum class PackTrigger {
+    Manual,          // 手动封卷（旧接口保留）
+    AutoThreshold,   // 旧阈值触发（保留兼容）
+    AutoOverflow,    // 旧溢出触发（保留兼容）
+    PoolHighWater,   // 池超过高水位，由后台线程触发
+    ForceSeal,       // 强制封卷
+    BudgetPressure   // 等待候选额度的切片文件请求释放池占用
+};
+
+struct PackReport {
+    PackTrigger trigger;
+    ErrorCode result;
+    uint64_t volume_id;
+    std::string volume_path; // 已发布的卷目录，包含 volume.meta、manifest 和只读硬链接
+    uint32_t file_count;
+    uint64_t user_data_size;
+    std::vector<uint64_t> inode_ids;  // 本次打包包含的所有文件 inode（顺序与卷内元数据顺序一致）
+    std::vector<FileMetadata> fragments; // 本卷文件/分片元数据，含 slice 范围和尾卷表
+    std::vector<uint64_t> admission_ids; // 与 fragments 对齐，仅用于本次运行的受理标识
+    uint64_t image_size = 0;  // 逻辑 V4 镜像长度，不含 manifest
+};
+
+class IPackReporter {
+public:
+    virtual ~IPackReporter() = default;
+    // 同步分配唯一的非零卷号。回调期间可查询管理器状态，并发封卷等待当前卷完成。
+    virtual ErrorCode RequestVolumeId(uint64_t& volume_id) = 0;
+    // report.result 是写卷结果。对成功报告返回 SUCCESS 即接管卷目录及清理责任；
+    // 确认丢失时可能收到相同报告，应先按卷号核实已接管的目录。
+    virtual ErrorCode OnPackFinished(const PackReport& report) = 0;
+};
+
+/**
+ * @brief 未压缩条目：原始数据与元数据同存，Flush 后整体转入 pack_pool_
+ */
+struct RawEntry {
+    FileMetadata metadata;
+    std::vector<uint8_t> data;
+    uint64_t admission = 0;
+    bool flushing = false;
+};
+
+struct StagedSlice {
+    std::string path;
+    uint64_t compressed_bytes;
+    StagingRef file;
+};
+
+// 小文件暂存段写完后只读。存活条目数与尚未释放的已消费字节由 state_mutex_ 保护。
+struct StagingSegment {
+    std::string path;
+    uint64_t size = 0;
+    size_t live = 0;
+    uint64_t retired = 0;
+};
+
+/**
+ * @brief 已压缩条目：打包池与 in-flight 的统一表示
+ */
+struct PackEntry {
+    FileMetadata metadata;
+    std::string staging_path;   // 压缩结果临时文件
+    uint64_t cost = 0;          // compressed_size + 序列化元数据大小
+    uint64_t admission = 0;
+    uint32_t first_round = 0;   // 入池时的打包轮次
+    std::vector<StagedSlice> frames; // slice 范围内的临时帧，按全文件序号排列
+    uint64_t seq = 0;           // 入池序号，保证同轮内顺序稳定
+    std::shared_ptr<StagingSegment> segment;
+    uint64_t segment_offset = 0;
+    StagingRef file; // 普通文件或共享段的同步结果
+};
+
+struct CollectFileInfo {
+    std::string file_path;
+    uint64_t inode_id;
+    std::string global_metadata{}; // 上层传入的可选二进制归档数据
+};
+
+struct SliceOptions {
+    uint64_t slice_bytes = 64ULL << 20;
+    uint64_t flight_bytes = 0;  // 0 按窗口和单卷容量选择
+    size_t window = 0;          // 0 取线程池的一半，限于 1～4
+    uint64_t threshold_bytes = 256ULL << 20;
+};
+
+class VolumeManager;
+// 分批挂载镜像时由调用方保留，同一任务串行推进。析构会清理未交付的数据。
+class FileReadTask {
+public:
+    FileReadTask();
+    // 可选的任务号只用于多帧清单，不参与路径命名或任务互斥。
+    explicit FileReadTask(uint64_t task_id);
+    ~FileReadTask();
+    FileReadTask(const FileReadTask&) = delete;
+    FileReadTask& operator=(const FileReadTask&) = delete;
+private:
+    friend class VolumeManager;
+    struct State;
+    uint64_t task_id_ = 0;
+    std::unique_ptr<State> state_;
+};
+
+struct StagedSliceRange {
+    SliceVolumeRange range;
+    std::vector<StagedSlice> frames;
+    uint64_t inode = 0;
+    uint64_t raw_bytes = 0;
+    uint64_t cost = 0;
+    StagedSliceRange() = default;
+    ~StagedSliceRange();
+    StagedSliceRange(const StagedSliceRange&) = delete;
+    StagedSliceRange& operator=(const StagedSliceRange&) = delete;
+private:
+    friend class VolumeManager;
+    VolumeManager* owner_ = nullptr; // 拥有尾部时管理器必须仍然存活
+};
+
+struct SliceBudgetStats {
+    size_t candidates;
+    size_t waiting;
+    uint64_t candidate_bytes;
+    uint64_t flight_reserved;
+    uint64_t flight_used;
+};
+
+// 本实例写入任务的缓冲区预留，不含驻留的写缓存、Zstd 工作区和临时盘额度。
+struct ProcessingMemoryStats {
+    uint64_t limit_bytes;
+    uint64_t reserved_bytes;
+    uint64_t peak_bytes;
+};
+
 /**
  * @brief 卷镜像管理器类
  */
@@ -22,10 +169,13 @@ public:
     /**
      * @brief 构造函数
      * @param volume_size 卷镜像大小限制（字节），默认1GB
-     * @param size_threshold 触发镜像封装的大小阈值（百分比0.0-1.0），默认0.9（90%）
+     * @param pack_factor 临时盘预算倍率 Z，默认3（temp_budget_ = Z * volume_size）
+     * @param processing_bytes 普通文件与分片共用的处理内存上限。0 按一个 256 MiB
+     *        普通文件及其压缩上界计算，关闭写缓存不影响此上限。
      */
     explicit VolumeManager(uint64_t volume_size = 1024 * 1024 * 1024,
-                           double size_threshold = 0.9);
+                           uint64_t pack_factor = 3, SliceOptions slices = {},
+                           uint64_t processing_bytes = 0);
 
     /**
      * @brief 析构函数
@@ -36,22 +186,55 @@ public:
     VolumeManager(const VolumeManager&) = delete;
     VolumeManager& operator=(const VolumeManager&) = delete;
 
+    // 工作目录由上层指定，均无默认值。操作缺少所需目录时返回 INVALID_PATH。
+    // 采集前设置原始文件目录和临时目录。采集接口接收相对于原始文件目录的路径。
+    ErrorCode SetInputFileDir(std::string directory);
+    // 创建缺失的临时目录，供压缩、封卷及导出卷内索引使用。有待处理写任务时切换目录返回 INVALID_PARAMETER。
+    ErrorCode SetTempDir(std::string directory);
+    // 解压前设置输出目录。已开始的读取任务继续使用原目录。
+    ErrorCode SetReadDir(const std::string& directory);
+
     /**
      * @brief 将文件纳入待封装文件集
      * @param file_path 文件相对路径
+     * @param inode_id 上层指定的 inode；在当前待打包集合内必须唯一
+     * @param global_metadata 原样归档的字节串，允许为空或包含零字节
      * @return ErrorCode 操作结果
      */
-    // ErrorCode AddFileToCollect(const std::string& file_path);
     ErrorCode AddFileToCollect(const std::string& file_path, uint64_t inode_id,
-                               uint64_t volume_id = 0);
+                               const std::string& global_metadata = {});
+
+    // 每条记录独立携带归档字节。大批次可用 std::move(files) 转移所有权。
+    ErrorCode AddFilesToCollect(std::vector<CollectFileInfo> files);
 
     /**
-     * @brief 根据inode_id读取文件内容
-     * @param inode_id 文件的全局唯一标识
-     * @param output_path 输出中间文件的相对路径
-     * @return ErrorCode 操作结果
+     * @brief 批量将文件纳入待封装文件集（并行处理，利用线程池加速）
+     * 连续普通文件合计超过原始缓存容量时，按字节分组读取并压缩落盘，
+     * 整段成功后统一入池，不要求调用方自行拆批。
+     * @param file_paths 文件相对路径列表
+     * @param inode_ids 上层指定的 inode，与 file_paths 一一对应
+     * @return ErrorCode 操作结果；普通文件批次收齐已派发任务后返回
      */
-    ErrorCode ReadFile(uint64_t inode_id, std::string& output_path);
+    ErrorCode AddFilesToCollect(const std::vector<std::string>& file_paths,
+                                const std::vector<uint64_t>& inode_ids);
+
+    /**
+     * @brief 从单卷或尾卷入口还原数据，校验成功后原子发布文件或目录
+     * @param volume_id 所属卷，必须为有效卷 ID
+     * @param inode_id 卷内 inode
+     * @param output_path 单帧返回 v<卷号>_i<inode>.raw，其他文件返回同名目录和 manifest。
+     *        仅成功时写入。同一卷号和 inode 有在途或已发布产物时拒绝覆盖。调用方可用 PreparedFile 复用并负责清理。
+     * @return ErrorCode 操作结果；volume_id 为 0（未打包）时返回 INVALID_VOLUME_ID
+     */
+    ErrorCode ReadFile(uint64_t volume_id, uint64_t inode_id, std::string& output_path);
+
+    // 缺卷返回 VOLUME_NOT_FOUND；挂载后用同一任务重试，可复用已验证的帧。
+    ErrorCode ReadFile(uint64_t volume_id, uint64_t inode_id, std::string& output_path,
+                       FileReadTask& task);
+
+    /** @brief 查询指定分片的元数据。全局元数据从已挂载镜像按需读取。 */
+    ErrorCode GetFileMetadata(uint64_t volume_id, uint64_t inode_id,
+                              FileMetadata& metadata) const;
 
     /**
      * @brief 读取卷镜像的所有inode和目录文件数据
@@ -63,7 +246,7 @@ public:
                                            std::string& output_path);
 
     /**
-     * @brief 卸载卷镜像，释放相关资源
+     * @brief 卸载读侧完整镜像，仅移除映射，保留文件。
      * @param volume_id 卷镜像ID
      * @return ErrorCode 操作结果
      */
@@ -71,57 +254,59 @@ public:
 
     /**
      * @brief 挂载卷镜像，重建管理资源
-     * @param volume_id 卷镜像ID
+     * @param volume_path 卷镜像文件路径
      * @return ErrorCode 操作结果
      */
-    ErrorCode MountVolume(const std::string& volume_id);
+    ErrorCode MountVolume(const std::string& volume_path);
+
+    // ========================================================================
+    // 写入侧缓存 API
+    // ========================================================================
 
     /**
-     * @brief 设置基础路径
-     * @param base_path 基础路径
-     * @return ErrorCode 操作结果
+     * @brief 设置未 Flush 原始数据的内存上限
+     * @param max_size 最大字节数；0 表示禁用缓存（若缓存非空会先 Flush 落盘），回退到即时压缩模式
      */
-    ErrorCode SetBasePath(const std::string& base_path);
+    void SetMaxCacheSize(uint64_t max_size);
 
     /**
-     * @brief 设置临时目录（AddFileToCollect 中间压缩产物 temp_<inode>.compressed、
-     *                     PackVolume 输出 volume_<id>.vimg 共用此目录）
-     * @param temp_dir 临时目录路径
-     * @return ErrorCode 操作结果
+     * @brief 获取当前暂存的未压缩数据字节数（Flush 后归零）
+     * @return 字节数
      */
-    ErrorCode SetTempDir(const std::string& temp_dir);
+    uint64_t GetCacheSize() const;
 
     /**
-     * @brief 设置卷镜像检测目录（MountVolume 查找 volume_<id>.vimg 的位置）
-     * @param image_dir 镜像目录路径
-     * @return ErrorCode 操作结果
+     * @brief 获取当前待 Flush 的文件数量（Flush 后归零）
+     * @return 条目数
      */
-    ErrorCode SetImageDir(const std::string& image_dir);
+    size_t GetCacheFileCount() const;
 
     /**
-     * @brief 设置 ReadFile 输出目录（解压产物 file_<inode>_<name> 位置）
-     * @param read_cache_dir 解压输出目录路径
-     * @return ErrorCode 操作结果
+     * @brief 强制刷新缓存，批量压缩并写入独立文件或小文件暂存段
+     * @return ErrorCode 操作结果；成功条目入池，额度不足或 I/O 错误的条目留在缓存中重试
      */
-    ErrorCode SetReadCacheDir(const std::string& read_cache_dir);
+    ErrorCode FlushCache();
 
-public:
-    std::string base_path_;                          // 基础路径（AddFileToCollect 源文件位置）
-    std::string temp_dir_;                           // 临时目录（temp_<inode>.compressed / PackVolume 输出）
-    std::string image_dir_;                          // 卷镜像检测目录（MountVolume 读取位置）
-    std::string read_cache_dir_;                     // ReadFile 输出目录
     std::unordered_map<uint64_t, VolumeMetadata> mounted_volumes_;  // 已挂载的卷镜像
-    std::unordered_map<uint64_t, FileMetadata> file_metadata_cache_;   // 文件元数据缓存
-    std::vector<FileMetadata> pending_files_;        // 待封装文件集
-    uint64_t pending_size_;                          // 待封装文件总大小
-    uint64_t volume_size_;                          // 卷镜像大小限制
-    double size_threshold_;                         // 触发镜像封装的大小阈值（百分比）
+    std::unordered_map<VolumeInodeKey, FileIndex, VolumeInodeKeyHash> file_metadata_cache_; // 已挂载卷的文件索引
+    std::unordered_map<uint64_t, std::string> mounted_volume_paths_;
+    std::unordered_map<uint64_t, RawEntry> raw_pending_files_;   // 未压缩条目
+    std::unordered_map<uint64_t, PackEntry> pack_pool_;          // 已压缩、待打包条目
+    size_t inflight_count_ = 0;                      // 已选批的条目由 BoundWrite 独占
+    uint64_t raw_cache_size_;                        // 未压缩条目原始字节数
+    uint64_t pool_bytes_ = 0;                        // 池内 Σcost
+    uint64_t inflight_bytes_ = 0;                    // in-flight Σcost
+    uint64_t staging_bytes_ = 0;                     // 待入池普通条目预留及独占前卷的 staging
+    uint64_t residual_bytes_ = 0;                    // 删除失败、尚未结清的文件
+    uint64_t volume_size_;                           // 卷镜像大小限制
+    uint64_t pack_factor_ = 3;                       // 临时盘预算倍率 Z
+    uint64_t temp_budget_ = 0;                       // 临时盘硬预算 = Z * volume_size_
+    uint64_t next_seq_ = 0;                          // 入池序号
+    uint32_t round_ = 0;                             // 打包轮次
 
-    /**
-     * @brief 初始化 temp_dir_ / image_dir_ / read_cache_dir_ 三个目录
-     * @return ErrorCode 操作结果
-     */
-    ErrorCode InitializeTempDir();
+    std::atomic<IPackReporter*> pack_reporter_{nullptr};
+
+    ErrorCode FlushPendingFiles(std::string& output_path);
 
     /**
      * @brief 生成唯一的卷镜像ID
@@ -130,23 +315,245 @@ public:
     uint64_t GenerateVolumeId();
 
     /**
-     * @brief 生成唯一的inode ID
-     * @return inode_id
-     */
-    uint64_t GenerateInodeId();
-
-    /**
-     * @brief 封装卷镜像
-     * @param output_path 输出卷镜像文件路径
+     * @brief 手动封卷，目录经 PackReport 交付。
+     * @param output_path 保留旧接口，调用时清空
      * @return ErrorCode 操作结果
      */
-    ErrorCode PackVolume(std::string& output_path, uint64_t volume_id = 0);
+    ErrorCode PackVolume(std::string& output_path);
 
     /**
-     * @brief 检查是否需要封装卷镜像
-     * @return true 如果需要封装
+     * @brief 强制封卷：等待调用前已受理文件结束输入并完成全部卷的交接，允许末卷不满
+     * @return ErrorCode 操作结果；预算不足且无法继续时返回 TEMP_QUOTA_EXCEEDED
      */
-    bool ShouldPackVolume() const;
+    ErrorCode ForceSeal();
+
+    /**
+     * @brief 删除已挂载的完整镜像并卸载。写侧交付目录由接收方清理。
+     * @param volume_id 已挂载卷的 ID
+     * @return ErrorCode 操作结果
+     */
+    ErrorCode ReleaseVolumeImage(uint64_t volume_id);
+
+    // ========================================================================
+    // 计量与水位数
+    // ========================================================================
+
+    /** @brief 条目的卷内占用：压缩后大小 + 序列化元数据大小 */
+    uint64_t CostOf(const FileMetadata& metadata) const;
+
+    /** @brief 临时盘当前占用包括暂存、池、在写、残留和分片预留，已发布目录不计入 */
+    uint64_t TempBytes() const;
+
+    /** @brief 池高水位由临时盘预算扣除池外占用得到 */
+    uint64_t HighWater() const;
+
+    /** @brief 池低水位：高水位的 80% */
+    uint64_t LowWater() const;
+
+    /** @brief 池是否高于低水位（内部持 state_mutex_） */
+    bool OverLowWater() const;
+
+    /** @brief 通知后台打包线程 */
+    void NotifyPacker();
+
+    /** @brief 设置临时盘预算倍率 Z */
+    void SetPoolFactor(uint64_t factor);
+
+    /** @brief 池内 Σcost */
+    uint64_t GetPoolBytes() const;
+
+    /** @brief 模块临时盘总占用 */
+    uint64_t GetTempBytes() const;
+
+    /** @brief 已挂载镜像数 */
+    size_t GetMountedVolumeCount() const;
+
+    /** @brief 已挂载镜像 ID 列表 */
+    std::vector<uint64_t> GetMountedVolumeIds() const;
+
+    /** @brief in-flight 条目数 */
+    size_t GetInflightCount() const;
+
+    /** @brief 兼容旧调用，目录交付不再预留整卷 */
+    uint64_t GetReservedImageBytes() const;
+
+    /**
+     * @brief 设置打包回调。无回调时，调用方接管临时目录下以卷号命名的目录。
+     * @param reporter 回调实现；其生命周期必须长于 VolumeManager（后台线程会在锁外回调）
+     */
+    void SetPackReporter(IPackReporter* reporter);
+
+    // 内部切片入口。前卷回调同步消费借用的完整帧；成功返回的尾部拥有 staging 额度。
+    using SliceFrontConsumer = std::function<ErrorCode(const StagedSliceRange&)>;
+    ErrorCode StageSliceFile(const std::string& path, const FileMetadata& metadata,
+                             const SliceFrontConsumer& seal_front, StagedSliceRange& tail);
+    void ReleaseSliceRange(StagedSliceRange& tail);
+    SliceBudgetStats GetSliceBudgetStats() const;
+    ProcessingMemoryStats GetProcessingMemoryStats() const;
+
+private:
+    // 受理和所有状态迁移由 state_mutex_ 保护。封卷调用保留状态引用，
+    // 即使 inode 已复用，也能读取原任务的最终结果。
+    struct Admission {
+        uint64_t id = 0;
+        bool input_done = false;
+        bool final_acked = false;
+        uint64_t failures = 0;
+        ErrorCode last_error = ErrorCode::SUCCESS;
+    };
+    uint64_t last_admission_ = 0;
+    std::unordered_map<uint64_t, std::shared_ptr<Admission>> admissions_;
+    std::multiset<uint64_t> seal_cutoffs_;
+    uint64_t SealLimitLocked() const;
+    bool HasPoolThroughLocked(uint64_t cutoff) const;
+    void FailAdmissionLocked(uint64_t inode, uint64_t id, ErrorCode ret);
+    void FinishInputLocked(uint64_t inode, uint64_t id, ErrorCode ret, bool retryable);
+    class SealScope;
+    class SliceSession;
+    struct SlicedFile {
+        std::string path;
+        FileMetadata metadata;
+        struct timespec source_mtime{}; // 本地源文件校验，仅保留于中断重试期间
+        bool MatchesSource(const struct timespec& mtime) const {
+            return source_mtime.tv_sec == mtime.tv_sec && source_mtime.tv_nsec == mtime.tv_nsec;
+        }
+        std::vector<uint64_t> front_ids;
+        uint32_t next_slice = 0; // 已交接前缀的排他上界
+        bool running = true;
+        bool queued_front = false;
+        uint64_t admission = 0;
+    };
+    std::unordered_map<uint64_t, std::shared_ptr<SlicedFile>> sliced_files_;
+    bool NeedsSlices(const FileMetadata& metadata) const;
+    ErrorCode ProcessSliced(const std::shared_ptr<SlicedFile>& file);
+    void CompleteRecordLocked(const FileMetadata& meta, uint64_t admission);
+    SliceOptions slices_;
+    // 在派发前预留，worker 不持有线程池名额等待内存。计数由 state_mutex_ 保护。
+    const uint64_t processing_limit_;
+    uint64_t processing_reserved_ = 0;
+    uint64_t processing_peak_ = 0;
+    static uint64_t ProcessingCost(uint64_t raw_bytes);
+    void ReserveProcessingLocked(uint64_t bytes);
+    void ReleaseProcessingLocked(uint64_t bytes);
+    template<class Cost, class Task>
+    ErrorCode RunProcessingTasks(size_t count, Cost cost, Task task);
+    std::list<SliceSession*> slice_sessions_; // 已准入的文件，最早的文件享有优先份额
+    std::list<SliceSession*> slice_waiters_;
+    uint64_t candidate_bytes_ = 0;
+    uint64_t flight_reserved_ = 0;
+    uint64_t flight_used_ = 0;
+    uint64_t general_flight_used_ = 0;
+    std::condition_variable budget_cv_;
+    size_t pending_ordinary_stages_ = 0; // 已占额度，正在写入或等待批次发布
+    bool pack_in_progress_ = false;
+    uint64_t pack_failure_epoch_ = 0;
+    ErrorCode last_pack_failure_ = ErrorCode::SUCCESS;
+    std::atomic<bool> pressure_requested_{false};
+    bool CanAdmitSliceLocked() const;
+    bool PressurePackLocked() const;
+    ErrorCode AdvancePack(PackTrigger trigger);
+    /** @brief 写卷结果（仅模块内部使用） */
+    struct WriteResult {
+        ErrorCode code = ErrorCode::SUCCESS;
+        std::string directory;
+        uint64_t image_size = 0;
+        uint64_t user_data_size = 0;
+    };
+
+    std::string input_file_dir_;
+    std::string temp_dir_;
+    std::string read_dir_;
+    mutable std::mutex mount_mutex_;           // 串行挂载提交和卸载清理，删除文件时释放状态锁
+    mutable std::mutex state_mutex_;   // 保护共享元数据和待打包集合
+    // 每次只有一个执行者推进写卷/交接。占用期间没有互斥锁跨越回调。
+    class PackTurn {
+    public:
+        explicit PackTurn(VolumeManager& manager);
+        PackTurn(VolumeManager& manager, std::unique_lock<std::mutex>& held);
+        ~PackTurn();
+        PackTurn(const PackTurn&) = delete;
+        PackTurn& operator=(const PackTurn&) = delete;
+    private:
+        VolumeManager& manager_;
+    };
+    bool pack_active_ = false;
+
+    struct BoundWrite {
+        uint64_t id;
+        PackTrigger trigger;
+        IPackReporter* receiver;
+        std::vector<PackEntry> entries;
+    };
+    struct Delivery {
+        PackReport report;
+        IPackReporter* receiver;
+    };
+    std::deque<BoundWrite> writes_; // 仅由当前打包执行者推进
+    std::optional<Delivery> delivery_; // 已发布目录，按 report.volume_id 确认
+    std::unordered_set<uint64_t> writing_ids_; // 阻止外部挂载冲突
+    std::unordered_set<uint64_t> issued_ids_;  // 已绑定的卷号不能再次分配
+    ErrorCode FlushCacheThrough(uint64_t cutoff, bool wait_for_flush);
+    StagingSync staging_sync_;
+    ThreadPool thread_pool_;           // 线程池，用于压缩/I/O 并行化
+
+    std::mutex packer_mutex_;          // 仅用于 packer_cv_ 等待
+    std::condition_variable packer_cv_;
+    std::once_flag packer_start_once_;
+    std::thread packer_thread_;
+    bool packer_stop_ = false;
+    bool packer_wake_ = false;
+
+    std::unordered_set<uint64_t> collecting_inode_ids_; // StageSliceFile 独立暂存期间占用的 inode
+    std::unordered_set<uint64_t> pending_inode_ids_;    // raw/pool/in-flight 内的 inode，用于 O(1) 去重
+    uint64_t max_raw_cache_size_;    // 未压缩暂存上限（0 = 禁用缓存）
+    uint64_t raw_reading_bytes_ = 0; // 普通文件并发读取已预留、尚未转入缓存或释放的字节
+    bool cache_enabled_;             // 缓存是否启用
+
+    std::mutex cleanup_mutex_; // 串行重试，防止重复删除已复用的路径
+    uint64_t retired_segment_bytes_ = 0; // 已消费但仍由同段其他条目占用的磁盘字节
+    struct Residual { uint64_t bytes = 0, admission = 0; };
+    std::unordered_map<std::string, Residual> residual_files_;
+    static std::optional<uint64_t> RemoveOrMeasure(const std::string& path, uint64_t file_size);
+    void RetryResidualCleanup(uint64_t cutoff = UINT64_MAX);
+    void RecordResidualLocked(const std::string& path, std::optional<uint64_t> bytes, uint64_t admission = 0);
+    void DiscardStaging(const std::string& path, uint64_t charge, uint64_t file_size,
+                        uint64_t admission = 0, size_t entries = 1);
+    void ReleaseOrdinary(const PackEntry& entry, bool inflight);
+    ErrorCode WriteStaging(const std::string& path, const std::vector<uint8_t>& data, uint64_t charge,
+                           uint64_t admission, size_t entries, StagingRef& file);
+    template<class Input, class Publish>
+    ErrorCode StageOrdinary(size_t count, Input input, Publish publish);
+    ErrorCode CommitStagedLocked(PackEntry& entry, bool ordinary = true);
+
+    /** @brief 后台打包循环：高于高水位才启动，低于低水位才停 */
+    void PackerLoop();
+
+    /** @brief 强制封卷编排，trigger 仅用于上报区分 */
+    ErrorCode ForceSealInternal(PackTrigger trigger);
+
+    // 以下操作由本次 PackTurn 串行推进。
+    ErrorCode PackOne(PackTrigger trigger);
+    ErrorCode SelectAndBind(PackTrigger trigger);
+    ErrorCode BindVolumeId(IPackReporter* receiver, uint64_t& id);
+    ErrorCode WriteBoundVolume();
+    ErrorCode DeliverVolume();
+    ErrorCode UnmountVolumeLocked(uint64_t volume_id);
+
+    // 生成 V4 前缀和字节区间清单，硬链接暂存数据，等待同步后原子发布。
+    ErrorCode PublishBundle(const std::string& directory, const VolumeMetadata& volume,
+                            const std::vector<PackEntry>& batch);
+    WriteResult WriteVolume(uint64_t volume_id, std::vector<PackEntry>& batch);
+
+    struct CollectJob {
+        std::string path;
+        FileMetadata metadata;
+        std::shared_ptr<SlicedFile> sliced;
+        std::shared_ptr<Admission> admission;
+        std::vector<uint8_t> raw;
+        PackEntry staged;
+    };
+    ErrorCode ReadOrdinary(std::vector<CollectJob>& jobs, size_t begin, size_t end, bool& cached);
+    ErrorCode CollectOrdinary(std::vector<CollectJob>& jobs, size_t begin, size_t end);
 };
 
 } // namespace volumemanager

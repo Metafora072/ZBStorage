@@ -118,7 +118,7 @@ public:
     // #region 5. 对外接口（归档下发 / 数据面读写）
 
     // 接收 MDS 下发的一批归档文件信息（对应 OpticalNodeService.SendArchiveMetadata）。
-    // 仅校验并入队 archive_task_queue_，立即返回；由 archive_task_thread_ 异步逐个按
+    // 仅校验并入队 archive_task_queue_，立即返回；由 archive_task_thread_ 异步按
     // target_node_id/target_disk_id 从热数据节点下载文件并封装到镜像，封装/刻录结果通过
     // 两次上报（ReportFilesPackedToImage / ReportImagesBurnedToDisc）异步通知 MDS，
     // 本接口不等待这些阶段完成。
@@ -322,8 +322,7 @@ private:
     // 消费 cd_burn_task_queue_，将刻录任务提交给 cd_manager。
     void CDBurnTaskProcessor();
 
-    // 消费 archive_task_queue_：每批次重建节点映射，逐文件从 real_node 下载并重组为
-    // input_file_dir_/<inode_id>.archive，再建 WRITE 任务入 zip_task_queue_。
+    // 并行从热节点下载到 raw，完整文件或完整帧直接交给卷管理器。
     void ArchiveTaskProcessor();
 
     // 清理线程主体：周期性扫描 task_map_，移除 FINISH 终态任务（含 inode 索引清理）。
@@ -398,40 +397,18 @@ private:
 
     // #region 11. 归档下载与背压
 
-    // 采集一次归档下载背压判定快照：写镜像占用（SpaceManager，内部加读锁）+
-    // input/ 未压缩原始文件总量（opendir + stat 粗略估算，不加锁）。
-    // 纯查询、无副作用；由归档下载批次在开始前调用，决定是否暂停。
+    uint64_t RawCacheLimit() const;
     ArchiveBackpressureState GetArchiveBackpressureState() const;
-
-    // 估算 input_file_dir_ 下未压缩原始文件的总字节数。
-    // 粗略估算：并发写入期间 readdir 可能漏项，用于背压判断足够；目录不可读时返回 0。
-    uint64_t EstimateInputPendingBytes() const;
-
-    // 归档下载节流：若「本轮配额用尽」或「负载过载」则阻塞，直到被 Zip 压缩完成信号 /
-    // Stop 唤醒；唤醒后开启新一轮（配额清零）并从断点继续。
-    // 返回 false 表示应当停止（stop_requested_ 或归档队列已关闭）。
-    // 仅 ArchiveTaskProcessor 单线程调用。
     bool WaitIfArchiveDownloadThrottled();
-
-    // Zip 每次压缩完成（原始文件已被消化）后递增并唤醒归档线程，作为「流水线前进一步」的信号；
-    // 由 ZipTaskProcessor 写入、ArchiveTaskProcessor 读取，访问需持有 archive_backpressure_mutex_。
     void NotifyArchiveCompressionProgress();
+    bool ArchiveFailure(const char* reason, const std::string& detail = {});
 
-    // 向 scheduler 拉取全量节点视图（GetClusterView, min_generation=0）并建立
-    // node_id -> node_address 临时映射；仅保留 NODE_REAL 且健康/启用的节点。
-    // 成功返回 true；失败返回 false 并写 last_failure_reason_buf_。
+    // 向 scheduler 拉取全量节点视图并建立热节点地址映射。
     bool BuildNodeAddressMap(std::unordered_map<std::string, std::string>* out);
-
-    // 从 target_node_address 指向的 real_node 下载 file 的全部分片，按绝对偏移直接写入
-    // input_file_dir_/<inode_id>.archive 形成完整文件；成功后把相对文件名写入 *out_relative_path。
-    // 任一步失败都会清理半成品并返回 false。
-    bool DownloadArchiveFile(const ArchiveFileInfo& file,
-                             const std::string& target_node_address,
-                             std::string* out_relative_path);
-
-    // 为已落盘的归档文件建 WRITE 任务并入 zip_task_queue_；
-    // 队列已关闭 / 正在停止时返回 false（调用方负责清理已下载文件）。
-    bool SubmitWriteTaskForArchive(uint64_t inode_id, const std::string& relative_path);
+    struct ArchiveRpc;
+    friend class ArchiveDownloads<ArchiveRpc>;
+    // 同一批内按热节点、文件分配 RPC。停机时保留未完成的文件供原有断点逻辑保存。
+    bool DownloadArchiveBatch(const std::unordered_map<std::string, std::string>& addresses);
     // #endregion
 
 private:
@@ -550,24 +527,13 @@ private:
     zb::metrics::NodeMetricsCollector* metrics_disc_{nullptr};
 
     // 下载侧背压阈值：image_dir 中允许同时存在的写镜像数上限（含「已封印、等刻录释放」的）。
-    // 由归档下载批次在开始前检查，超过即暂停下载，等 Zip 压缩 / 刻录释放降低占用。
     uint32_t max_write_images_{1};
 
-    // 归档下载背压：Archive 线程在「本轮下载量达 volume_size」或「负载过载」时在此 CV 等待，
-    // 由 Zip 每次压缩完成唤醒、Stop 时唤醒全部。
-    std::mutex archive_backpressure_mutex_;
+    // 下载线程按写镜像数节流，raw 空间由卷管理器独立控制。
+    mutable std::mutex archive_backpressure_mutex_;
     std::condition_variable archive_backpressure_cv_;
-    // 「流水线前进一步」的信号计数：Zip 每完成一次压缩递增。
-    // Zip 写、Archive 读，均在 archive_backpressure_mutex_ 保护下访问。
-    uint64_t zip_compress_completed_seq_{0};
+    std::string archive_failure_;
 
-    // 以下五项仅 ArchiveTaskProcessor 单线程访问，无需加锁：
-    // 本轮（自上次唤醒以来）已下载的原始字节数（跨 MDS 批次累计，达 volume_size 即阻塞）。
-    uint64_t archive_round_downloaded_bytes_{0};
-    // 本轮已成功提交到压缩队列的文件数 + 本轮起点时的压缩进度；
-    // 两者配合用于配额判定：等本轮提交的文件都被压缩完即放行（已满足则不空睡）。
-    uint64_t archive_round_submitted_tasks_{0};
-    uint64_t archive_round_start_seq_{0};
     // 下载断点：当前未下完的 MDS 请求与其下一个待下载文件下标；阻塞时不丢请求。
     std::optional<SendArchiveMetadataRequest> pending_archive_request_;
     size_t pending_archive_file_index_{0};
@@ -588,7 +554,7 @@ private:
     // 单任务重试上限；超限后由 ShouldGiveUpRetry 强制置 FAILED。
     static constexpr uint32_t attempt_count_max_ = 32;
 
-    // AcquireReadSession 返回给客户端的单次读取上限；须 > 0，会话期间固定。
+    // 客户端读会话和归档下载的单次读取上限，须 > 0。
     static constexpr uint32_t kMaxReadBytes = 4 * 1024 * 1024;
 
     // 读产物有效期：READY 后保留 2 小时；到期且无读取引用时由清理线程回收产物。

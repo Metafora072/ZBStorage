@@ -25,11 +25,9 @@ volume images, packs those images onto optical discs, burns the discs, and serve
 - Rebuild the volume-image management table from **snapshot + directory**: the directory decides
   existence, the snapshot supplies the READ/WRITE category and the LRU order (neither can be derived
   from the flat `volume_<id>.vimg` naming).
-- Throttle archive downloads (back pressure): pause before the next file when the write-image count
-  reaches `OPTICAL_ARCHIVE_MAX_WRITE_IMAGES`, when the uncompressed files in `input/` exceed 10% of a volume image,
-  or when one download round has already fetched one volume image worth of bytes (the round quota
-  accumulates across MDS batches). Blocked rounds resume on compression progress or on write-image
-  release after a burn.
+- Pause archive downloads when the write-image count reaches `OPTICAL_ARCHIVE_MAX_WRITE_IMAGES`.
+  The volume manager reserves raw cache space before each file or frame. Downloads wait for space
+  when the cache is full. The `input_pending` metric estimates reserved and submitted raw bytes.
 - Simulate optical library scheduling (read / pack / burn) through `cd_manager_sim`. Configure
   drive, arm and timing parameters with `OPTICAL_LIBRARY_*` in the node config file.
 - Serve the brpc service `OpticalNodeService`: the archive entry (`SendArchiveMetadata`) plus the
@@ -42,10 +40,13 @@ volume images, packs those images onto optical discs, burns the discs, and serve
   `input/ temp/ image/ read/ disc_sim/ meta/ log/` under `OPTICAL_ARCHIVE_ROOT` and starts the
   background workers (`archive` download / `zip` pack / `cd_read` / `cd_burn` / `cleanup`). A failure
   makes the node exit at startup (fail fast).
-- `OpticalNodeService.SendArchiveMetadata` receives batches and, per file, asynchronously downloads
-  it from the hot node into a WRITE task that feeds the pack pipeline. The download thread rebuilds
-  the `node_id -> address` map per batch, reassembles `object_unit_size` shards on disk by absolute
-  offset, and applies the back-pressure check before each file.
+- Within each archive batch, `ArchiveDownloads` schedules asynchronous layout and read RPCs.
+  The limits are 16 outstanding RPCs per optical node, 8 per hot-node address and 4 per file.
+  Each read covers at most 4 MiB and stays within one object and one compression frame.
+  The archive thread writes replies to raw cache by offset, so replies may arrive out of order.
+  It submits each complete file or frame immediately. Ordinary files can overlap with one active
+  sliced file. Downloads bypass `input/` and `WRTaskType::WRITE`. The archive thread queues
+  `ARCHIVE_FLUSH` only after it finishes processing all files in the batch.
 - Disc packing / burning / read-back are implemented: seal on capacity overflow, materialize the
   vdisc (`superblock + metadata area + data area`, all aligned to `OPTICAL_DISC_BLOCK_SIZE_BYTES`), release
   write images on burn completion, and copy a volume image range back from the vdisc into `image/`
@@ -63,7 +64,7 @@ volume images, packs those images onto optical discs, burns the discs, and serve
   reconciles leftovers (re-submit a sealed-but-unburned disc, index a materialized-but-unindexed disc,
   drop half-written `vdisc.tmp`) and renames the file to `runtime_state_snapshot.loaded` so it is
   replayed only once. Not persisted (must be redone after a restart): in-progress `WriteObject` shard
-  state, `cd_manager_sim` active tasks (their burns restart from zero), and the download round quota.
+  state, `cd_manager_sim` active tasks (their burns restart from zero), and raw download buffers.
 - Scheduler heartbeat reports readiness from `IsArchiveEngineReady()` and now carries a device
   inventory aligned with the profile's three groups: one `hdd-cache` (`OPTICAL_SPACE_CAPACITY_IN_IMAGES ×
   OPTICAL_VOLUME_SIZE_BYTES`, free derived from `staging_used_images`),

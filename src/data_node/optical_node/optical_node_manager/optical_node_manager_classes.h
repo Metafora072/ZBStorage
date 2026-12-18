@@ -7,6 +7,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <deque>
+#include <list>
 #include <mutex>
 #include <optional>
 #include <queue>
@@ -16,7 +18,7 @@
 #include <utility>
 #include <vector>
 
-#include "volume_manager/error_codes.h"
+#include "volume_manager/volume_manager.h"
 
 // ============================================================================
 // 以下内容来自 optical_node_manager_status.h
@@ -1034,15 +1036,15 @@ private:
 };
 
 // 归档下载背压判定的一次快照：记录「为什么暂停/放行」，便于日志与排查。
-// 判定为「需暂停下一批下载」当且仅当：写镜像占用达上限，或原始文件积压超阈值。
+// raw 空间是否足够容纳下个文件或帧，由卷管理器在申请时判断。
 struct ArchiveBackpressureState {
     uint64_t write_images{0};         // image_dir 中当前写镜像数（含已封印、等刻录释放的）
     uint64_t write_image_limit{0};    // 写镜像数上限（OPTICAL_ARCHIVE_MAX_WRITE_IMAGES）
-    uint64_t input_pending_bytes{0};  // input/ 未压缩原始文件总量（粗略估算）
-    uint64_t input_pending_limit{0};  // 原始文件积压阈值（硬编码 = 卷镜像容量 10%）
+    uint64_t input_pending_bytes{0};  // 已提交及在途预留的 raw 字节数
+    uint64_t input_pending_limit{0};  // raw 缓存容量
     bool write_overloaded{false};     // 写镜像数达上限
-    bool input_overloaded{false};     // 原始文件积压超阈值
-    bool throttled{false};            // 是否应暂停下一批下载（= 上面两者之一）
+    bool input_overloaded{false};     // raw 缓存已满
+    bool throttled{false};            // 写镜像或 raw 达到上限
 };
 
 // MDS 下发的单个归档文件信息（对应设计文档中的 ArchiveFile）。
@@ -1057,12 +1059,369 @@ struct ArchiveFileInfo {
 };
 
 // MDS 下发的一批归档文件元数据（对应 SendArchiveMetadataRequest）。
-// batch_id 仅用于后续可能的任务查询接口；光盘节点不关心批次，
-// 封装打包以文件为单位，逐个从热数据节点下载文件并封装。
+// 批内文件允许并发下载，批尾标记在本批所有接收结束后提交。
 struct SendArchiveMetadataRequest {
     uint64_t batch_id{0};
     std::vector<ArchiveFileInfo> files;
     bool end_of_batch{false}; // ephemeral, no restart guarantee
+};
+
+// 一批归档文件的并行下载。Rpc 由节点实现，让仅使用任务和快照的调用方无需链接 brpc。
+// 下载线程独占文件、额度、channel 和 raw 句柄，异步回调仅通知请求完成。
+template<class Rpc>
+class ArchiveDownloads {
+    using Manager = typename Rpc::Manager;
+    using ErrorCode = volumemanager::ErrorCode;
+    static constexpr size_t kMaxDownloadRpcs = 16;
+    static constexpr size_t kMaxNodeRpcs = 8;
+    static constexpr size_t kMaxFileRpcs = 4;
+
+    static std::string ResolveAddress(const std::unordered_map<std::string, std::string>& addresses,
+                                      const std::string& id) {
+        auto it = addresses.find(id);
+        if (it != addresses.end() && !it->second.empty()) return it->second;
+        // 虚节点回退到对应的物理节点，同一地址共用并发额度。
+        const auto suffix = id.rfind("-v");
+        if (suffix != std::string::npos && suffix > 0) {
+            it = addresses.find(id.substr(0, suffix));
+            if (it != addresses.end()) return it->second;
+        }
+        return {};
+    }
+
+    struct Source {
+        std::string address;
+        std::deque<size_t> queue;
+        size_t outstanding = 0;
+        bool reconnect = false;
+    };
+
+    enum class Stage { Resolve, Reserve, BeginSlices, Acquire, Read, Complete, Failed };
+    struct File {
+        File(size_t index, const ArchiveFileInfo& info, Source& source, Manager& node)
+            : index(index), info(info), source(source), operation(Rpc::StartWrite(node)) {}
+
+        size_t index;
+        const ArchiveFileInfo& info;
+        Source& source;
+        typename Rpc::Operation operation;
+        Stage stage = Stage::Resolve;
+        size_t outstanding = 0;
+        typename Rpc::Layout layout;
+        volumemanager::CollectHandle whole;
+        volumemanager::SliceCollectHandle sliced;
+        volumemanager::RawSliceHandle frame;
+        uint64_t next = 0;       // 下一个待发起的绝对偏移，已返回的范围由 raw 句柄校验
+        uint64_t end = 0;        // 本帧或整文件的排他上界
+        int part = 0;
+        uint64_t part_end = 0;
+    };
+
+    struct Call final : Rpc {
+        Call(ArchiveDownloads& owner, File& file) : owner(owner), file(file) {}
+        void Run() override {
+            std::lock_guard<std::mutex> lock(owner.mutex);
+            ready = true;
+            owner.completed.notify_one();
+        }
+        ArchiveDownloads& owner;
+        File& file;
+        uint64_t offset = 0;
+        bool ready = false;
+    };
+
+    Manager& node;
+    volumemanager::VolumeManager& vm;
+    std::vector<ArchiveFileInfo>& files;
+    std::vector<bool> finished;
+    std::unordered_map<std::string, Source> sources;
+    std::deque<Source*> waiting;
+    std::list<File> active;
+    File* slicing = nullptr; // 卷管理器同时只允许一个网络分帧会话
+    std::mutex mutex;
+    std::condition_variable completed;
+    std::list<Call> calls;
+
+public:
+    explicit ArchiveDownloads(Manager& node)
+        : node(node), vm(*node.volume_manager_), files(node.pending_archive_request_->files),
+          finished(files.size()) {}
+
+    ~ArchiveDownloads() { CancelPending(); }
+
+    bool Download(const std::unordered_map<std::string, std::string>& addresses) {
+        GroupFiles(addresses);
+        Run();
+        CancelPending();
+        active.clear();
+        for (const auto& [address, source] : sources)
+            if (source.reconnect) node.data_node_channels_.erase(address);
+        // 停机时压紧乱序完成留下的空位，沿用原快照的单一文件下标。
+        auto& next = node.pending_archive_file_index_;
+        while (next < files.size() && finished[next]) ++next;
+        if (next == files.size()) return true;
+        size_t write = next;
+        for (size_t i = next; i < files.size(); ++i) {
+            if (finished[i]) continue;
+            if (write != i) files[write] = std::move(files[i]);
+            ++write;
+        }
+        files.resize(write);
+        return false;
+    }
+
+private:
+    void CancelPending() {
+        // 等待所有回调退出后，再释放请求、响应和接收句柄。
+        for (auto& call : calls) call.Cancel();
+        for (auto& call : calls) call.Join();
+        calls.clear();
+    }
+
+    bool Stopping() const { return node.stop_requested_.load(std::memory_order_relaxed); }
+
+    void Fail(File& file, const char* reason, const std::string& detail) {
+        file.stage = Stage::Failed;
+        node.ArchiveFailure(reason, "inode_id=" + std::to_string(file.info.inode_id) + " " + detail);
+    }
+
+    void GroupFiles(const std::unordered_map<std::string, std::string>& addresses) {
+        for (size_t index = node.pending_archive_file_index_; index < files.size() && !Stopping(); ++index) {
+            const auto& info = files[index];
+            const auto address = ResolveAddress(addresses, info.target_node_id);
+            if (!info.inode_id || address.empty()) {
+                node.ArchiveFailure("invalid_download_target", "target_node_id=" + info.target_node_id +
+                                    " inode_id=" + std::to_string(info.inode_id));
+                finished[index] = true;
+                continue;
+            }
+            auto& source = sources[address];
+            if (source.queue.empty()) {
+                source.address = address;
+                waiting.push_back(&source);
+            }
+            source.queue.push_back(index);
+        }
+    }
+
+    // 即使 MDS 按节点排列文件，也轮转取件。重复 inode 必须等上次接收结束后再尝试续传。
+    void Admit() {
+        size_t skipped = 0;
+        while (!Stopping() && active.size() < kMaxDownloadRpcs && skipped < waiting.size()) {
+            auto& source = *waiting.front();
+            waiting.pop_front();
+            const auto index = source.queue.front();
+            const auto& info = files[index];
+            if (std::any_of(active.begin(), active.end(), [&](const File& file) {
+                    return file.info.inode_id == info.inode_id;
+                })) {
+                ++skipped;
+            } else {
+                skipped = 0;
+                source.queue.pop_front();
+                active.emplace_back(index, info, source, node);
+            }
+            if (!source.queue.empty()) waiting.push_back(&source);
+        }
+    }
+
+    void Validate(File& file) {
+        const auto& layout = file.layout;
+        if (!layout.has_status() || layout.status().code() != Rpc::kOk)
+            return Fail(file, "ResolveFileRead_status", layout.status().message());
+        const auto& meta = layout.meta();
+        const uint64_t unit = meta.object_unit_size();
+        const uint64_t size = file.info.size;
+        if (meta.inode_id() != file.info.inode_id || meta.file_size() != size || (!unit && size))
+            return Fail(file, "file_meta_mismatch", {});
+        uint64_t expected = 0;
+        for (const auto& part : layout.slices()) {
+            if (!unit || !part.length() || part.object_id().empty() ||
+                part.object_index() != expected / unit || part.object_offset() != expected % unit ||
+                part.length() > unit - part.object_offset() || part.length() > size - expected)
+                return Fail(file, "invalid_slice", "offset=" + std::to_string(expected));
+            expected += part.length();
+        }
+        if (expected != size) return Fail(file, "slice_total_mismatch", {});
+        file.stage = Stage::Reserve;
+    }
+
+    void Start(File& file) {
+        auto* channel = Rpc::Connect(node, file.source.address);
+        if (!channel) return Fail(file, "data_channel_init_failed", file.source.address);
+        auto& call = calls.emplace_back(*this, file);
+        ++file.outstanding;
+        ++file.source.outstanding;
+        if (file.stage == Stage::Resolve) {
+            call.resolve.set_inode_id(file.info.inode_id);
+            call.resolve.set_offset(0);
+            call.resolve.set_size(file.info.size);
+            call.resolve.set_disk_id(file.info.target_disk_id);
+            call.resolve.set_object_unit_size_hint(file.info.object_unit_size);
+            call.Resolve(channel, file.layout);
+            return;
+        }
+
+        // 续传可落在对象中间。网络块在帧尾截断，保证每个异步响应只属于一个已预留的句柄。
+        while (file.next >= file.part_end)
+            file.part_end += file.layout.slices(file.part++).length();
+        const auto& part = file.layout.slices(file.part - 1);
+        call.offset = file.next;
+        call.read.set_disk_id(part.disk_id());
+        call.read.set_object_id(part.object_id());
+        call.read.set_offset(file.next % file.layout.meta().object_unit_size());
+        call.read.set_size(std::min<uint64_t>(std::min(file.end, file.part_end) - file.next, Manager::kMaxReadBytes));
+        file.next += call.read.size();
+        call.Read(channel);
+    }
+
+    void Receive(Call& call) {
+        auto& file = call.file;
+        --file.outstanding;
+        --file.source.outstanding;
+        if (file.stage == Stage::Failed) return;
+        if (call.controller.Failed()) {
+            file.source.reconnect = true;
+            return Fail(file, file.stage == Stage::Resolve ? "ResolveFileRead_failed" : "ReadObject_failed",
+                        call.controller.ErrorText());
+        }
+        if (file.stage == Stage::Resolve) return Validate(file);
+        const auto& reply = call.reply;
+        if (!reply.has_status() || reply.status().code() != Rpc::kOk ||
+            reply.bytes() != call.read.size() || reply.data().size() != call.read.size())
+            return Fail(file, "ReadObject_bad_response", "object_id=" + call.read.object_id() +
+                        " offset=" + std::to_string(call.offset));
+        const auto ret = slicing == &file ? file.frame.Write(call.offset, reply.data())
+                                          : file.whole.Write(call.offset, reply.data());
+        if (ret != ErrorCode::SUCCESS) Fail(file, "raw_write_failed", volumemanager::GetErrorMessage(ret));
+    }
+
+    // 没有剩余 RPC 且本帧的全部区间均已写入，才能移交 raw 所有权。
+    void Advance(File& file) {
+        if (file.outstanding) return;
+        const auto& info = file.info;
+        if (file.stage == Stage::Reserve) {
+            const auto ret = vm.BeginCollect(info.inode_id, info.size, {}, file.whole);
+            if (ret == ErrorCode::RAW_CACHE_FULL) return;
+            if (ret == ErrorCode::SUCCESS) {
+                file.end = info.size;
+                file.stage = Stage::Read;
+            } else if (ret == ErrorCode::SLICE_REQUIRED || (ret == ErrorCode::INVALID_PARAMETER && info.size)) {
+                // 已交付前卷的断点仍占用 inode。分帧入口核对源版本、长度和运行状态。
+                file.stage = Stage::BeginSlices;
+            } else {
+                return Fail(file, "BeginCollect_failed", volumemanager::GetErrorMessage(ret));
+            }
+        }
+        if (file.stage == Stage::BeginSlices) {
+            if (slicing) return;
+            const auto ret = vm.BeginSliceCollect(info.inode_id, info.size, {}, file.sliced, file.layout.meta().version());
+            if (ret != ErrorCode::SUCCESS)
+                return Fail(file, "BeginSliceCollect_failed", volumemanager::GetErrorMessage(ret));
+            slicing = &file;
+            file.stage = Stage::Acquire;
+        }
+        if (file.stage == Stage::Read && file.next == file.end) {
+            if (slicing == &file) {
+                const auto ret = vm.SubmitSlice(file.frame);
+                if (ret != ErrorCode::SUCCESS)
+                    return Fail(file, "SubmitSlice_failed", volumemanager::GetErrorMessage(ret));
+                file.stage = Stage::Acquire;
+            }
+            if (file.next == info.size) {
+                const auto ret = slicing == &file ? vm.FinishSliceCollect(file.sliced) : vm.FinishCollect(file.whole);
+                if (ret != ErrorCode::SUCCESS)
+                    return Fail(file, "finish_download_failed", volumemanager::GetErrorMessage(ret));
+                file.operation.SetBytes(info.size);
+                file.stage = Stage::Complete;
+                return;
+            }
+        }
+        if (file.stage == Stage::Acquire) {
+            const auto ret = vm.AcquireSlice(file.sliced, file.frame);
+            if (ret == ErrorCode::RAW_CACHE_FULL) return;
+            if (ret != ErrorCode::SUCCESS)
+                return Fail(file, "AcquireSlice_failed", volumemanager::GetErrorMessage(ret));
+            const uint64_t offset = file.frame.Offset();
+            if (offset > info.size || !file.frame.Size() || file.frame.Size() > info.size - offset ||
+                (file.next && file.next != offset)) return Fail(file, "invalid_frame_range", {});
+            file.next = offset;
+            file.end = offset + file.frame.Size();
+            file.stage = Stage::Read;
+        }
+    }
+
+    // 每次向一个文件发一个 RPC 后将其移至队尾，避免大文件持续占用刚归还的额度。
+    void Dispatch() {
+        size_t skipped = 0;
+        while (!Stopping() && calls.size() < kMaxDownloadRpcs && skipped < active.size()) {
+            auto& file = active.front();
+            active.splice(active.end(), active, active.begin());
+            const bool ready = (file.stage == Stage::Resolve && !file.outstanding) ||
+                               (file.stage == Stage::Read && file.next < file.end);
+            if (!ready || file.outstanding >= kMaxFileRpcs || file.source.outstanding >= kMaxNodeRpcs) {
+                ++skipped;
+                continue;
+            }
+            skipped = 0;
+            Start(file);
+        }
+    }
+
+    void ReceiveReady() {
+        std::unique_lock<std::mutex> lock(mutex);
+        completed.wait_for(lock, std::chrono::milliseconds(50), [&] {
+            return Stopping() || std::any_of(calls.begin(), calls.end(), [](const Call& c) { return c.ready; });
+        });
+        for (auto it = calls.begin(); it != calls.end() && !Stopping();) {
+            if (!it->ready) {
+                ++it;
+                continue;
+            }
+            lock.unlock();
+            it->Join();
+            Receive(*it);
+            it = calls.erase(it);
+            lock.lock();
+        }
+    }
+
+    // 只有所有在途 RPC 都已处理完才能等待 raw，否则释放空间所需的回包会无人处理。
+    void WaitForRaw() {
+        for (auto& file : active) {
+            if (file.stage != Stage::Reserve && file.stage != Stage::Acquire) continue;
+            uint64_t bytes = file.info.size - file.next;
+            if (file.stage == Stage::Acquire)
+                bytes = std::min({bytes, node.volume_options_.slices.slice_bytes, node.RawCacheLimit()});
+            const auto ret = vm.WaitForCacheSpace(bytes, std::chrono::milliseconds(100));
+            if (ret != ErrorCode::SUCCESS && ret != ErrorCode::RAW_CACHE_FULL)
+                Fail(file, "WaitForCacheSpace_failed", volumemanager::GetErrorMessage(ret));
+            return;
+        }
+    }
+
+    void Run() {
+        while (!Stopping() && (!waiting.empty() || !active.empty())) {
+            for (auto it = active.begin(); it != active.end() && !Stopping();) {
+                Advance(*it);
+                if (!it->outstanding && (it->stage == Stage::Complete || it->stage == Stage::Failed)) {
+                    finished[it->index] = true;
+                    if (slicing == &*it) slicing = nullptr;
+                    it = active.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+            // 先回收已完成的文件，再立即补满空位。写镜像达上限时仍需处理在途回包。
+            if (!waiting.empty() && active.size() < kMaxDownloadRpcs) {
+                if (active.empty() && !node.WaitIfArchiveDownloadThrottled()) break;
+                if (node.space_manager_->GetWriteImageCount() < node.max_write_images_) Admit();
+            }
+            Dispatch();
+            if (!calls.empty()) ReceiveReady();
+            else if (!Stopping()) WaitForRaw();
+        }
+    }
 };
 
 // SubmitPrepareTask 的入参：一次整文件异步准备请求的定位信息与上层关联信息。

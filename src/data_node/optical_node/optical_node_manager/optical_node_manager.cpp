@@ -76,28 +76,6 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
                                                   uint64_t read_size,
                                                   bool* out_is_last);
 
-    // 循环写直到写满 size 字节；处理短写与 EINTR。失败返回 false。
-    static bool PwriteAll(int fd, const char* data, size_t size, uint64_t offset) {
-        size_t written = 0;
-        while (written < size) {
-            const ssize_t n = ::pwrite(fd,
-                                       data + written,
-                                       size - written,
-                                       static_cast<off_t>(offset + written));
-            if (n < 0) {
-                if (errno == EINTR) {
-                    continue;
-                }
-                return false;
-            }
-            if (n == 0) {
-                return false;
-            }
-            written += static_cast<size_t>(n);
-        }
-        return true;
-    }
-
     // 循环写直到写满 len 字节；处理短写与 EINTR。失败返回 false。
     static bool WriteAll(int fd, const char* data, size_t len) {
         size_t written = 0;
@@ -422,32 +400,6 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
         return detail;
     }
 
-    // 从 node_id -> node_address 映射解析地址；支持虚节点 id 的 "<base>-v<index>" 回退。
-    static bool ResolveNodeAddressFromMap(
-        const std::unordered_map<std::string, std::string>& address_map,
-        const std::string& node_id,
-        std::string* out_address) {
-        if (out_address == nullptr) {
-            return false;
-        }
-        auto it = address_map.find(node_id);
-        if (it != address_map.end() && !it->second.empty()) {
-            *out_address = it->second;
-            return true;
-        }
-        // 虚节点回退：形如 "<base>-v<index>"，去掉后缀再查一次。
-        const std::string marker = "-v";
-        const size_t pos = node_id.rfind(marker);
-        if (pos != std::string::npos && pos > 0) {
-            it = address_map.find(node_id.substr(0, pos));
-            if (it != address_map.end() && !it->second.empty()) {
-                *out_address = it->second;
-                return true;
-            }
-        }
-        return false;
-    }
-
     // mmap 文件的 [offset, offset+read_size) 区间，追加到 *out 末尾；
     // 越界时 clamp 到文件剩余；out_is_last 非空时写入 offset+read_size>=file_size；
     // 不 unlink；产物释放由调用方（ReadPreparedFile / 清理线程）自行处理。
@@ -595,8 +547,10 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
             detail += last_sidecar_failure_reason_buf_;
             detail += ")";
         }
-        // 追加归档下载背压快照：下载停住时用于判断是「写镜像占满」还是「原始文件积压」，
-        // 抑或只是配额节拍（两者都未过载）。
+        {
+            std::lock_guard<std::mutex> lock(archive_backpressure_mutex_);
+            if (!archive_failure_.empty()) detail += " last_archive_error=(" + archive_failure_ + ")";
+        }
         const ArchiveBackpressureState backpressure = GetArchiveBackpressureState();
         detail += " backpressure=(throttled=";
         detail += backpressure.throttled ? "true" : "false";
@@ -746,6 +700,7 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
             // StartBackgroundWorkers 已写完整结构化 KV，直接转发给 SetStatus。
             SetStatus(manager_status::kStartFailed, last_failure_reason_buf_);
             StopBackgroundWorkers();
+            std::lock_guard<std::mutex> lock(archive_backpressure_mutex_);
             volume_manager_.reset();
             return false;
         }
@@ -795,7 +750,10 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
         read_sessions_.CloseAll();
 
         const bool persisted = PersistRuntimeState();
-        volume_manager_.reset();
+        {
+            std::lock_guard<std::mutex> lock(archive_backpressure_mutex_);
+            volume_manager_.reset();
+        }
         SetStatus(manager_status::kStopped,
                   persisted ? "Shutdown completed, runtime state persisted"
                             : "Shutdown completed, runtime state NOT persisted (see sidecar)");
@@ -900,9 +858,7 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
             SetStatus(manager_status::kStopping, "StopBackgroundWorkers entered");
         }
 
-        // 归档消费线程是 zip_task_queue_ 的生产者，必须先于 zip_task_queue_->Close() 停止并
-        // join：否则正在处理的批次会把 WRITE 任务 Push 进已关闭队列（静默丢弃），
-        // 造成 task_map_ 中残留永不被消费的任务 + 已落盘文件残留。
+        // 归档线程还会提交批尾 ARCHIVE_FLUSH，先停止下载，再关闭 zip_task_queue_。
         if (archive_task_queue_ != nullptr) {
             archive_task_queue_->Close();
         }
@@ -1067,6 +1023,7 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
             }
 
             cd_manager_ = std::move(cd_manager);
+            std::lock_guard<std::mutex> lock(archive_backpressure_mutex_);
             space_manager_ = std::move(space_manager);
             volume_manager_ = std::move(volume_manager);
             return true;
@@ -2396,7 +2353,7 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
 // #region 5. 对外接口（归档下发 / 数据面读写）
 
     // 接收 MDS 下发的归档批次：仅校验并入队 archive_task_queue_，由 archive_task_thread_
-    // 异步消费（下载 → 建 WRITE 任务）。本函数不等待消费结果，入队成功即返回 SUCCESS。
+    // 异步消费（下载 → raw 缓存）。本函数不等待消费结果，入队成功即返回 SUCCESS。
     volumemanager::ErrorCode OpticalNodeManager::SendArchiveMetadata(
         const SendArchiveMetadataRequest& request) {
         if (archive_task_queue_ == nullptr) {
@@ -3483,128 +3440,33 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
         } while (!stop_requested_.load(std::memory_order_relaxed));
     }
 
-    // 归档任务消费线程（下载线程）：从 archive_task_queue_ 取 MDS 批次，重建节点映射，
-    // 再逐文件下载（real_node 分片重组）并建 WRITE 任务入 zip_task_queue_。
-    //
-    // 数据流与背压反馈：
-    //   MDS ──SendArchiveMetadata──▶ archive_task_queue_
-    //     └▶ ArchiveTaskProcessor（本函数）
-    //          ├─ BuildNodeAddressMap()      ← scheduler GetClusterView（每次重新开始处理时刷新）
-    //          ├─ DownloadArchiveFile()      ← real_node ResolveFileRead / ReadObject
-    //          │       └─▶ input_file_dir_/<inode_id>.archive
-    //          └─ SubmitWriteTaskForArchive() ─▶ zip_task_queue_ + task_map_
-    //                                              └▶ ZipTaskProcessor（压缩线程）
-    //                                                   ├─ AddFileToCollect：压缩累加进卷镜像
-    //                                                   ├─ unlink input/<inode_id>.archive
-    //                                                   └─ NotifyArchiveCompressionProgress() ← 唤醒本线程
-    //
-    // 本线程会阻塞在两个地方，唤醒来源不同（排查「下载不动」时按此二分）：
-    //   ① WaitIfArchiveDownloadThrottled 的背压 CV：
-    //        - ZipTaskProcessor 每完成一次压缩（NotifyArchiveCompressionProgress）：原始文件被消化；
-    //        - 刻录完成释放写镜像后（WriteVdiscAndReleaseImages 内，运行在 cd_manager 线程）：
-    //          写镜像占用下降；
-    //        - StopBackgroundWorkers 关队列后的 notify_all ——停机兜底。
-    //      规则：凡是「能解除阻塞条件（写镜像占用下降 / 原始文件被消化）」的事件都必须 notify，
-    //      漏一个就会永久睡死（曾因漏掉「刻录完成释放」而在 smoke 里挂住）。
-    //      另注意：配额节拍的推进完全依赖 Zip 的压缩进度，因此「下载不动」有可能是
-    //      「压缩没进展」（例如大镜像压缩耗时长、或本轮文件全都没能提交到压缩队列）。
-    //   ② archive_task_queue_->Pop()：
-    //        - MDS 新归档请求到达（Push 内部 notify_one）——全部请求下完后停在这里等新请求；
-    //        - 队列 Close（停机）。
+    // 按批次调度网络下载，完整文件或帧独立移交给卷管理器。
     void OpticalNodeManager::ArchiveTaskProcessor() {
         while (!stop_requested_.load(std::memory_order_relaxed)) {
-            // 取一个 MDS 批次作为本轮起点；若上一轮阻塞在批次中间，断点仍然有效、不重复取队。
-            if (!pending_archive_request_.has_value()) {
-                auto opt_request = archive_task_queue_->Pop();
-                if (!opt_request.has_value()) {
-                    // 队列已 Close：退出消费循环。全部请求下完后也停在这里等新请求。
-                    break;
-                }
-                pending_archive_request_ = std::move(*opt_request);
+            if (!pending_archive_request_) {
+                pending_archive_request_ = archive_task_queue_->Pop();
+                if (!pending_archive_request_) break;
                 pending_archive_file_index_ = 0;
             }
-
-            if (pending_archive_request_->files.empty() && pending_archive_request_->end_of_batch) {
-                const auto id = GenerateTaskId();
-                task_map_->Insert(WR_task::WRTask(id, WR_task::WRTaskType::ARCHIVE_FLUSH));
-                zip_task_queue_->Push(WR_task::WRTaskShort(id, WR_task::WRTaskType::ARCHIVE_FLUSH));
-                pending_archive_request_.reset();
-                telemetry_archive_batches_.fetch_sub(1);
-                continue;
-            }
-            // 步骤 1：每次（重新）开始处理时重建节点映射，避免等待期间地址过期。
-            std::unordered_map<std::string, std::string> node_address_map;
-            if (!BuildNodeAddressMap(&node_address_map)) {
-                // 映射失败：丢弃当前批次，避免卡在同一批次上反复失败。
+            const auto& batch = *pending_archive_request_;
+            std::unordered_map<std::string, std::string> addresses;
+            if (pending_archive_file_index_ < batch.files.size() && !BuildNodeAddressMap(&addresses)) {
+                if (stop_requested_.load(std::memory_order_relaxed)) break;
                 pending_archive_request_.reset();
                 pending_archive_file_index_ = 0;
                 telemetry_archive_batches_.fetch_sub(1);
                 continue;
             }
 
-            // 步骤 2：从断点起逐文件下载 + 建 WRITE 任务；每个文件前做一次背压检查
-            // （本轮下载量达 volume_size，或写镜像/原始文件积压过载）。
-            bool stop_consuming = false;
-            while (pending_archive_file_index_ < pending_archive_request_->files.size()) {
-                if (stop_requested_.load(std::memory_order_relaxed)) {
-                    stop_consuming = true;
-                    break;
-                }
-                if (!WaitIfArchiveDownloadThrottled()) {
-                    stop_consuming = true;
-                    break;
-                }
+            // 所有并发接收都已提交或取消后，才允许批尾标记入队。
+            if (pending_archive_file_index_ < batch.files.size() && !DownloadArchiveBatch(addresses))
+                return;
 
-                const ArchiveFileInfo& file =
-                    pending_archive_request_->files[pending_archive_file_index_];
-
-                std::string target_node_address;
-                if (!ResolveNodeAddressFromMap(node_address_map,
-                                               file.target_node_id,
-                                               &target_node_address)) {
-                    last_failure_reason_buf_ = FormatFailureDetail(start_failure_phase::kArchiveTaskProcessor, "node_not_found",
-                        "target_node_id=" + file.target_node_id + " inode_id=" + std::to_string(file.inode_id));
-                    ++pending_archive_file_index_;
-                    continue;
-                }
-
-                std::string relative_path;
-                // 仅观测下载/落盘调用的实际墙钟耗时，不改变下载流程。
-                auto write_op = metrics_disc_
-                    ? metrics_disc_->Start(zb::metrics::OperationKind::kWrite)
-                    : zb::metrics::NodeMetricsCollector::ScopedOperation{};
-                if (!DownloadArchiveFile(file, target_node_address, &relative_path)) {
-                    ++pending_archive_file_index_;
-                    continue;
-                }
-
-                // 本轮下载量按文件原始大小累计（与卷镜像容量的口径一致）。
-                archive_round_downloaded_bytes_ += file.size;
-
-                // 写记账（I/O）：一次归档下载记为一次写操作，字节取文件原始大小，
-                // 表示由磁电节点到光盘节点的数据 I/O，计入 disc 路径（归档写盘侧）。
-                write_op.SetBytes(static_cast<uint64_t>(file.size));
-
-                if (!SubmitWriteTaskForArchive(file.inode_id, relative_path)) {
-                    // 队列已关闭 / 正在停止：清理已下载文件，避免残留，并退出消费循环。
-                    ::unlink((input_file_dir_ + relative_path).c_str());
-                    stop_consuming = true;
-                    break;
-                }
-                ++archive_round_submitted_tasks_;
-                ++pending_archive_file_index_;
-            }
-
-            if (stop_consuming) {
-                break;
-            }
-
-            if (pending_archive_request_->end_of_batch) {
+            if (batch.end_of_batch) {
                 const auto id = GenerateTaskId();
                 task_map_->Insert(WR_task::WRTask(id, WR_task::WRTaskType::ARCHIVE_FLUSH));
                 zip_task_queue_->Push(WR_task::WRTaskShort(id, WR_task::WRTaskType::ARCHIVE_FLUSH));
             }
-            // 当前 MDS 批次已下完：清空断点，回到外层取下一个批次（本轮配额跨批次累计）。
             pending_archive_request_.reset();
             pending_archive_file_index_ = 0;
             telemetry_archive_batches_.fetch_sub(1);
@@ -4288,115 +4150,46 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
 
 // #region 11. 归档下载与背压
 
+    uint64_t OpticalNodeManager::RawCacheLimit() const {
+        return volume_options_.max_raw_cache_bytes ? volume_options_.max_raw_cache_bytes
+                                                  : volumemanager::VolumeManagerOptions{}.max_raw_cache_bytes;
+    }
+
     ArchiveBackpressureState OpticalNodeManager::GetArchiveBackpressureState() const {
+        std::lock_guard<std::mutex> lock(archive_backpressure_mutex_);
         ArchiveBackpressureState state;
         state.write_image_limit = max_write_images_;
-        if (space_manager_ != nullptr) {
-            state.write_images = space_manager_->GetWriteImageCount();
+        if (space_manager_) state.write_images = space_manager_->GetWriteImageCount();
+        state.input_pending_limit = RawCacheLimit();
+        // 两次采样仅用于状态展示，实际准入由卷管理器申请 raw 时原子判定。
+        if (volume_manager_) {
+            state.input_pending_bytes = volume_manager_->GetCacheSize() + volume_manager_->GetCacheReservedBytes();
         }
-
-        // 硬编码：原始文件积压阈值 = 卷镜像容量的 10%，避免一次性下载太多原始文件。
-        state.input_pending_limit = volume_options_.volume_size / 10;
-        state.input_pending_bytes = EstimateInputPendingBytes();
-
-        state.write_overloaded =
-            state.write_image_limit > 0 && state.write_images >= state.write_image_limit;
-        state.input_overloaded =
-            state.input_pending_limit > 0 && state.input_pending_bytes >= state.input_pending_limit;
+        state.write_overloaded = state.write_images >= state.write_image_limit;
+        state.input_overloaded = state.input_pending_bytes >= state.input_pending_limit;
         state.throttled = state.write_overloaded || state.input_overloaded;
         return state;
     }
 
-    uint64_t OpticalNodeManager::EstimateInputPendingBytes() const {
-        if (input_file_dir_.empty()) {
-            return 0;
-        }
-        // 粗略估算：不加锁，并发写入期间 readdir 可能漏项，对背压判断足够。
-        std::unique_ptr<DIR, decltype(&closedir)> dir(opendir(input_file_dir_.c_str()), closedir);
-        if (!dir) {
-            return 0;
-        }
-        uint64_t total = 0;
-        struct dirent* entry = nullptr;
-        while ((entry = readdir(dir.get())) != nullptr) {
-            const std::string name(entry->d_name);
-            if (name == "." || name == "..") {
-                continue;
-            }
-            struct stat st {};
-            if (::stat((input_file_dir_ + name).c_str(), &st) != 0) {
-                continue;
-            }
-            if (S_ISREG(st.st_mode)) {
-                total += static_cast<uint64_t>(st.st_size);
-            }
-        }
-        return total;
+    void OpticalNodeManager::NotifyArchiveCompressionProgress() {
+        std::lock_guard<std::mutex> lock(archive_backpressure_mutex_);
+        archive_backpressure_cv_.notify_all();
     }
 
     bool OpticalNodeManager::WaitIfArchiveDownloadThrottled() {
-        const uint64_t round_quota = volume_options_.volume_size;
-        const bool round_exhausted =
-            round_quota > 0 && archive_round_downloaded_bytes_ >= round_quota;
-        const bool load_throttled = GetArchiveBackpressureState().throttled;
-        if (!round_exhausted && !load_throttled) {
-            return true;
-        }
-
+        // 原始缓存由 BeginCollect / AcquireSlice 按实际字节数原子准入。这里仅等待刻录释放写镜像。
         std::unique_lock<std::mutex> lock(archive_backpressure_mutex_);
-
-        // ① 负载过载（写镜像达上限 / 原始文件积压超阈值）：必须等负载真正降下来。
-        if (load_throttled) {
-            archive_backpressure_cv_.wait(lock, [this] {
-                return stop_requested_.load(std::memory_order_relaxed) ||
-                       archive_task_queue_->IsClosed() ||
-                       !GetArchiveBackpressureState().throttled;
-            });
-            if (stop_requested_.load(std::memory_order_relaxed) ||
-                archive_task_queue_->IsClosed()) {
-                return false;
-            }
-        }
-
-        // ② 本轮配额用尽：等「本轮提交的待压缩文件都被压缩完」。
-        //    用「轮次内已完成的压缩次数 ≥ 本轮提交任务数」而不是「seq 发生变化」：
-        //    否则若这些文件在本线程进入等待前就已压完，seq 不会再变、也不再有新文件下载
-        //    → 永久挂死；而按此判定时条件已满足则直接放行（不必空睡）。
-        //    注意：这里是计数是全局累计的，因此上一轮残留未压完的文件也会被计入（略偏保守）。
-        if (round_exhausted) {
-            archive_backpressure_cv_.wait(lock, [this] {
-                if (stop_requested_.load(std::memory_order_relaxed) ||
-                    archive_task_queue_->IsClosed()) {
-                    return true;
-                }
-                // 逃生条件：压缩队列已空 → 本轮提交的压缩要么已完成、要么永远不会来
-                // （例如压缩失败被置 FAILED），继续等就是睡死。
-                // 放松节拍不会失控：步骤 11 的「原始文件积压阈值」仍独立限流。
-                if (zip_task_queue_ == nullptr || zip_task_queue_->Size() == 0) {
-                    return true;
-                }
-                const uint64_t progressed = zip_compress_completed_seq_ - archive_round_start_seq_;
-                return progressed >= archive_round_submitted_tasks_;
-            });
-            if (stop_requested_.load(std::memory_order_relaxed) ||
-                archive_task_queue_->IsClosed()) {
-                return false;
-            }
-        }
-
-        // 唤醒即开启新一轮：配额与提交计数清零，并以当前压缩进度作为新一轮基准。
-        archive_round_downloaded_bytes_ = 0;
-        archive_round_submitted_tasks_ = 0;
-        archive_round_start_seq_ = zip_compress_completed_seq_;
-        return true;
+        archive_backpressure_cv_.wait(lock, [this] {
+            return stop_requested_.load(std::memory_order_relaxed) ||
+                   space_manager_->GetWriteImageCount() < max_write_images_;
+        });
+        return !stop_requested_.load(std::memory_order_relaxed);
     }
 
-    void OpticalNodeManager::NotifyArchiveCompressionProgress() {
-        // 必须在持背压锁下递增计数并唤醒：等待方的「判定谓词 → 进入睡眠」是在持锁下完成的，
-        // 若通知方不在持锁下 notify，通知可能恰好落进该窗口而丢失 → 永久睡死。
+    bool OpticalNodeManager::ArchiveFailure(const char* reason, const std::string& detail) {
         std::lock_guard<std::mutex> lock(archive_backpressure_mutex_);
-        ++zip_compress_completed_seq_;
-        archive_backpressure_cv_.notify_all();
+        archive_failure_ = FormatFailureDetail(start_failure_phase::kArchiveTaskProcessor, reason, detail);
+        return false;
     }
 
     // 向 scheduler 拉取全量节点视图并建立 node_id -> node_address 临时映射。
@@ -4404,15 +4197,13 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
     bool OpticalNodeManager::BuildNodeAddressMap(
         std::unordered_map<std::string, std::string>* out) {
         if (out == nullptr) {
-            last_failure_reason_buf_ = FormatFailureDetail(start_failure_phase::kArchiveTaskProcessor, "invalid_parameter",
+            return ArchiveFailure("invalid_parameter",
                 "out=null");
-            return false;
         }
         out->clear();
 
         if (scheduler_addr_.empty()) {
-            last_failure_reason_buf_ = FormatFailureDetail(start_failure_phase::kArchiveTaskProcessor, "scheduler_addr_empty");
-            return false;
+            return ArchiveFailure("scheduler_addr_empty");
         }
 
         // 懒初始化 channel（仅归档线程访问）；RPC 失败时 reset 供下批重建。
@@ -4423,9 +4214,8 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
             options.timeout_ms = 3000;
             options.max_retry = 0;
             if (channel->Init(scheduler_addr_.c_str(), &options) != 0) {
-                last_failure_reason_buf_ = FormatFailureDetail(start_failure_phase::kArchiveTaskProcessor, "scheduler_channel_init_failed",
+                return ArchiveFailure("scheduler_channel_init_failed",
                     "addr=" + scheduler_addr_);
-                return false;
             }
             scheduler_channel_ = std::move(channel);
         }
@@ -4438,14 +4228,12 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
         stub.GetClusterView(&cntl, &request, &response, nullptr);
         if (cntl.Failed()) {
             scheduler_channel_.reset();
-            last_failure_reason_buf_ = FormatFailureDetail(start_failure_phase::kArchiveTaskProcessor, "GetClusterView_failed",
+            return ArchiveFailure("GetClusterView_failed",
                 "error=" + cntl.ErrorText());
-            return false;
         }
         if (response.status().code() != zb::rpc::SCHED_OK) {
-            last_failure_reason_buf_ = FormatFailureDetail(start_failure_phase::kArchiveTaskProcessor, "GetClusterView_status",
+            return ArchiveFailure("GetClusterView_status",
                 "code=" + std::to_string(static_cast<int>(response.status().code())));
-            return false;
         }
 
         for (const zb::rpc::NodeView& node : response.nodes()) {
@@ -4464,260 +4252,53 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
             (*out)[node.node_id()] = node.address();
         }
 
-        last_failure_reason_buf_.clear();
         return true;
     }
 
-    // 从 target_node_address 指向的 real_node 下载 file 的全部分片，按绝对偏移直接写入
-    // input_file_dir_/<inode_id>.archive 形成完整文件；成功后返回相对文件名。
-    // 任一步失败都会清理半成品并返回 false。
-    bool OpticalNodeManager::DownloadArchiveFile(const ArchiveFileInfo& file,
-                                                 const std::string& target_node_address,
-                                                 std::string* out_relative_path) {
-        if (out_relative_path == nullptr) {
-            last_failure_reason_buf_ = FormatFailureDetail(start_failure_phase::kArchiveTaskProcessor, "invalid_parameter",
-                "out=null inode_id=" + std::to_string(file.inode_id));
-            return false;
-        }
-        out_relative_path->clear();
+    // 仅在此处引入 brpc、协议及指标类型。调度和 raw 接收由 ArchiveDownloads 统一推进。
+    struct OpticalNodeManager::ArchiveRpc : google::protobuf::Closure {
+        using Manager = OpticalNodeManager;
+        using Layout = zb::rpc::ResolveFileReadReply;
+        using Operation = zb::metrics::NodeMetricsCollector::ScopedOperation;
+        static constexpr auto kOk = zb::rpc::STATUS_OK;
 
-        if (input_file_dir_.empty()) {
-            last_failure_reason_buf_ = FormatFailureDetail(start_failure_phase::kArchiveTaskProcessor, "input_dir_empty",
-                "inode_id=" + std::to_string(file.inode_id));
-            return false;
-        }
-        if (target_node_address.empty()) {
-            last_failure_reason_buf_ = FormatFailureDetail(start_failure_phase::kArchiveTaskProcessor, "node_address_empty",
-                "inode_id=" + std::to_string(file.inode_id));
-            return false;
+        brpc::Controller controller;
+        zb::rpc::ResolveFileReadRequest resolve;
+        zb::rpc::ReadObjectRequest read;
+        zb::rpc::ReadObjectReply reply;
+
+        static Operation StartWrite(Manager& node) {
+            return node.metrics_disc_ ? node.metrics_disc_->Start(zb::metrics::OperationKind::kWrite) : Operation{};
         }
 
-        // 取 / 懒建到目标节点的出站 channel（仅归档线程访问，无需加锁）。
-        brpc::Channel* channel = nullptr;
-        auto channel_it = data_node_channels_.find(target_node_address);
-        if (channel_it != data_node_channels_.end() && channel_it->second != nullptr) {
-            channel = channel_it->second.get();
-        } else {
-            auto new_channel = std::make_unique<brpc::Channel>();
-            brpc::ChannelOptions options;
-            options.protocol = "baidu_std";
-            options.timeout_ms = 5000;
-            options.max_retry = 0;
-            if (new_channel->Init(target_node_address.c_str(), &options) != 0) {
-                last_failure_reason_buf_ = FormatFailureDetail(start_failure_phase::kArchiveTaskProcessor, "data_channel_init_failed",
-                    "address=" + target_node_address + " inode_id=" + std::to_string(file.inode_id));
-                return false;
+        static brpc::Channel* Connect(Manager& node, const std::string& address) {
+            auto& channel = node.data_node_channels_[address];
+            if (!channel) {
+                auto connection = std::make_unique<brpc::Channel>();
+                brpc::ChannelOptions options;
+                options.protocol = "baidu_std";
+                options.timeout_ms = 5000;
+                options.max_retry = 0;
+                if (connection->Init(address.c_str(), &options) != 0) return nullptr;
+                channel = std::move(connection);
             }
-            channel = new_channel.get();
-            data_node_channels_[target_node_address] = std::move(new_channel);
+            return channel.get();
         }
 
-        zb::rpc::RealNodeService_Stub stub(channel);
-
-        // 1. 取分片清单。
-        zb::rpc::ResolveFileReadRequest resolve_req;
-        resolve_req.set_inode_id(file.inode_id);
-        resolve_req.set_offset(0);
-        resolve_req.set_size(file.size);
-        resolve_req.set_disk_id(file.target_disk_id);
-        resolve_req.set_object_unit_size_hint(file.object_unit_size);
-        zb::rpc::ResolveFileReadReply resolve_resp;
-        brpc::Controller resolve_cntl;
-        stub.ResolveFileRead(&resolve_cntl, &resolve_req, &resolve_resp, nullptr);
-        if (resolve_cntl.Failed()) {
-            // 连接可能已失效：丢弃缓存 channel，后续文件/批次重建。
-            data_node_channels_.erase(target_node_address);
-            last_failure_reason_buf_ = FormatFailureDetail(start_failure_phase::kArchiveTaskProcessor, "ResolveFileRead_failed",
-                "inode_id=" +
-                std::to_string(file.inode_id) +
-                " address=" +
-                target_node_address +
-                " error=" +
-                resolve_cntl.ErrorText());
-            return false;
+        void Resolve(brpc::Channel* channel, Layout& layout) {
+            zb::rpc::RealNodeService_Stub stub(channel);
+            stub.ResolveFileRead(&controller, &resolve, &layout, this);
         }
-        if (resolve_resp.status().code() != zb::rpc::STATUS_OK) {
-            last_failure_reason_buf_ = FormatFailureDetail(start_failure_phase::kArchiveTaskProcessor, "ResolveFileRead_status",
-                "inode_id=" +
-                std::to_string(file.inode_id) +
-                " code=" +
-                std::to_string(static_cast<int>(resolve_resp.status().code())) +
-                " message=" +
-                resolve_resp.status().message());
-            return false;
+        void Read(brpc::Channel* channel) {
+            zb::rpc::RealNodeService_Stub stub(channel);
+            stub.ReadObject(&controller, &read, &reply, this);
         }
+        void Cancel() { brpc::StartCancel(controller.call_id()); }
+        void Join() { brpc::Join(controller.call_id()); }
+    };
 
-        // 2. 校验元数据与分片布局（回复里的 object_unit_size 才是权威分片大小）。
-        const zb::rpc::FileMeta& meta = resolve_resp.meta();
-        const uint64_t object_unit_size = meta.object_unit_size();
-        if (meta.file_size() != file.size) {
-            last_failure_reason_buf_ = FormatFailureDetail(start_failure_phase::kArchiveTaskProcessor, "size_mismatch",
-                "inode_id=" +
-                std::to_string(file.inode_id) +
-                " expected=" +
-                std::to_string(file.size) +
-                " actual=" +
-                std::to_string(meta.file_size()));
-            return false;
-        }
-        if (object_unit_size == 0 && file.size > 0) {
-            last_failure_reason_buf_ = FormatFailureDetail(start_failure_phase::kArchiveTaskProcessor, "object_unit_size_zero",
-                "inode_id=" + std::to_string(file.inode_id));
-            return false;
-        }
-
-        uint64_t expected_offset = 0;
-        for (const zb::rpc::FileObjectSlice& slice : resolve_resp.slices()) {
-            const uint64_t slice_offset =
-                static_cast<uint64_t>(slice.object_index()) * object_unit_size +
-                slice.object_offset();
-            if (slice_offset != expected_offset) {
-                last_failure_reason_buf_ = FormatFailureDetail(start_failure_phase::kArchiveTaskProcessor, "slice_not_contiguous",
-                    "inode_id=" +
-                    std::to_string(file.inode_id) +
-                    " expected_offset=" +
-                    std::to_string(expected_offset) +
-                    " slice_offset=" +
-                    std::to_string(slice_offset));
-                return false;
-            }
-            expected_offset += slice.length();
-        }
-        if (expected_offset != file.size) {
-            last_failure_reason_buf_ = FormatFailureDetail(start_failure_phase::kArchiveTaskProcessor, "slice_total_mismatch",
-                "inode_id=" +
-                std::to_string(file.inode_id) +
-                " expected=" +
-                std::to_string(file.size) +
-                " actual=" +
-                std::to_string(expected_offset));
-            return false;
-        }
-
-        // 3. 分片直接在磁盘重组：按绝对偏移 pwrite，不做内存拼接。
-        const std::string relative_path = std::to_string(file.inode_id) + ".archive";
-        const std::string local_path = input_file_dir_ + relative_path;
-        const int fd = ::open(local_path.c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0644);
-        if (fd < 0) {
-            last_failure_reason_buf_ = FormatFailureDetail(start_failure_phase::kArchiveTaskProcessor, "open_failed",
-                "path=" + local_path + " errno=" + std::to_string(errno));
-            return false;
-        }
-
-        for (const zb::rpc::FileObjectSlice& slice : resolve_resp.slices()) {
-            if (stop_requested_.load(std::memory_order_relaxed)) {
-                ::close(fd);
-                ::unlink(local_path.c_str());
-                last_failure_reason_buf_ = FormatFailureDetail(start_failure_phase::kArchiveTaskProcessor, "stopped",
-                    "inode_id=" + std::to_string(file.inode_id));
-                return false;
-            }
-
-            zb::rpc::ReadObjectRequest read_req;
-            read_req.set_disk_id(slice.disk_id());
-            read_req.set_object_id(slice.object_id());
-            read_req.set_offset(slice.object_offset());
-            read_req.set_size(slice.length());
-            zb::rpc::ReadObjectReply read_resp;
-            brpc::Controller read_cntl;
-            stub.ReadObject(&read_cntl, &read_req, &read_resp, nullptr);
-            if (read_cntl.Failed()) {
-                ::close(fd);
-                ::unlink(local_path.c_str());
-                data_node_channels_.erase(target_node_address);
-                last_failure_reason_buf_ = FormatFailureDetail(start_failure_phase::kArchiveTaskProcessor, "ReadObject_failed",
-                    "inode_id=" +
-                    std::to_string(file.inode_id) +
-                    " object_id=" +
-                    slice.object_id() +
-                    " error=" +
-                    read_cntl.ErrorText());
-                return false;
-            }
-            if (read_resp.status().code() != zb::rpc::STATUS_OK ||
-                static_cast<uint64_t>(read_resp.data().size()) != slice.length()) {
-                ::close(fd);
-                ::unlink(local_path.c_str());
-                last_failure_reason_buf_ = FormatFailureDetail(start_failure_phase::kArchiveTaskProcessor, "ReadObject_bad_response",
-                    "inode_id=" +
-                    std::to_string(file.inode_id) +
-                    " object_id=" +
-                    slice.object_id() +
-                    " expected_len=" +
-                    std::to_string(slice.length()) +
-                    " actual_len=" +
-                    std::to_string(read_resp.data().size()));
-                return false;
-            }
-
-            const uint64_t write_offset =
-                static_cast<uint64_t>(slice.object_index()) * object_unit_size +
-                slice.object_offset();
-            if (!PwriteAll(fd,
-                           read_resp.data().data(),
-                           static_cast<size_t>(read_resp.data().size()),
-                           write_offset)) {
-                ::close(fd);
-                ::unlink(local_path.c_str());
-                last_failure_reason_buf_ = FormatFailureDetail(start_failure_phase::kArchiveTaskProcessor, "pwrite_failed",
-                    "inode_id=" + std::to_string(file.inode_id) + " offset=" + std::to_string(write_offset));
-                return false;
-            }
-        }
-
-        // 4. 最终大小校验：分片连续覆盖 [0, size)，文件大小应恰为 size。
-        struct stat st {};
-        if (::fstat(fd, &st) != 0 || static_cast<uint64_t>(st.st_size) != file.size) {
-            const uint64_t actual_size =
-                (st.st_size > 0) ? static_cast<uint64_t>(st.st_size) : 0;
-            ::close(fd);
-            ::unlink(local_path.c_str());
-            last_failure_reason_buf_ = FormatFailureDetail(start_failure_phase::kArchiveTaskProcessor, "verify_size_failed",
-                "inode_id=" +
-                std::to_string(file.inode_id) +
-                " expected=" +
-                std::to_string(file.size) +
-                " actual=" +
-                std::to_string(actual_size));
-            return false;
-        }
-        ::close(fd);
-
-        *out_relative_path = relative_path;
-        last_failure_reason_buf_.clear();
-        return true;
-    }
-
-    // 为已落盘的归档文件建 WRITE 任务并入 zip_task_queue_。
-    // file_path 必须为相对文件名：ZipTaskProcessor 以 input_file_dir_ + file_path 定位原文件。
-    bool OpticalNodeManager::SubmitWriteTaskForArchive(uint64_t inode_id,
-                                                       const std::string& relative_path) {
-        if (relative_path.empty()) {
-            last_failure_reason_buf_ = FormatFailureDetail(start_failure_phase::kArchiveTaskProcessor, "empty_file_path",
-                "inode_id=" + std::to_string(inode_id));
-            return false;
-        }
-        if (zip_task_queue_ == nullptr || zip_task_queue_->IsClosed()) {
-            last_failure_reason_buf_ = FormatFailureDetail(start_failure_phase::kArchiveTaskProcessor, "zip_queue_closed",
-                "inode_id=" + std::to_string(inode_id));
-            return false;
-        }
-        if (stop_requested_.load(std::memory_order_relaxed)) {
-            last_failure_reason_buf_ = FormatFailureDetail(start_failure_phase::kArchiveTaskProcessor, "stopping",
-                "inode_id=" + std::to_string(inode_id));
-            return false;
-        }
-
-        const uint64_t generated_task_id = GenerateTaskId();
-        WR_task::WRTask task(generated_task_id, WR_task::WRTaskType::WRITE);
-        task.SetWriteTask(std::to_string(inode_id));
-        task.file_path = relative_path;
-        task_map_->Insert(std::move(task));
-        zip_task_queue_->Push(
-            WR_task::WRTaskShort(generated_task_id, WR_task::WRTaskType::WRITE));
-
-        last_failure_reason_buf_.clear();
-        return true;
+    bool OpticalNodeManager::DownloadArchiveBatch(const std::unordered_map<std::string, std::string>& addresses) {
+        return ArchiveDownloads<ArchiveRpc>(*this).Download(addresses);
     }
 // #endregion
 

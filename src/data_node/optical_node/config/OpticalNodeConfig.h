@@ -33,7 +33,7 @@ struct OpticalNodeConfig {
     // OPTICAL_VOLUME_* 卷镜像管理器。临时盘预算为单卷容量乘以 pack_factor。
     uint64_t volume_size_bytes{10ull * 1024 * 1024 * 1024};
     uint64_t pack_factor{3};
-    uint64_t max_raw_cache_bytes{256ULL << 20};  // 0 关闭原始数据写缓存
+    uint64_t max_raw_cache_bytes{256ULL << 20};  // 写缓存常开，0 使用默认上限
     uint64_t slice_bytes{64ULL << 20};
     uint64_t slice_threshold_bytes{256ULL << 20};  // 文件超过该大小时分片
     uint32_t worker_thread_count{0};  // 0 按硬件并发数选择

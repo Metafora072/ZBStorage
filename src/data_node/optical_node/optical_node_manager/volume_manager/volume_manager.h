@@ -6,12 +6,14 @@
 #include "thread_pool.h"
 #include "staging_sync.h"
 #include "slice_volume_planner.h"
+#include <chrono>
 #include <ctime>
 #include <list>
 #include <set>
 #include <memory>
 #include "prepared_file.h"
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <atomic>
@@ -61,14 +63,23 @@ public:
     virtual ErrorCode OnPackFinished(const PackReport& report) = 0;
 };
 
-/**
- * @brief 未压缩条目：原始数据与元数据同存，Flush 后整体转入 pack_pool_
- */
+struct PackEntry;
+
+// 超出缓存的本地批次逐组等待暂存，整批成功后才允许打包。
+struct StagingBatch {
+    size_t remaining = 0;
+    ErrorCode result = ErrorCode::SUCCESS;
+};
+
 struct RawEntry {
     FileMetadata metadata;
     std::vector<uint8_t> data;
     uint64_t admission = 0;
-    bool flushing = false;
+    std::chrono::steady_clock::time_point queued_at{};
+    ErrorCode error = ErrorCode::SUCCESS;
+    uint64_t quota_needed = 0;
+    StagingBatch* batch = nullptr;
+    PackEntry* staged = nullptr;
 };
 
 struct StagedSlice {
@@ -119,11 +130,53 @@ struct VolumeManagerOptions {
     uint64_t pack_factor = 3;
     SliceOptions slices{};
     uint64_t processing_bytes = 0;       // 0 按普通文件和压缩上界计算
-    uint64_t max_raw_cache_bytes = 256ULL << 20;  // 0 禁用写缓存
+    uint64_t max_raw_cache_bytes = 256ULL << 20;  // 写缓存常开，0 使用默认上限
     size_t worker_thread_count = 0;       // 0 由 ThreadPool 自动选择
 };
 
 class VolumeManager;
+class SliceCollectHandle;
+
+// 一个压缩帧的下载缓冲区。网络请求使用文件绝对偏移，可并发、乱序写入。
+class RawSliceHandle {
+public:
+    RawSliceHandle() = default;
+    RawSliceHandle(const RawSliceHandle&) = delete;
+    RawSliceHandle& operator=(const RawSliceHandle&) = delete;
+    RawSliceHandle(RawSliceHandle&&) noexcept = default;
+    RawSliceHandle& operator=(RawSliceHandle&&) noexcept = default;
+
+    uint32_t Index() const;
+    uint64_t Offset() const;
+    uint64_t Size() const;
+    ErrorCode Write(uint64_t offset, std::string_view bytes);
+
+private:
+    friend class VolumeManager;
+    struct State;
+    std::weak_ptr<State> state_;
+};
+
+// 一次整文件内存接收。不同句柄可并行，同一句柄由调用方串行操作。
+// 析构时自动取消尚未提交的接收，管理器销毁后句柄失效。
+class CollectHandle {
+public:
+    CollectHandle() = default;
+    ~CollectHandle();
+    CollectHandle(const CollectHandle&) = delete;
+    CollectHandle& operator=(const CollectHandle&) = delete;
+    CollectHandle(CollectHandle&&) noexcept = default;
+    CollectHandle& operator=(CollectHandle&&) noexcept;
+
+    // 按文件绝对偏移写入 RPC 返回的二进制数据，允许乱序，拒绝越界和重叠。
+    ErrorCode Write(uint64_t offset, std::string_view bytes);
+
+private:
+    friend class VolumeManager;
+    struct State;
+    std::weak_ptr<State> state_;
+};
+
 // 分批挂载镜像时由调用方保留，同一任务串行推进。析构会清理未交付的数据。
 class FileReadTask {
 public:
@@ -182,7 +235,7 @@ public:
      * @param volume_size 卷镜像大小限制（字节），默认1GB
      * @param pack_factor 临时盘预算倍率 Z，默认3（temp_budget_ = Z * volume_size）
      * @param processing_bytes 普通文件与分片共用的处理内存上限。0 按一个 256 MiB
-     *        普通文件及其压缩上界计算，关闭写缓存不影响此上限。
+     *        普通文件及其压缩上界计算。
      */
     explicit VolumeManager(uint64_t volume_size = 1024 * 1024 * 1024,
                            uint64_t pack_factor = 3, SliceOptions slices = {},
@@ -198,7 +251,7 @@ public:
     VolumeManager& operator=(const VolumeManager&) = delete;
 
     // 工作目录由上层指定，均无默认值。操作缺少所需目录时返回 INVALID_PATH。
-    // 采集前设置原始文件目录和临时目录。采集接口接收相对于原始文件目录的路径。
+    // 文件采集前设置原始文件目录和临时目录。内存接收仅需临时目录。
     ErrorCode SetInputFileDir(std::string directory);
     // 创建缺失的临时目录，供压缩、封卷及导出卷内索引使用。有待处理写任务时切换目录返回 INVALID_PARAMETER。
     ErrorCode SetTempDir(std::string directory);
@@ -224,10 +277,35 @@ public:
      * 整段成功后统一入池，不要求调用方自行拆批。
      * @param file_paths 文件相对路径列表
      * @param inode_ids 上层指定的 inode，与 file_paths 一一对应
-     * @return ErrorCode 操作结果；普通文件批次收齐已派发任务后返回
+     * @return 普通文件读入后自动调度压缩，超限批次等待暂存完成
      */
     ErrorCode AddFilesToCollect(const std::vector<std::string>& file_paths,
                                 const std::vector<uint64_t>& inode_ids);
+
+    // 下载前按完整文件大小预留写缓存。与文件采集共享 inode、缓存额度和封卷顺序。
+    // RAW_CACHE_FULL 时会唤醒压缩调度，等待额度释放后重试。
+    // SLICE_REQUIRED 时使用 BeginSliceCollect 分片接收。此接口不等额度，也不触发压缩。
+    ErrorCode BeginCollect(uint64_t inode_id, uint64_t file_size,
+                           const std::string& global_metadata, CollectHandle& handle);
+    // 覆盖整个文件后移交给后台压缩调度，成功只表示已受理，ForceSeal 等待交付。
+    // 数据不完整返回 INVALID_PARAMETER，仍可补写或取消。
+    ErrorCode FinishCollect(CollectHandle& handle);
+    // 放弃本次接收并释放 inode 和额度。已在等待本次接收的封卷调用返回 READ_FAILED。
+    ErrorCode AbortCollect(CollectHandle& handle);
+
+    // 每个实例同时接收一个网络分片文件。重复受理中断文件时校验版本、长度和归档数据。
+    // source_version 为热节点文件版本，省略时调用方须保证源文件不变。
+    ErrorCode BeginSliceCollect(uint64_t inode_id, uint64_t file_size,
+                                const std::string& global_metadata, SliceCollectHandle& handle,
+                                uint64_t source_version = 0);
+    // 按顺序申请一个帧，可能等待已提交的队首压缩或前卷交接。未提交的帧占满窗口
+    // 或其他输入占用缓存时返回 RAW_CACHE_FULL，已全部分配返回 TASK_ALREADY_FINISH。
+    ErrorCode AcquireSlice(SliceCollectHandle& handle, RawSliceHandle& slice);
+    // 收齐本帧的网络回调后提交。允许帧间乱序，成功后原句柄失效，后台异步压缩。
+    ErrorCode SubmitSlice(RawSliceHandle& slice);
+    // 收齐已提交任务并将尾部入池。压缩或暂存失败可再次推进，取消会释放未交接的帧。
+    ErrorCode FinishSliceCollect(SliceCollectHandle& handle);
+    ErrorCode AbortSliceCollect(SliceCollectHandle& handle);
 
     /**
      * @brief 从单卷或尾卷入口还原数据，校验成功后原子发布文件或目录
@@ -275,28 +353,29 @@ public:
     // ========================================================================
 
     /**
-     * @brief 设置未 Flush 原始数据的内存上限
-     * @param max_size 最大字节数；0 表示禁用缓存（若缓存非空会先 Flush 落盘），回退到即时压缩模式
+     * @brief 设置原始数据内存上限，缩容等待在途接收结束并催促后台压缩
+     * @param max_size 最大字节数，0 恢复默认上限 256 MiB
      */
     void SetMaxCacheSize(uint64_t max_size);
 
     /**
-     * @brief 获取当前暂存的未压缩数据字节数（Flush 后归零）
+     * @brief 获取普通文件待压缩、压缩中和失败待重试的原始数据字节数
      * @return 字节数
      */
     uint64_t GetCacheSize() const;
 
+    // 尚未计入 GetCacheSize 的在途读取及下载预留字节数，含等待压缩或重试的网络分片。
+    uint64_t GetCacheReservedBytes() const;
+
+    // 网络接收遇到额度不足时可限时等待。成功仅表示当前空间足够，仍须重新申请。
+    // 超时返回 RAW_CACHE_FULL，后台写入失败时返回对应错误。
+    ErrorCode WaitForCacheSpace(uint64_t bytes, std::chrono::milliseconds timeout);
+
     /**
-     * @brief 获取当前待 Flush 的文件数量（Flush 后归零）
+     * @brief 获取仍占用原始缓存的普通文件数量
      * @return 条目数
      */
     size_t GetCacheFileCount() const;
-
-    /**
-     * @brief 强制刷新缓存，批量压缩并写入独立文件或小文件暂存段
-     * @return ErrorCode 操作结果；成功条目入池，额度不足或 I/O 错误的条目留在缓存中重试
-     */
-    ErrorCode FlushCache();
 
     std::unordered_map<uint64_t, VolumeMetadata> mounted_volumes_;  // 已挂载的卷镜像
     std::unordered_map<VolumeInodeKey, FileIndex, VolumeInodeKeyHash> file_metadata_cache_; // 已挂载卷的文件索引
@@ -333,7 +412,7 @@ public:
     ErrorCode PackVolume(std::string& output_path);
 
     /**
-     * @brief 强制封卷：等待调用前已受理文件结束输入并完成全部卷的交接，允许末卷不满
+     * @brief 强制封卷：等待调用前已受理文件（含 BeginCollect）结束输入并完成全部卷的交接，允许末卷不满
      * @return ErrorCode 操作结果；预算不足且无法继续时返回 TEMP_QUOTA_EXCEEDED
      */
     ErrorCode ForceSeal();
@@ -403,10 +482,12 @@ public:
     ProcessingMemoryStats GetProcessingMemoryStats() const;
 
 private:
+    friend class SliceCollectHandle;
     // 受理和所有状态迁移由 state_mutex_ 保护。封卷调用保留状态引用，
     // 即使 inode 已复用，也能读取原任务的最终结果。
     struct Admission {
         uint64_t id = 0;
+        std::shared_ptr<CollectHandle::State> receiving; // 收齐前不进入压缩队列
         bool input_done = false;
         bool final_acked = false;
         uint64_t failures = 0;
@@ -424,6 +505,8 @@ private:
     struct SlicedFile {
         std::string path;
         FileMetadata metadata;
+        std::optional<uint64_t> network_version;
+        uint64_t network_slice_bytes = 0;
         struct timespec source_mtime{}; // 本地源文件校验，仅保留于中断重试期间
         bool MatchesSource(const struct timespec& mtime) const {
             return source_mtime.tv_sec == mtime.tv_sec && source_mtime.tv_nsec == mtime.tv_nsec;
@@ -435,7 +518,18 @@ private:
         uint64_t admission = 0;
     };
     std::unordered_map<uint64_t, std::shared_ptr<SlicedFile>> sliced_files_;
-    bool NeedsSlices(const FileMetadata& metadata) const;
+    std::shared_ptr<SliceSession> network_session_;
+    ErrorCode DrainQueuedFront(const SlicedFile& file);
+    ErrorCode AdvanceSliceCollect(SliceCollectHandle& handle, RawSliceHandle* output);
+    void EndSliceCollect(std::shared_ptr<SliceSession>& session, ErrorCode result);
+    static ErrorCode PrepareCollectMetadata(FileMetadata& metadata, uint64_t inode, uint64_t size,
+                                            std::string global_metadata, uint64_t volume_size);
+    bool NeedsSlicesLocked(const FileMetadata& metadata) const;
+    bool CanReserveRawLocked(uint64_t bytes);
+    ErrorCode CacheWaitErrorLocked() const;
+    bool InodeBusyLocked(uint64_t inode) const;
+    void CacheRawLocked(FileMetadata& metadata, std::vector<uint8_t>& data, uint64_t admission,
+                        StagingBatch* batch = nullptr, PackEntry* staged = nullptr);
     ErrorCode ProcessSliced(const std::shared_ptr<SlicedFile>& file);
     void CompleteRecordLocked(const FileMetadata& meta, uint64_t admission);
     SliceOptions slices_;
@@ -503,9 +597,24 @@ private:
     std::optional<Delivery> delivery_; // 已发布目录，按 report.volume_id 确认
     std::unordered_set<uint64_t> writing_ids_; // 阻止外部挂载冲突
     std::unordered_set<uint64_t> issued_ids_;  // 已绑定的卷号不能再次分配
-    ErrorCode FlushCacheThrough(uint64_t cutoff, bool wait_for_flush);
     StagingSync staging_sync_;
     ThreadPool thread_pool_;           // 线程池，用于压缩/I/O 并行化
+
+    // 调度线程只负责合批和预留处理额度，压缩工作线程不等待其他线程池任务。
+    struct CompressionGroup;
+    void CompressionLoop();
+    void QueueRawLocked(RawEntry& raw);
+    void RetryCompressionLocked(uint64_t cutoff, bool include_errors);
+    ErrorCode CompressGroup(const CompressionGroup& group, std::vector<PackEntry>& entries);
+    void CompleteCompression(const CompressionGroup& group, std::vector<PackEntry>& entries,
+                             ErrorCode result);
+    std::deque<RawEntry*> ordinary_ready_, small_ready_;
+    uint64_t small_bound_ = 0;
+    bool expedite_small_ = false;
+    size_t quota_waiters_ = 0;
+    size_t compression_jobs_ = 0;
+    bool compression_stop_ = false;
+    std::thread compression_thread_;
 
     std::mutex packer_mutex_;          // 仅用于 packer_cv_ 等待
     std::condition_variable packer_cv_;
@@ -516,9 +625,8 @@ private:
 
     std::unordered_set<uint64_t> collecting_inode_ids_; // StageSliceFile 独立暂存期间占用的 inode
     std::unordered_set<uint64_t> pending_inode_ids_;    // raw/pool/in-flight 内的 inode，用于 O(1) 去重
-    uint64_t max_raw_cache_size_;    // 未压缩暂存上限（0 = 禁用缓存）
-    uint64_t raw_reading_bytes_ = 0; // 普通文件并发读取已预留、尚未转入缓存或释放的字节
-    bool cache_enabled_;             // 缓存是否启用
+    uint64_t max_raw_cache_size_;    // 未压缩暂存上限，始终大于 0
+    uint64_t raw_reading_bytes_ = 0; // 本地读取和网络接收已预留、尚未转入缓存或释放的字节
 
     std::mutex cleanup_mutex_; // 串行重试，防止重复删除已复用的路径
     uint64_t retired_segment_bytes_ = 0; // 已消费但仍由同段其他条目占用的磁盘字节
@@ -532,8 +640,6 @@ private:
     void ReleaseOrdinary(const PackEntry& entry, bool inflight);
     ErrorCode WriteStaging(const std::string& path, const std::vector<uint8_t>& data, uint64_t charge,
                            uint64_t admission, size_t entries, StagingRef& file);
-    template<class Input, class Publish>
-    ErrorCode StageOrdinary(size_t count, Input input, Publish publish);
     ErrorCode CommitStagedLocked(PackEntry& entry, bool ordinary = true);
 
     /** @brief 后台打包循环：高于高水位才启动，低于低水位才停 */
@@ -563,8 +669,24 @@ private:
         std::vector<uint8_t> raw;
         PackEntry staged;
     };
-    ErrorCode ReadOrdinary(std::vector<CollectJob>& jobs, size_t begin, size_t end, bool& cached);
+    ErrorCode ReadOrdinary(std::vector<CollectJob>& jobs, size_t begin, size_t end, bool& stage_groups);
     ErrorCode CollectOrdinary(std::vector<CollectJob>& jobs, size_t begin, size_t end);
+};
+
+// 调用方串行推进同一会话，只有各帧的 Write 可并发。销毁会话会取消未完成的接收。
+class SliceCollectHandle {
+public:
+    SliceCollectHandle() = default;
+    ~SliceCollectHandle();
+    SliceCollectHandle(const SliceCollectHandle&) = delete;
+    SliceCollectHandle& operator=(const SliceCollectHandle&) = delete;
+    SliceCollectHandle(SliceCollectHandle&&) noexcept = default;
+    SliceCollectHandle& operator=(SliceCollectHandle&&) noexcept;
+    // 暂存失败后仍有效时可重试原调用，已结束时用相同源版本重新 BeginSliceCollect。
+    bool Active() const noexcept { return !state_.expired(); }
+private:
+    friend class VolumeManager;
+    std::weak_ptr<VolumeManager::SliceSession> state_;
 };
 
 } // namespace volumemanager

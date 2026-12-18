@@ -54,6 +54,10 @@ const char* GetErrorMessage(ErrorCode code) {
             return "刻录阶段失败";
         case ErrorCode::TEMP_QUOTA_EXCEEDED:
             return "临时盘预算不足";
+        case ErrorCode::RAW_CACHE_FULL:
+            return "写缓存可用额度不足";
+        case ErrorCode::SLICE_REQUIRED:
+            return "文件需要分片采集";
         default:
             return "未知错误";
     }

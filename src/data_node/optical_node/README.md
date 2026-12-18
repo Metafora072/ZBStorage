@@ -151,7 +151,7 @@ model and `PROFILE` describes the capabilities reported to the scheduler.
 | `OPTICAL_ARCHIVE_SIMPLE_MDS_ENABLED` | `false` | use MDS for image and disc ID allocation and archive callbacks |
 | `OPTICAL_VOLUME_SIZE_BYTES` | 10 GiB | max size of one volume image |
 | `OPTICAL_VOLUME_PACK_FACTOR` | `3` | temporary storage budget in multiples of the volume size. Zero restores the default. Sliced writes need at least two volumes of budget. |
-| `OPTICAL_VOLUME_MAX_RAW_CACHE_BYTES` | 256 MiB | uncompressed write cache limit. Zero disables the cache. |
+| `OPTICAL_VOLUME_MAX_RAW_CACHE_BYTES` | 256 MiB | The raw write cache is always enabled. Zero restores the default limit. |
 | `OPTICAL_VOLUME_SLICE_BYTES` | 64 MiB | positive slice size. The default shrinks automatically for small volumes or processing budgets. |
 | `OPTICAL_VOLUME_SLICE_THRESHOLD_BYTES` | 256 MiB | files larger than this use slices. A smaller enabled write cache also lowers this threshold. Zero selects all nonempty files. |
 | `OPTICAL_VOLUME_WORKER_THREAD_COUNT` | `0` | volume processing threads. Zero uses hardware concurrency, falling back to four threads if unavailable. |

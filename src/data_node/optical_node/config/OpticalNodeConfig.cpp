@@ -291,6 +291,9 @@ OpticalNodeConfig OpticalNodeConfig::LoadFromFile(const std::string& path, std::
     if (cfg.pack_factor == 0) {
         cfg.pack_factor = 3;
     }
+    if (cfg.max_raw_cache_bytes == 0) {
+        cfg.max_raw_cache_bytes = OpticalNodeConfig{}.max_raw_cache_bytes;
+    }
     if (cfg.capacity_in_images == 0) {
         cfg.capacity_in_images = 1000;
     }

@@ -42,13 +42,16 @@ public:
         for (const auto& kv : vm.admissions_)
             files.emplace_back(kv.second, kv.second->failures);
         position = vm.seal_cutoffs_.insert(cutoff);
+        vm.RetryCompressionLocked(cutoff, true);
+        vm.budget_cv_.notify_all();
     }
     ~SealScope() {
         bool wake;
         {
             std::lock_guard<std::mutex> lock(vm.state_mutex_);
             vm.seal_cutoffs_.erase(position);
-            wake = vm.pool_bytes_ > vm.LowWater() && std::any_of(vm.pack_pool_.begin(), vm.pack_pool_.end(),
+            wake = (vm.quota_waiters_ || vm.pool_bytes_ > vm.LowWater()) &&
+                std::any_of(vm.pack_pool_.begin(), vm.pack_pool_.end(),
                 [&](const auto& kv) { return kv.second.admission > cutoff &&
                                             kv.second.admission <= vm.SealLimitLocked(); });
             vm.budget_cv_.notify_all();
@@ -78,7 +81,6 @@ private:
 ErrorCode VolumeManager::ForceSealInternal(PackTrigger trigger) {
     SealScope scope(*this);
     RetryResidualCleanup(scope.cutoff);
-    bool quota_blocked = false;
     for (;;) {
         std::unique_lock<std::mutex> lock(state_mutex_);
         const auto result = scope.ResultLocked();
@@ -95,29 +97,30 @@ ErrorCode VolumeManager::ForceSealInternal(PackTrigger trigger) {
         const uint64_t limit = SealLimitLocked();
         // 写队列只在持有封卷令牌期间修改。这里在同一把锁内检查和取得令牌。
         const bool bound = !pack_active_ && (delivery_ || !writes_.empty());
-        if (!bound && !quota_blocked) {
-            const bool raw = std::any_of(raw_pending_files_.begin(), raw_pending_files_.end(),
-                [limit](const auto& kv) { return kv.second.admission <= limit && !kv.second.flushing; });
-            if (raw) {
-                lock.unlock();
-                const auto ret = FlushCacheThrough(limit, false);
-                if (ret != ErrorCode::SUCCESS && ret != ErrorCode::TEMP_QUOTA_EXCEEDED) return ret;
-                quota_blocked = ret == ErrorCode::TEMP_QUOTA_EXCEEDED;
-                continue;
-            }
+        // 等当前范围的普通文件压缩完成再选批，避免每完成一个文件就封一个卷。
+        // 暂存额度不足时先交付已有条目，腾出空间后调度线程会重试。
+        bool pending = false, quota_blocked = false;
+        if (quota_waiters_) RetryCompressionLocked(limit, false);
+        for (const auto& kv : raw_pending_files_) {
+            const auto& raw = kv.second;
+            if (raw.admission > limit) continue;
+            if (raw.error == ErrorCode::TEMP_QUOTA_EXCEEDED) quota_blocked = true;
+            else pending = true;
+            if (pending && (!quota_waiters_ || quota_blocked)) break;
         }
-
-        if (!pack_active_ && (bound || HasPoolThroughLocked(limit))) {
+        if (!pack_active_ && (bound || ((!pending || quota_blocked) && HasPoolThroughLocked(limit)))) {
             PackTurn turn(*this, lock);
             const auto ret = PackOne(trigger);
             if (ret != ErrorCode::SUCCESS) return ret;
-            quota_blocked = false;
             continue;
         }
 
         std::shared_ptr<SlicedFile> interrupted;
         for (const auto& kv : sliced_files_) {
             if (!kv.second->running && kv.second->admission <= limit) {
+                // 网络输入只能由下载方带着源版本续传，封卷线程没有可重读的路径。
+                if (kv.second->network_version)
+                    return admissions_.at(kv.first)->last_error;
                 interrupted = kv.second;
                 interrupted->running = true;
                 break;
@@ -127,12 +130,11 @@ ErrorCode VolumeManager::ForceSealInternal(PackTrigger trigger) {
             lock.unlock();
             const auto ret = ProcessSliced(interrupted);
             if (ret != ErrorCode::SUCCESS) return ret;
-            quota_blocked = false;
             continue;
         }
-        if (quota_blocked && !pack_active_) return ErrorCode::TEMP_QUOTA_EXCEEDED;
+        if (quota_blocked && !pack_active_ && !pending && !pending_ordinary_stages_)
+            return ErrorCode::TEMP_QUOTA_EXCEEDED;
         budget_cv_.wait(lock);
-        if (!pack_active_) quota_blocked = false;
     }
 }
 

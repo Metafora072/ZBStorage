@@ -37,7 +37,9 @@ enum class ErrorCode {
     COMPRESS_FAILED = 21,         // 压缩阶段失败
     PACK_FAILED = 22,             // 封装阶段失败
     BURN_FAILED = 23,             // 刻录阶段失败
-    TEMP_QUOTA_EXCEEDED = 24      // 压缩暂存或分片预算不足
+    TEMP_QUOTA_EXCEEDED = 24,     // 压缩暂存或分片预算不足
+    RAW_CACHE_FULL = 25,          // 写缓存暂时不足，释放额度后可重试
+    SLICE_REQUIRED = 26           // 文件需要分片接收或分片采集
 };
 
 /**

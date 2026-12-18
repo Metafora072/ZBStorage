@@ -16,6 +16,7 @@
 #include <stdexcept>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <thread>
 #include <zstd.h>
 
 namespace {
@@ -35,6 +36,15 @@ void Check(ErrorCode code, const std::string& operation) {
         throw std::runtime_error(operation + " failed (" + GetErrorMessage(code) + ")");
 }
 
+// 只观察后台进度，不触发封卷或压缩。
+void WaitForCompression(VolumeManager& vm) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (vm.GetCacheFileCount()) {
+        Require(std::chrono::steady_clock::now() < deadline, "background compression stalled");
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+}
+
 void CheckNodeErrorCodes() {
     // 下标是节点运行快照中的数值，旧卷管理器移除后仍要能按原义恢复。
     constexpr ErrorCode codes[] = {
@@ -46,7 +56,7 @@ void CheckNodeErrorCodes() {
         ErrorCode::TASK_ALREADY_FINISH, ErrorCode::INVALID_PARAMETER, ErrorCode::MANAGER_NOT_READY,
         ErrorCode::VOLUME_FULL_NO_READABLE, ErrorCode::READ_FAILED, ErrorCode::WRITE_FAILED,
         ErrorCode::COMPRESS_FAILED, ErrorCode::PACK_FAILED, ErrorCode::BURN_FAILED,
-        ErrorCode::TEMP_QUOTA_EXCEEDED
+        ErrorCode::TEMP_QUOTA_EXCEEDED, ErrorCode::RAW_CACHE_FULL, ErrorCode::SLICE_REQUIRED
     };
     const std::string unknown = GetErrorMessage(static_cast<ErrorCode>(-1));
     int32_t value = 0;
@@ -339,7 +349,7 @@ void CheckMetadata() {
             "oversize record admitted");
     vm.SetPackReporter(&failure);
     Check(vm.AddFileToCollect("opaque source", 5, original.global_metadata), "single metadata");
-    Check(vm.FlushCache(), "stage metadata");
+    WaitForCompression(vm);
     Require(fs::is_regular_file("tmp/v0_i5.zst"), "wrong unbound path");
     const auto pending = vm.GetPoolBytes();
     Require(vm.ForceSeal() == ErrorCode::IO_ERROR && vm.GetInflightCount() == 0 &&
@@ -415,6 +425,8 @@ void CheckBundleDelivery() {
     Require(vm.HighWater() == MiB, "reserved an extra volume");
     std::ofstream("input/bundle") << "hardlink";
     Check(vm.AddFileToCollect("bundle", 90), "collect bundle");
+    WaitForCompression(vm);
+    Require(vm.GetPoolBytes() > 0, "automatic bundle staging failed");
     const auto file = vm.pack_pool_.at(90).file;
     Require(vm.ForceSeal() == ErrorCode::IO_ERROR && receiver.calls == 1 &&
             !vm.GetTempBytes() && !vm.GetMountedVolumeCount() && fs::is_empty("tmp"),
@@ -451,6 +463,226 @@ void CheckBundleDelivery() {
     Check(vm.ReleaseVolumeImage(firstVolume), "release after acknowledgement");
 }
 
+void CheckMemoryCollect() {
+    const std::string payload("ab\0cd\xffgh", 8);
+    const std::string_view bytes(payload);
+    VolumeManagerOptions options;
+    options.volume_size = MiB;
+    options.max_raw_cache_bytes = payload.size();
+    options.worker_thread_count = 2;
+    VolumeManager vm(options);
+    CollectHandle file, other;
+    const auto invalid = ErrorCode::INVALID_PARAMETER;
+    Require(vm.BeginCollect(1, 8, {}, file) == ErrorCode::INVALID_PATH, "missing staging accepted");
+    Check(vm.SetTempDir("tmp"), "memory staging"); // 无 input 目录配置
+    Require(vm.BeginCollect(0, 8, {}, file) == invalid &&
+            vm.BeginCollect(1, 9, {}, file) == ErrorCode::SLICE_REQUIRED &&
+            vm.BeginCollect(1, UINT64_MAX, {}, file) == ErrorCode::SLICE_REQUIRED,
+            "invalid or oversized memory input accepted");
+    Check(vm.BeginCollect(1, 8, ArchiveBytes(1), file), "reserve memory");
+    Require(vm.GetCacheReservedBytes() == 8 && vm.GetCacheSize() == 0 &&
+            vm.BeginCollect(1, 8, {}, other) == invalid && vm.BeginCollect(2, 0, {}, file) == invalid &&
+            vm.BeginCollect(2, 1, {}, other) == ErrorCode::RAW_CACHE_FULL &&
+            vm.WaitForCacheSpace(1, std::chrono::milliseconds(1)) == ErrorCode::RAW_CACHE_FULL &&
+            vm.WaitForCacheSpace(9, std::chrono::milliseconds(1)) == ErrorCode::SLICE_REQUIRED,
+            "memory reservation or inode not exclusive");
+    Check(file.Write(6, bytes.substr(6)), "last chunk");
+    Check(file.Write(2, bytes.substr(2, 2)), "second chunk");
+    Require(file.Write(2, "x") == invalid && file.Write(3, "xy") == invalid &&
+            file.Write(5, "xy") == invalid && file.Write(7, "xx") == invalid &&
+            file.Write(UINT64_MAX, "x") == invalid, "overlap or overflow accepted");
+    Check(file.Write(0, bytes.substr(0, 2)), "first chunk");
+    Require(file.Write(0, "a") == invalid && vm.FinishCollect(file) == invalid, "gap accepted");
+    Require(!vm.GetCacheFileCount() && !vm.GetPoolBytes() && fs::is_empty("tmp"),
+            "incomplete input exposed to compression");
+    CollectHandle moved(std::move(file));
+    Check(moved.Write(4, bytes.substr(4, 2)), "close gap");
+    auto waiting = std::async(std::launch::async, [&] {
+        return vm.WaitForCacheSpace(8, std::chrono::seconds(5));
+    });
+    Check(vm.FinishCollect(moved), "commit download");
+    Check(waiting.get(), "automatic compression did not return capacity");
+    Require(!vm.GetCacheReservedBytes() && moved.Write(0, "x") == invalid &&
+            vm.FinishCollect(moved) == invalid, "invalid completed memory state");
+    Check(vm.BeginCollect(2, 0, {}, other), "empty download");
+    Check(vm.FinishCollect(other), "finish empty download");
+    WaitForCompression(vm);
+    Require(!vm.GetCacheSize() && vm.GetPoolBytes() && vm.BeginCollect(1, 1, {}, file) == invalid,
+            "premature inode reuse");
+    Check(vm.ForceSeal(), "seal downloads");
+    const auto volume = AssembleLocal(vm);
+    Check(vm.SetReadDir("read"), "memory read directory");
+    FileMetadata meta;
+    Check(vm.GetFileMetadata(volume, 1, meta), "memory metadata");
+    Require(meta.global_metadata == ArchiveBytes(1) && meta.total_file_size == payload.size(),
+            "lost memory metadata");
+    for (uint64_t inode : {1, 2}) {
+        std::string path, result;
+        Check(vm.ReadFile(volume, inode, path), "restore memory input");
+        PreparedFile restored;
+        Check(restored.Open(path), "open memory output");
+        Check(restored.ReadRange(0, 100, result), "read memory output");
+        Require(result == (inode == 1 ? payload : ""), "memory payload mismatch");
+        fs::remove_all(path);
+    }
+    Check(vm.ReleaseVolumeImage(volume), "release memory image");
+
+    Check(vm.SetInputFileDir("input"), "enable local input");
+    std::ofstream("input/local") << "a";
+    {
+        CollectHandle partial;
+        Check(vm.BeginCollect(1, 8, {}, partial), "reuse after seal");
+        Check(partial.Write(0, "a"), "interrupted download");
+        Require(vm.AddFileToCollect("local", 1) == invalid, "local collection reused receiving inode");
+    }
+    Check(vm.AddFileToCollect("local", 1), "release on destruction");
+    WaitForCompression(vm);
+    Require(vm.BeginCollect(1, 1, {}, file) == invalid && vm.GetPoolBytes(),
+            "lost local input before seal");
+    Check(vm.BeginCollect(2, 8, {}, file), "reuse all memory");
+    Check(vm.AbortCollect(file), "abort download");
+    Require(!vm.GetCacheReservedBytes() && !vm.GetCacheSize(), "abort leaked memory");
+    vm.SetMaxCacheSize(0);
+    Check(vm.BeginCollect(2, 9, {}, file), "reserve beyond previous limit after reset");
+    Check(file.Write(0, "123456789"), "receive after reset");
+    Check(vm.FinishCollect(file), "commit after reset");
+    vm.SetMaxCacheSize(8);
+    WaitForCompression(vm);
+    Require(!vm.GetCacheSize() && !vm.GetCacheReservedBytes() && vm.GetPoolBytes(),
+            "cache shrink did not release memory");
+    Check(vm.ForceSeal(), "seal mixed inputs");
+    Check(vm.ReleaseVolumeImage(AssembleLocal(vm)), "release mixed inputs");
+
+    // 验证正常文件按顺序接收、额度复用、暂存失败重试以及管理器先销毁的情形。
+    options.max_raw_cache_bytes = MiB;
+    options.slices.threshold_bytes = MiB / 2;
+    {
+        VolumeManager writer(options);
+        Check(writer.SetTempDir("tmp"), "retry staging");
+        Require(writer.BeginCollect(1, MiB / 2 + 1, {}, file) == ErrorCode::SLICE_REQUIRED,
+                "ignored slice threshold");
+        Check(writer.BeginCollect(1, MiB / 2, {}, file), "sequential download");
+        const std::string chunk(MiB / 4, 'x');
+        Check(file.Write(0, chunk), "first half");
+        Check(file.Write(chunk.size(), chunk), "second half");
+        Require(vm.AbortCollect(file) == invalid && vm.FinishCollect(file) == invalid,
+                "wrong manager accepted handle");
+        const std::string collision = "tmp/v0_i1.zst";
+        std::ofstream(collision) << 'x';
+        Check(writer.FinishCollect(file), "finish sequential input");
+        Require(writer.ForceSeal() == ErrorCode::IO_ERROR && writer.GetCacheSize() == MiB / 2 &&
+                writer.WaitForCacheSpace(MiB, std::chrono::seconds(1)) == ErrorCode::IO_ERROR &&
+                writer.BeginCollect(2, 1, {}, other) == ErrorCode::SUCCESS &&
+                writer.BeginCollect(3, MiB / 2, {}, file) == ErrorCode::RAW_CACHE_FULL &&
+                fs::remove(collision), "failed compression lost cached data or quota");
+        Check(writer.AbortCollect(other), "release before retry");
+        Check(writer.ForceSeal(), "seal retry");
+        Check(writer.ReleaseVolumeImage(AssembleLocal(writer)), "release retry");
+        Check(writer.BeginCollect(2, 1, {}, other), "second reservation");
+        Check(writer.BeginCollect(3, MiB / 2, {}, file), "retry after seal");
+        other = std::move(file);
+        Require(writer.GetCacheReservedBytes() == MiB / 2, "move assignment leaked quota");
+        Check(writer.AbortCollect(other), "release moved reservation");
+        Check(writer.BeginCollect(4, 1, {}, file), "outliving handle");
+    }
+    Require(file.Write(0, "x") == invalid, "destroyed manager still accepts input");
+}
+
+// 先让封卷交付一个已完成文件，确保封卷范围已固定，再完成或取消在途下载。
+void CheckReceivingSeal(bool abort, bool sliced = false) {
+    struct Reporter final : IPackReporter {
+        std::promise<void> first;
+        std::vector<uint64_t> seen;
+        uint64_t next = firstVolume;
+        ErrorCode RequestVolumeId(uint64_t& id) override {
+            id = next++;
+            return ErrorCode::SUCCESS;
+        }
+        ErrorCode OnPackFinished(const PackReport& report) override {
+            if (report.result != ErrorCode::SUCCESS) return report.result;
+            fs::remove_all(report.volume_path);
+            seen.insert(seen.end(), report.inode_ids.begin(), report.inode_ids.end());
+            if (report.volume_id == firstVolume) first.set_value();
+            return ErrorCode::SUCCESS;
+        }
+    } reporter;
+    VolumeManager vm(MiB);
+    Check(vm.SetTempDir("tmp"), "concurrent download staging");
+    vm.SetPackReporter(&reporter);
+    CollectHandle early, late;
+    Check(vm.BeginCollect(1, 1, {}, early), "first download");
+    Check(early.Write(0, "1"), "first byte");
+    Check(vm.FinishCollect(early), "finish first");
+    SliceCollectHandle download;
+    RawSliceHandle frame;
+    if (sliced) {
+        Check(vm.BeginSliceCollect(2, 1, {}, download), "in-flight slices");
+        Check(vm.AcquireSlice(download, frame), "reserve in-flight slice");
+    } else {
+        Check(vm.BeginCollect(2, 1, {}, early), "in-flight download");
+    }
+    auto first = reporter.first.get_future();
+    auto seal = std::async(std::launch::async, [&] { return vm.ForceSeal(); });
+    first.wait();
+    Check(vm.BeginCollect(3, 1, {}, late), "post-cutoff download");
+    Check(late.Write(0, "3"), "third byte");
+    Check(vm.FinishCollect(late), "finish third");
+    if (sliced) {
+        Check(frame.Write(0, "2"), "second slice byte");
+        if (!abort) Check(vm.SubmitSlice(frame), "submit during seal");
+        Check(abort ? vm.AbortSliceCollect(download) : vm.FinishSliceCollect(download), "end slices");
+    } else {
+        Check(early.Write(0, "2"), "second byte");
+        Check(abort ? vm.AbortCollect(early) : vm.FinishCollect(early), "end second");
+    }
+    Require(seal.get() == (abort ? ErrorCode::READ_FAILED : ErrorCode::SUCCESS) &&
+            reporter.seen == (abort ? std::vector<uint64_t>{1} : std::vector<uint64_t>{1, 2}) &&
+            !vm.GetCacheReservedBytes(), "download seal boundary");
+    Check(vm.ForceSeal(), "seal later downloads");
+    Require(reporter.seen.back() == 3 && fs::is_empty("tmp"), "lost later input");
+}
+
+// 单 worker 和一卷暂存预算。第一份数据未达到打包水位，第二份需要先交付第一卷。
+void CheckAutomaticCompression() {
+    Receiver receiver;
+    VolumeManagerOptions options;
+    options.volume_size = MiB;
+    options.max_raw_cache_bytes = MiB;
+    options.pack_factor = 1;
+    options.worker_thread_count = 1;
+    VolumeManager vm(options);
+    Check(vm.SetTempDir("tmp"), "automatic temp");
+    Check(vm.SetReadDir("read"), "automatic read");
+    vm.SetPackReporter(&receiver);
+    std::string bytes(600 * 1024, 0);
+    std::mt19937 rng(104);
+    std::generate(bytes.begin(), bytes.end(), [&] { return static_cast<char>(rng()); });
+    for (uint64_t inode : {1, 2}) {
+        CollectHandle file;
+        Check(vm.BeginCollect(inode, bytes.size(), ArchiveBytes(inode), file), "automatic reserve");
+        Check(file.Write(0, bytes), "automatic input");
+        Check(vm.FinishCollect(file), "automatic submit");
+        WaitForCompression(vm);
+        Require(!vm.GetCacheReservedBytes() && vm.GetPoolBytes() > bytes.size() / 2 &&
+                !vm.GetProcessingMemoryStats().reserved_bytes, "background staging or credit release failed");
+    }
+    Check(vm.ForceSeal(), "seal after automatic pressure relief");
+    Require(receiver.sizes.size() == 2 && fs::is_empty("tmp"), "quota retry lost a volume");
+    for (uint64_t inode : {1, 2}) {
+        const auto volume = firstVolume + inode - 1;
+        Assemble(Received(volume), volume);
+        Check(vm.MountVolume(Image(volume)), "mount automatic volume");
+        std::string path, actual;
+        Check(vm.ReadFile(volume, inode, path), "read automatic input");
+        PreparedFile restored;
+        Check(restored.Open(path), "open automatic input");
+        Check(restored.ReadRange(0, bytes.size(), actual), "verify automatic input");
+        Require(actual == bytes, "wrong automatic input");
+        fs::remove_all(path);
+        Check(vm.ReleaseVolumeImage(volume), "release automatic volume");
+    }
+}
+
 void CheckCache() {
     VolumeManagerOptions options;
     options.volume_size = 32 * MiB;
@@ -462,9 +694,9 @@ void CheckCache() {
     std::ofstream("input/block", std::ios::binary) << std::string(MiB, 'a');
     std::ofstream("input/byte", std::ios::binary) << 'b';
     Check(vm.AddFilesToCollect({"block", "block"}, {1, 2}), "exact fit");
-    Require(vm.GetCacheSize() == 2 * MiB && vm.GetPoolBytes() == 0, "exact fit bypassed cache");
-    Check(vm.AddFileToCollect("byte", 3), "flush before reading");
-    Require(vm.GetCacheSize() == 1 && vm.GetPoolBytes() > 0, "prior cache not flushed");
+    Check(vm.AddFileToCollect("byte", 3), "wait for background compression");
+    WaitForCompression(vm);
+    Require(!vm.GetCacheSize() && vm.GetPoolBytes() > 0, "prior cache not released");
     Check(vm.ForceSeal(), "seal prior data");
     AssembleLocal(vm);
     for (auto id : vm.GetMountedVolumeIds()) Check(vm.ReleaseVolumeImage(id), "release prior data");
@@ -476,7 +708,7 @@ void CheckCache() {
     std::ofstream(collision) << 'x';
     Require(vm.AddFilesToCollect(names, ids) == ErrorCode::IO_ERROR, "missing staging error");
     Require(vm.GetCacheFileCount() == 0 && vm.GetTempBytes() == 0 && vm.GetPoolBytes() == 0 &&
-            !vm.GetProcessingMemoryStats().reserved_bytes,
+            !vm.GetCacheReservedBytes() && !vm.GetProcessingMemoryStats().reserved_bytes,
             "failed batch left pending entries");
     Require(fs::file_size(collision) == 1 && fs::remove(collision) && fs::is_empty("tmp"),
             "staging cleanup mismatch");
@@ -504,14 +736,14 @@ void CheckCache() {
     Require(fs::is_empty("tmp") && !vm.GetTempBytes(), "retry cleanup incomplete");
 }
 
-// 一个整帧的处理额度同时供普通文件、缓存刷新和分片使用。
+// 一个整帧的处理额度同时供普通文件的读取、后台压缩和分片使用。
 void CheckProcessingMemory() {
     SliceOptions options;
     options.slice_bytes = options.threshold_bytes = MiB;
     options.window = 4;
     const uint64_t limit = MiB + ZSTD_compressBound(MiB);
     std::ofstream("input/long", std::ios::binary) << std::string(5 * MiB + 1, 'x');
-    for (uint64_t cache : {uint64_t{0}, 8 * MiB}) {
+    for (uint64_t cache : {2 * MiB, 8 * MiB}) {
         VolumeManager vm(16 * MiB, 3, options, limit);
         ConfigureDirectories(vm);
         vm.SetMaxCacheSize(cache);
@@ -523,7 +755,6 @@ void CheckProcessingMemory() {
         auto ordinary = std::async(std::launch::async, [&] {
             Check(vm.AddFilesToCollect(std::vector<std::string>(4, "block"), {1, 2, 3, 4}),
                   "concurrent ordinary writes");
-            Check(vm.FlushCache(), "concurrent flush");
         });
         Check(vm.AddFilesToCollect({{"long", 5}, {"block", 6}}), "retry mixed writes");
         ordinary.get();
@@ -578,7 +809,8 @@ void CheckSegments(uint64_t cache) {
         files.push_back({path, id});
     }
     Check(vm.AddFilesToCollect(std::move(files)), "segment input");
-    Check(vm.FlushCache(), "segment staging");
+    WaitForCompression(vm);
+    Require(!vm.GetCacheReservedBytes(), "leaked segment reservation");
     Require(vm.GetTempBytes() == vm.GetPoolBytes() &&
             std::distance(fs::directory_iterator("tmp"), fs::directory_iterator{}) == 2,
             "expected two shared segments");
@@ -624,12 +856,45 @@ void CheckSegments(uint64_t cache) {
     Require(seen.size() == 24, "missing segment entries");
 }
 
+// 前四帧的压缩上界之和略低于 4 MiB。再加入 4 KiB 时原始总量仍能放下，压缩上界已超限。
+void CheckCompressionBatchLimits() {
+    VolumeManager vm(16 * MiB);
+    ConfigureDirectories(vm);
+    const uint64_t sizes[] = {MiB - 1, MiB - 1, MiB - 1, MiB - 16 * 1024, 4096, MiB - 1, MiB};
+    std::vector<CollectFileInfo> files;
+    for (uint64_t size : sizes) {
+        const auto inode = files.size() + 1;
+        const auto name = "batch-" + std::to_string(inode);
+        std::ofstream("input/" + name, std::ios::binary) << std::string(size, static_cast<char>(inode));
+        files.push_back({name, inode});
+    }
+    Check(vm.AddFilesToCollect(files), "collect batch boundaries");
+    WaitForCompression(vm);
+    const auto& pool = vm.pack_pool_;
+    const auto& first = pool.at(1).segment;
+    const auto& second = pool.at(5).segment;
+    Require(first && first == pool.at(2).segment && first == pool.at(3).segment &&
+            first == pool.at(4).segment, "split batch below 4 MiB bound");
+    Require(second && second != first && second == pool.at(6).segment,
+            "ignored 4 MiB compression bound");
+    Require(!pool.at(7).segment, "batched a file of exactly 1 MiB");
+    Check(vm.ForceSeal(), "seal batch boundaries");
+    const auto volume = AssembleLocal(vm);
+    for (const auto& file : files) {
+        std::string path;
+        Check(vm.ReadFile(volume, file.inode_id, path), "restore batch entry");
+        Verify(path, "input/" + file.file_path, file.inode_id, volume, 1);
+        fs::remove(path);
+    }
+    Check(vm.ReleaseVolumeImage(volume), "release batch boundaries");
+}
+
 void CheckBatchRollback() {
     VolumeManager vm(16 * MiB);
     ConfigureDirectories(vm);
-    vm.SetMaxCacheSize(0);
+    vm.SetMaxCacheSize(2 * MiB);
     // 前面包含共享段和多轮独立任务。最后一轮发生路径冲突，已派发的任务必须全部回收。
-    std::ofstream("input/large-block", std::ios::binary) << std::string(65537, 'a');
+    std::ofstream("input/large-block", std::ios::binary) << std::string(MiB, 'a');
     std::vector<CollectFileInfo> files;
     for (uint64_t id = 1; id <= 640; ++id)
         files.push_back({id <= 512 ? "segment-1" : "large-block", id});
@@ -671,7 +936,6 @@ void CheckConcurrentSeal() {
             std::vector<CollectFileInfo> files;
             for (size_t i = 0; i < batch; ++i) files.push_back({"shared", start++});
             Check(vm.AddFilesToCollect(std::move(files)), "concurrent collection");
-            if (j % 3 == 0) Check(vm.FlushCache(), "concurrent cache flush");
         }
     };
     auto first = std::async(std::launch::async, collect, 1);
@@ -725,6 +989,193 @@ void CheckLegacyFrame() {
     Check(CompressionUtils::DecompressFramesToMemory(frames, 6, decoded, stats), "decode mixed frames");
     Require(stats.frame_count == 2 && std::string(decoded.begin(), decoded.end()) == "oldnew",
             "legacy frame compatibility");
+}
+
+// 仅配置暂存和读回目录。按网络回包顺序填充内存，整个采集过程没有本地原始文件。
+void CheckNetworkSlices() {
+    constexpr uint64_t frame = 64 * 1024;
+    VolumeManagerOptions options;
+    options.volume_size = 2 * MiB;
+    options.slices.slice_bytes = frame;
+    options.slices.window = 3;
+    options.max_raw_cache_bytes = 2 * frame;
+    options.processing_bytes = frame + ZSTD_compressBound(frame);
+    options.worker_thread_count = 2;
+    VolumeManager vm(options);
+    SliceCollectHandle file, other;
+    RawSliceHandle a, b, c;
+    CollectHandle ordinary;
+    const auto invalid = ErrorCode::INVALID_PARAMETER;
+    std::string bytes(12 * frame + 7, 0);
+    std::mt19937 rng(2026);
+    std::generate(bytes.begin(), bytes.end(), [&] { return static_cast<char>(rng()); });
+    const std::string_view src(bytes);
+    Require(vm.BeginSliceCollect(1, bytes.size(), {}, file) == ErrorCode::INVALID_PATH, "no stage path");
+    Check(vm.SetTempDir("tmp"), "network temp");
+    Check(vm.SetReadDir("read"), "network read");
+    Require(vm.BeginSliceCollect(0, frame, {}, file) == invalid &&
+            vm.BeginSliceCollect(1, 0, {}, file) == invalid &&
+            vm.BeginSliceCollect(1, UINT64_MAX, {}, file) == ErrorCode::VOLUME_FULL &&
+            vm.BeginCollect(1, bytes.size(), {}, ordinary) == ErrorCode::SLICE_REQUIRED,
+            "invalid network file or wrong receive mode");
+    Check(vm.BeginSliceCollect(1, bytes.size(), ArchiveBytes(1), file, 9), "begin network file");
+    Require(vm.BeginCollect(1, 1, {}, ordinary) == invalid &&
+            vm.BeginSliceCollect(2, frame, {}, other) == ErrorCode::TASK_NOT_FINISH &&
+            vm.FinishSliceCollect(file) == invalid, "duplicate or incomplete session");
+    Check(vm.BeginCollect(2, 1, {}, ordinary), "shared ordinary reservation");
+    Check(vm.AcquireSlice(file, a), "first network frame");
+    Require(vm.GetCacheReservedBytes() == frame + 1 && vm.AcquireSlice(file, b) == ErrorCode::RAW_CACHE_FULL,
+            "network input bypassed shared cache");
+    Check(vm.AbortCollect(ordinary), "release shared byte");
+    Check(vm.AcquireSlice(file, b), "second network frame");
+    Require(a.Index() == 0 && b.Index() == 1 && a.Offset() == 0 && b.Offset() == frame &&
+            a.Size() == frame && vm.GetCacheReservedBytes() == 2 * frame &&
+            vm.AcquireSlice(file, c) == ErrorCode::RAW_CACHE_FULL &&
+            vm.BeginCollect(2, 1, {}, ordinary) == ErrorCode::RAW_CACHE_FULL,
+            "frame geometry or cache limit");
+    Require(b.Write(0, "x") == invalid && b.Write(UINT64_MAX, "x") == invalid &&
+            b.Write(2 * frame - 1, "ab") == invalid, "out-of-bounds write");
+    Check(b.Write(frame + 1, src.substr(frame + 1, frame - 1)), "out-of-order bytes");
+    Require(b.Write(frame, "xx") == invalid && vm.SubmitSlice(b) == invalid, "overlap or hole");
+    Check(b.Write(frame, src.substr(frame, 1)), "complete second");
+    Check(vm.SubmitSlice(b), "submit later frame first");
+    Require(vm.SubmitSlice(b) == invalid && b.Write(frame, "x") == invalid, "submitted handle reused");
+    std::vector<std::future<ErrorCode>> writes;
+    for (size_t i = 0; i < 16; ++i) {
+        writes.push_back(std::async(std::launch::async, [&, i] {
+            const auto offset = (15 - i) * (frame / 16);
+            return a.Write(offset, src.substr(offset, frame / 16));
+        }));
+    }
+    for (auto& write : writes) Check(write.get(), "parallel RPC chunks");
+    Check(vm.SubmitSlice(a), "submit first frame");
+    for (uint32_t index = 2; index <= 12; ++index) {
+        Check(vm.AcquireSlice(file, a), "advance network window");
+        Require(a.Index() == index && a.Offset() == frame * index &&
+                a.Size() == (index == 12 ? 7 : frame) && vm.GetCacheReservedBytes() <= 2 * frame,
+                "wrong window position or quota");
+        Check(a.Write(a.Offset(), src.substr(a.Offset(), a.Size())), "fill frame");
+        if (index == 12) Require(vm.FinishSliceCollect(file) == invalid, "accepted unsubmitted tail");
+        Check(vm.SubmitSlice(a), "submit frame");
+    }
+    Require(vm.AcquireSlice(file, a) == ErrorCode::TASK_ALREADY_FINISH, "issued extra frame");
+    Check(vm.FinishSliceCollect(file), "finish network slices");
+    Require(!vm.GetCacheReservedBytes() && !vm.GetProcessingMemoryStats().reserved_bytes &&
+            !vm.GetSliceBudgetStats().flight_used && vm.GetPoolBytes() && vm.FinishSliceCollect(file) == invalid,
+            "leaked frame or missing tail");
+    Check(vm.ForceSeal(), "seal network slices");
+    const auto id = AssembleLocal(vm);
+    std::string path, result;
+    Check(vm.ReadFile(id, 1, path), "restore network slices");
+    PreparedFile restored;
+    Check(restored.Open(path), "open network slices");
+    Check(restored.ReadRange(0, bytes.size(), result), "read network slices");
+    Require(result == bytes && restored.slices().size() == 13, "network frame mismatch");
+    fs::remove_all(path);
+    Check(vm.ReleaseVolumeImage(id), "release network image");
+
+    // 暂存冲突由调用方排除后直接使用原缓冲区重试。
+    Check(vm.BeginSliceCollect(1, frame, {}, file), "begin retry");
+    Check(vm.AcquireSlice(file, a), "retry buffer");
+    Check(a.Write(0, src.substr(0, frame)), "retry payload");
+    const std::string collision = "tmp/v0_i1_s0.zst";
+    std::ofstream(collision) << 'x';
+    Check(vm.SubmitSlice(a), "enqueue retry");
+    Require(vm.FinishSliceCollect(file) == ErrorCode::IO_ERROR && file.Active() &&
+            vm.GetCacheReservedBytes() == frame &&
+            fs::file_size(collision) == 1 && fs::remove(collision), "lost failed frame");
+    Check(vm.FinishSliceCollect(file), "retry without redownload");
+    Check(vm.ForceSeal(), "seal retry");
+    Check(vm.ReleaseVolumeImage(AssembleLocal(vm)), "release retry");
+
+    {
+        SliceCollectHandle abandoned;
+        Check(vm.BeginSliceCollect(1, 2 * frame, {}, abandoned), "begin abandoned");
+        Check(vm.AcquireSlice(abandoned, a), "acquire before cancel");
+        Check(vm.AcquireSlice(abandoned, b), "unfilled frame");
+        Check(a.Write(0, src.substr(0, frame)), "cancel payload");
+        Check(vm.SubmitSlice(a), "cancel submitted work");
+    }
+    Require(b.Write(frame, "x") == invalid && !vm.GetCacheReservedBytes() && !vm.GetTempBytes() &&
+            !vm.GetProcessingMemoryStats().reserved_bytes && fs::is_empty("tmp"), "abandon leaked work");
+    {
+        VolumeManager short_lived(options);
+        Check(short_lived.SetTempDir("tmp"), "short-lived temp");
+        Check(short_lived.BeginSliceCollect(1, frame, {}, file), "manager lifetime");
+        Check(short_lived.AcquireSlice(file, a), "surviving buffer");
+        Require(vm.SubmitSlice(a) == invalid && vm.AbortSliceCollect(file) == invalid, "wrong owner");
+    }
+    Require(a.Write(0, "x") == invalid, "destroyed manager accepted network data");
+}
+
+void CheckNetworkSliceResume() {
+    constexpr uint64_t frame = 64 * 1024;
+    VolumeManagerOptions options;
+    options.volume_size = frame * 3 / 2;
+    options.max_raw_cache_bytes = frame;
+    options.slices.slice_bytes = frame;
+    options.slices.window = 1;
+    options.worker_thread_count = 1;
+    Receiver receiver;
+    VolumeManager vm(options);
+    Check(vm.SetTempDir("tmp"), "resume temp");
+    Check(vm.SetReadDir("read"), "resume read");
+    vm.SetPackReporter(&receiver);
+    std::string bytes(4 * frame, 0);
+    std::mt19937 rng(37);
+    std::generate(bytes.begin(), bytes.end(), [&] { return static_cast<char>(rng()); });
+    SliceCollectHandle file;
+    RawSliceHandle slice;
+    const auto begin = [&](uint64_t version) {
+        return vm.BeginSliceCollect(8, bytes.size(), ArchiveBytes(8), file, version);
+    };
+    const auto send = [&](size_t index) {
+        Check(vm.AcquireSlice(file, slice), "resume frame");
+        Require(slice.Index() == index && slice.Offset() == frame * index, "wrong resume position");
+        Check(slice.Write(slice.Offset(), std::string_view(bytes).substr(slice.Offset(), frame)), "resume write");
+        Check(vm.SubmitSlice(slice), "resume submit");
+    };
+    Check(begin(17), "start network cross");
+    send(0);
+    send(1);
+    receiver.reject_next = true;
+    Require(vm.AcquireSlice(file, slice) == ErrorCode::IO_ERROR && !file.Active() && !vm.GetCacheReservedBytes(),
+            "failed binding lost or retained download");
+    Require(begin(18) == ErrorCode::INVALID_PARAMETER &&
+            vm.BeginSliceCollect(8, bytes.size(), "changed", file, 17) == ErrorCode::INVALID_PARAMETER,
+            "accepted changed network source");
+    Check(begin(17), "retry outstanding front");
+    send(1);
+    send(2);
+    Check(vm.AcquireSlice(file, slice), "acquire before interrupt");
+    Require(receiver.sizes.size() == 2, "front volumes not delivered");
+    Check(vm.AbortSliceCollect(file), "interrupt after delivery");
+    Require(vm.ForceSeal() == ErrorCode::READ_FAILED && !vm.GetCacheReservedBytes() && !vm.GetTempBytes(),
+            "seal attempted to reopen network source");
+    Check(begin(17), "resume from last confirmed front");
+    send(2);
+    send(3);
+    Check(vm.FinishSliceCollect(file), "complete resumed frames");
+    Check(vm.ForceSeal(), "seal resumed tail");
+    Require(receiver.sizes.size() == 4 && fs::is_empty("tmp"), "missing or duplicated volume");
+    const auto tail = firstVolume + 3;
+    for (uint64_t id = firstVolume; id <= tail; ++id) {
+        Assemble(Received(id), id);
+        Check(vm.MountVolume(Image(id)), "mount resumed image");
+    }
+    FileMetadata meta;
+    Check(vm.GetFileMetadata(tail, 8, meta), "resumed tail metadata");
+    Require(meta.volume_table == std::vector<uint64_t>{firstVolume, firstVolume + 1, firstVolume + 2, tail},
+            "resumed volume table");
+    std::string path, result;
+    Check(vm.ReadFile(tail, 8, path), "restore resumed file");
+    PreparedFile restored;
+    Check(restored.Open(path), "open resumed file");
+    Check(restored.ReadRange(0, bytes.size(), result), "read resumed file");
+    Require(result == bytes, "resumed payload mismatch");
+    fs::remove_all(path);
+    for (uint64_t id = firstVolume; id <= tail; ++id)
+        Check(vm.ReleaseVolumeImage(id), "release resumed image");
 }
 
 // 小样本独立覆盖乱序多帧、跨片读取、重复读取、损坏及目录生命周期。
@@ -948,10 +1399,8 @@ void Pack(VolumeManager& vm, const std::string& scenario, size_t count) {
     std::cout << "max_cache_after_add_bytes=" << maxCached << std::endl;
     PrintPeak("add");
     Require(maxCached <= cacheBytes, "raw cache exceeded 256 MiB");
-    Check(vm.FlushCache(), "FlushCache");
-    PrintPeak("flush");
-    Require(vm.GetCacheFileCount() == 0 && vm.GetCacheSize() == 0, "raw cache not drained");
     Check(vm.ForceSeal(), "ForceSeal");
+    Require(vm.GetCacheFileCount() == 0 && vm.GetCacheSize() == 0, "raw cache not drained");
     // 同时检查整个写入进程的累计峰值，避免只在返回前降到缓存上限。
     if (scenario == "bulk" || scenario == "chunked" || scenario == "small")
         Require(PrintPeak("seal") < 4 * cacheBytes, "ordinary packing peak RSS reached 1 GiB");
@@ -1026,17 +1475,26 @@ int main(int argc, char** argv) try {
         return 0;
     }
     if (argc == 2 && std::string(argv[1]) == "cache") {
+        CheckMemoryCollect();
+        CheckReceivingSeal(false);
+        CheckReceivingSeal(true);
         CheckBundleDelivery();
+        CheckAutomaticCompression();
         CheckCache();
         CheckProcessingMemory();
-        CheckSegments(0);
+        CheckSegments(15 * 4096);
         CheckSegments(cacheBytes);
+        CheckCompressionBatchLimits();
         CheckBatchRollback();
         CheckConcurrentSeal();
         std::cout << "PASS cache\n";
         return 0;
     }
     if (argc == 2 && std::string(argv[1]) == "slices") {
+        CheckNetworkSlices();
+        CheckNetworkSliceResume();
+        CheckReceivingSeal(false, true);
+        CheckReceivingSeal(true, true);
         CheckCompressionLevels();
         CheckLegacyFrame();
         CheckSlices();

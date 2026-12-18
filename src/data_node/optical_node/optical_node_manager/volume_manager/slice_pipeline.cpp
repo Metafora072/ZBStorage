@@ -1,4 +1,5 @@
 #include "volume_manager.h"
+#include "receive_ranges.h"
 #include <algorithm>
 #include <cerrno>
 #include <fcntl.h>
@@ -7,6 +8,41 @@
 #include <zstd.h>
 
 namespace volumemanager {
+
+struct RawSliceHandle::State {
+    State(VolumeManager& manager, uint32_t index, uint64_t offset, uint64_t size)
+        : owner(manager), index(index), offset(offset), size(size) {}
+    VolumeManager& owner;
+    const uint32_t index;
+    const uint64_t offset, size;
+    std::mutex mutex;
+    bool closed = false;
+    ReceiveRanges received;
+    std::vector<uint8_t> data;
+};
+
+uint32_t RawSliceHandle::Index() const {
+    auto state = state_.lock();
+    return state ? state->index : UINT32_MAX;
+}
+
+uint64_t RawSliceHandle::Offset() const {
+    auto state = state_.lock();
+    return state ? state->offset : 0;
+}
+
+uint64_t RawSliceHandle::Size() const {
+    auto state = state_.lock();
+    return state ? state->size : 0;
+}
+
+ErrorCode RawSliceHandle::Write(uint64_t offset, std::string_view bytes) {
+    auto state = state_.lock();
+    if (!state || offset < state->offset) return ErrorCode::INVALID_PARAMETER;
+    std::lock_guard<std::mutex> lock(state->mutex);
+    if (state->closed) return ErrorCode::INVALID_PARAMETER;
+    return state->received.Write(state->data, state->size, offset - state->offset, bytes);
+}
 
 SliceBudgetStats VolumeManager::GetSliceBudgetStats() const {
     std::lock_guard<std::mutex> lock(state_mutex_);
@@ -42,12 +78,16 @@ public:
                  SlicedFile* file = nullptr)
         : vm(manager), source(path), metadata(meta), progress(file), planner(vm.volume_size_,
           meta.global_metadata.size(), file ? file->next_slice : 0,
-          file ? static_cast<uint32_t>(file->front_ids.size()) : 0), bound(ZSTD_compressBound(vm.slices_.slice_bytes)) {}
+          file ? static_cast<uint32_t>(file->front_ids.size()) : 0),
+          frame_bytes(file && file->network_version ? file->network_slice_bytes : vm.slices_.slice_bytes),
+          bound(ZSTD_compressBound(frame_bytes)), next(file ? file->next_slice : 0) {}
     ~SliceSession();
     bool deferred = false;
     ErrorCode Run(const SliceFrontConsumer& seal, StagedSliceRange* tail);
 
 private:
+    friend class VolumeManager;
+    friend class SliceCollectHandle;
     struct Slot {
         uint32_t index;
         uint64_t raw_size;
@@ -57,6 +97,9 @@ private:
         bool priority = false;
         bool created = false;
         uint64_t charge = 0;
+        std::shared_ptr<RawSliceHandle::State> input;
+        bool retry = false;
+        bool raw_reserved = false;
     };
 
     VolumeManager& vm;
@@ -65,14 +108,24 @@ private:
     const FileMetadata& metadata;
     SlicedFile* progress;
     SliceVolumePlanner planner;
-    const uint64_t bound;
+    const uint64_t frame_bytes, bound;
+    uint64_t next, count = 0;
     std::deque<Slot> window;
     StagedSliceRange candidate;
     bool admitted = false;
     bool owns_candidate = false;
     bool registered = false;
     ErrorCode Acquire(std::unique_lock<std::mutex>& lock);
-    ErrorCode FillWindow(uint64_t& next, uint64_t count);
+    ErrorCode Start();
+    ErrorCode FillWindow();
+    ErrorCode ReserveSlot(std::unique_lock<std::mutex>& lock, bool network);
+    void Dispatch(Slot& slot, std::unique_lock<std::mutex>& lock);
+    void ReleaseRaw(Slot& slot);
+    ErrorCode AcquireInput(RawSliceHandle& slice);
+    ErrorCode SubmitInput(const std::shared_ptr<RawSliceHandle::State>& input);
+    ErrorCode ConsumeHead(const SliceFrontConsumer& seal);
+    ErrorCode FinishTail(StagedSliceRange* tail);
+    ErrorCode SyncCandidate();
     ErrorCode WriteFrame(Slot& slot, uint64_t offset);
     void ReturnFlightLocked(Slot& slot);
     ErrorCode Describe(const SliceVolumeRange& range);
@@ -124,32 +177,32 @@ ErrorCode VolumeManager::SliceSession::Acquire(std::unique_lock<std::mutex>& loc
     }
 }
 
-ErrorCode VolumeManager::SliceSession::FillWindow(uint64_t& next, uint64_t count) {
-    const auto y = vm.slices_.slice_bytes;
-    std::unique_lock<std::mutex> lock(vm.state_mutex_);
-    // 队首前移后，把已派发的下一帧转入优先份额，让普通份额仍能填满窗口。
-    if (!window.empty() && this == vm.slice_sessions_.front() && !window.front().priority) {
-        vm.general_flight_used_ -= window.front().charge;
-        window.front().priority = true;
-        vm.budget_cv_.notify_all();
-    }
-    while (next < count && window.size() < vm.slices_.window) {
-        const uint64_t offset = next * y;
-        const uint64_t length = std::min(y, metadata.file_size - offset);
-        const uint64_t memory = ProcessingCost(length);
-        const uint64_t disk = ZSTD_compressBound(length);
-        if (memory > vm.processing_limit_ || memory > SIZE_MAX) return ErrorCode::OUT_OF_MEMORY;
-        // 始终为最早会话的队首保留一个完整帧的落盘空间。已有任务时先消费，
-        // 不能为了填满窗口等自己持有的在飞额度。
-        if (vm.flight_reserved_ - vm.general_flight_used_ < bound) return ErrorCode::IO_ERROR;
+// 两种来源共用窗口和暂存盘额度。网络下载期间只占原始缓存，提交后才占压缩额度。
+ErrorCode VolumeManager::SliceSession::ReserveSlot(std::unique_lock<std::mutex>& lock, bool network) {
+    const uint64_t offset = next * frame_bytes;
+    const uint64_t length = std::min(frame_bytes, metadata.file_size - offset);
+    const uint64_t memory = ProcessingCost(length);
+    const uint64_t disk = ZSTD_compressBound(length);
+    if (memory > vm.processing_limit_ || memory > SIZE_MAX) return ErrorCode::OUT_OF_MEMORY;
+    for (;;) {
+        if (!window.empty() && this == vm.slice_sessions_.front() && !window.front().priority) {
+            vm.general_flight_used_ -= window.front().charge;
+            window.front().priority = true;
+            vm.budget_cv_.notify_all();
+        }
+        // 为最早会话的队首保留一个完整帧，其余帧只使用普通份额。
         const bool priority = this == vm.slice_sessions_.front() && window.empty();
-        if (memory > vm.processing_limit_ - vm.processing_reserved_ ||
-            (!priority && disk > vm.flight_reserved_ - bound - vm.general_flight_used_)) {
-            if (!window.empty()) break;
+        const auto reserved = std::min<uint64_t>(vm.flight_reserved_, ZSTD_compressBound(vm.slices_.slice_bytes));
+        if (vm.flight_reserved_ < bound || vm.general_flight_used_ > vm.flight_reserved_ - reserved)
+            return ErrorCode::TEMP_QUOTA_EXCEEDED;
+        if (network && !vm.CanReserveRawLocked(length)) return ErrorCode::RAW_CACHE_FULL;
+        if ((!network && memory > vm.processing_limit_ - vm.processing_reserved_) ||
+            (!priority && disk > vm.flight_reserved_ - reserved - vm.general_flight_used_)) {
+            if (!window.empty()) return ErrorCode::RAW_CACHE_FULL;
             vm.budget_cv_.wait(lock);
             continue;
         }
-        auto& slot = window.emplace_back();
+        Slot slot{};
         slot.index = static_cast<uint32_t>(next);
         slot.raw_size = length;
         slot.path = vm.temp_dir_ + FileIdName(INVALID_VOLUME_ID, metadata.inode_id) +
@@ -157,51 +210,91 @@ ErrorCode VolumeManager::SliceSession::FillWindow(uint64_t& next, uint64_t count
         if (vm.residual_files_.count(slot.path)) return ErrorCode::IO_ERROR;
         slot.priority = priority;
         slot.charge = disk;
+        if (network) {
+            slot.input = std::make_shared<RawSliceHandle::State>(vm, slot.index, offset, length);
+            slot.raw_reserved = true;
+        }
+        window.push_back(std::move(slot));
+        if (network) vm.raw_reading_bytes_ += length;
         vm.flight_used_ += disk;
         if (!priority) vm.general_flight_used_ += disk;
-        vm.ReserveProcessingLocked(memory);
-        try {
-            slot.worker = vm.thread_pool_.Enqueue([this, &slot, offset, memory] {
-                ErrorCode ret;
-                try {
-                    ret = WriteFrame(slot, offset);
-                } catch (const std::bad_alloc&) {
-                    ret = ErrorCode::OUT_OF_MEMORY;
-                } catch (...) {
-                    ret = ErrorCode::IO_ERROR;
-                }
-                std::lock_guard<std::mutex> guard(vm.state_mutex_);
-                vm.ReleaseProcessingLocked(memory);
-                return ret;
-            });
-        } catch (...) {
-            vm.ReleaseProcessingLocked(memory);
-            throw; // 析构时统一归还窗口的在飞额度
-        }
         ++next;
+        return ErrorCode::SUCCESS;
+    }
+}
+
+void VolumeManager::SliceSession::Dispatch(Slot& slot, std::unique_lock<std::mutex>& lock) {
+    const uint64_t memory = ProcessingCost(slot.raw_size);
+    vm.budget_cv_.wait(lock, [&] { return memory <= vm.processing_limit_ - vm.processing_reserved_; });
+    vm.ReserveProcessingLocked(memory);
+    try {
+        slot.worker = vm.thread_pool_.Enqueue([this, &slot, memory] {
+            ErrorCode ret;
+            try {
+                ret = WriteFrame(slot, slot.index * frame_bytes);
+            } catch (const std::bad_alloc&) {
+                ret = ErrorCode::OUT_OF_MEMORY;
+            } catch (...) {
+                ret = ErrorCode::IO_ERROR;
+            }
+            if (ret == ErrorCode::SUCCESS && slot.input) ReleaseRaw(slot);
+            std::lock_guard<std::mutex> guard(vm.state_mutex_);
+            vm.ReleaseProcessingLocked(memory);
+            return ret;
+        });
+    } catch (...) {
+        vm.ReleaseProcessingLocked(memory);
+        throw;
+    }
+}
+
+void VolumeManager::SliceSession::ReleaseRaw(Slot& slot) {
+    if (!slot.raw_reserved) return;
+    {
+        std::lock_guard<std::mutex> guard(slot.input->mutex);
+        slot.input->closed = true;
+        std::vector<uint8_t>().swap(slot.input->data);
+    }
+    std::lock_guard<std::mutex> lock(vm.state_mutex_);
+    slot.raw_reserved = false;
+    vm.raw_reading_bytes_ -= slot.raw_size;
+    vm.budget_cv_.notify_all();
+}
+
+ErrorCode VolumeManager::SliceSession::FillWindow() {
+    std::unique_lock<std::mutex> lock(vm.state_mutex_);
+    while (next < count && window.size() < vm.slices_.window) {
+        const auto ret = ReserveSlot(lock, false);
+        if (ret == ErrorCode::RAW_CACHE_FULL) break; // 先消费已有任务
+        if (ret != ErrorCode::SUCCESS) return ret;
+        Dispatch(window.back(), lock);
     }
     return ErrorCode::SUCCESS;
 }
 
 ErrorCode VolumeManager::SliceSession::WriteFrame(Slot& slot, uint64_t offset) {
-    // 输入与输出共用一次分配。pread 和 Zstd 各自覆盖有效区域，无需先将两块内存清零。
-    std::unique_ptr<uint8_t[]> raw(new uint8_t[slot.raw_size + slot.charge]);
-    auto* compressed = raw.get() + slot.raw_size;
-    auto ret = ReadExactAt(source_fd, offset, raw.get(), slot.raw_size);
-    if (ret != ErrorCode::SUCCESS) return ret;
+    // 网络来源直接借用已收齐的缓冲区；本地来源把输入和压缩输出合并分配。
+    const size_t local_bytes = slot.input ? 0 : slot.raw_size;
+    std::unique_ptr<uint8_t[]> buffer(new uint8_t[local_bytes + slot.charge]);
+    auto* compressed = buffer.get() + local_bytes;
+    if (!slot.input) {
+        auto ret = ReadExactAt(source_fd, offset, buffer.get(), slot.raw_size);
+        if (ret != ErrorCode::SUCCESS) return ret;
+    }
+    const auto* raw = slot.input ? slot.input->data.data() : buffer.get();
     size_t written;
-    ret = CompressionUtils::CompressFrameZstd(raw.get(), slot.raw_size, compressed, slot.charge, written);
+    auto ret = CompressionUtils::CompressFrameZstd(raw, slot.raw_size, compressed, slot.charge, written);
     if (ret != ErrorCode::SUCCESS) return ret;
     if (!written || written > slot.charge) return ErrorCode::VOLUME_FULL;
-    {
-        std::lock_guard<std::mutex> lock(vm.state_mutex_);
-        const uint64_t unused = slot.charge - written;
-        vm.flight_used_ -= unused;
-        if (!slot.priority) vm.general_flight_used_ -= unused;
-        slot.charge = written;
-        vm.budget_cv_.notify_all();
-    }
-    return vm.staging_sync_.Write(slot.path, compressed, written, slot.created, slot.file);
+    ret = vm.staging_sync_.Write(slot.path, compressed, written, slot.created, slot.file);
+    if (ret != ErrorCode::SUCCESS) return ret;
+    std::lock_guard<std::mutex> lock(vm.state_mutex_);
+    const uint64_t unused = slot.charge - written;
+    vm.flight_used_ -= unused;
+    if (!slot.priority) vm.general_flight_used_ -= unused;
+    slot.charge = written;
+    vm.budget_cv_.notify_all();
+    return ErrorCode::SUCCESS;
 }
 
 void VolumeManager::SliceSession::ReturnFlightLocked(Slot& slot) {
@@ -282,6 +375,7 @@ VolumeManager::SliceSession::~SliceSession() {
     if (!window.empty() || !candidate.frames.empty()) vm.staging_sync_.Flush();
     for (const auto& frame : candidate.frames) frame.file->synced.wait();
     for (auto& slot : window) {
+        ReleaseRaw(slot);
         if (slot.file) slot.file->synced.wait();
         const auto remaining = slot.created ? vm.RemoveOrMeasure(slot.path, slot.charge) : std::nullopt;
         std::lock_guard<std::mutex> lock(vm.state_mutex_);
@@ -302,12 +396,11 @@ VolumeManager::SliceSession::~SliceSession() {
     vm.budget_cv_.notify_all();
 }
 
-ErrorCode VolumeManager::SliceSession::Run(const SliceFrontConsumer& seal, StagedSliceRange* tail) {
-    const auto y = vm.slices_.slice_bytes;
-    if (!y || y > SIZE_MAX || bound < y || !metadata.inode_id || (!progress && (!seal || !tail || tail->owner_)))
+ErrorCode VolumeManager::SliceSession::Start() {
+    if (!frame_bytes || frame_bytes > SIZE_MAX || bound < frame_bytes || !metadata.inode_id)
         return ErrorCode::INVALID_PARAMETER;
     if (bound > vm.slices_.flight_bytes) return ErrorCode::TEMP_QUOTA_EXCEEDED;
-    const uint64_t count = metadata.file_size / y + (metadata.file_size % y != 0);
+    count = metadata.file_size / frame_bytes + (metadata.file_size % frame_bytes != 0);
     if (count > UINT32_MAX) return ErrorCode::VOLUME_FULL;
     vm.RetryResidualCleanup();
     {
@@ -327,9 +420,14 @@ ErrorCode VolumeManager::SliceSession::Run(const SliceFrontConsumer& seal, Stage
                     [limit](const auto& kv) { return kv.second->admission <= limit; });
             });
         }
-        const auto ret = Acquire(lock);
-        if (ret != ErrorCode::SUCCESS) return ret;
+        return Acquire(lock);
     }
+}
+
+ErrorCode VolumeManager::SliceSession::Run(const SliceFrontConsumer& seal, StagedSliceRange* tail) {
+    if (!progress && (!seal || !tail || tail->owner_)) return ErrorCode::INVALID_PARAMETER;
+    auto ret = Start();
+    if (ret != ErrorCode::SUCCESS) return ret;
     // 准入后再打开，避免等待队列长期占用句柄。校验和所有偏移读取指向同一文件。
     source_fd = ::open(source.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
     if (source_fd < 0)
@@ -339,47 +437,68 @@ ErrorCode VolumeManager::SliceSession::Run(const SliceFrontConsumer& seal, Stage
     if (!S_ISREG(st.st_mode) || static_cast<uint64_t>(st.st_size) != metadata.file_size ||
         (progress && !progress->MatchesSource(st.st_mtim)))
         return ErrorCode::INVALID_PARAMETER;
-    // 独立分片入口把帧直接交给调用者，须在回调或归还尾部之前完成同步。
-    auto syncCandidate = [&]() {
-        vm.staging_sync_.Flush();
-        for (const auto& frame : candidate.frames)
-            if (frame.file->synced.get() != ErrorCode::SUCCESS) return ErrorCode::IO_ERROR;
-        return ErrorCode::SUCCESS;
-    };
-    uint64_t next = progress ? progress->next_slice : 0;
     while (next < count || !window.empty()) {
-        auto ret = FillWindow(next, count);
+        ret = FillWindow();
         if (ret != ErrorCode::SUCCESS) return ret;
-        auto& head = window.front();
-        ret = head.worker.get();
-        if (ret != ErrorCode::SUCCESS) return ret;
-        std::optional<SliceVolumeRange> front;
-        ret = planner.AppendFrame(head.index, head.charge, front);
-        if (ret != ErrorCode::SUCCESS) return ret;
-        if (front) {
-            ret = Describe(*front);
-            if (ret == ErrorCode::SUCCESS && !progress) ret = syncCandidate();
-            if (ret == ErrorCode::SUCCESS) ret = progress ? QueueFront() : seal(candidate);
-            if (ret != ErrorCode::SUCCESS || deferred) return ret;
-            DeleteCandidate();
-            std::unique_lock<std::mutex> lock(vm.state_mutex_);
-            if (owns_candidate) DropCandidateLocked();
-            ret = Acquire(lock);
-            if (ret != ErrorCode::SUCCESS) return ret;
-        }
-        candidate.frames.push_back({head.path, head.charge, head.file});
-        candidate.raw_bytes += head.raw_size;
-        {
-            std::lock_guard<std::mutex> lock(vm.state_mutex_);
-            head.created = false;
-            ReturnFlightLocked(head);
-        }
-        window.pop_front();
+        ret = ConsumeHead(seal);
+        if (ret != ErrorCode::SUCCESS || deferred) return ret;
     }
+    return FinishTail(tail);
+}
+
+ErrorCode VolumeManager::SliceSession::SyncCandidate() {
+    vm.staging_sync_.Flush();
+    for (const auto& frame : candidate.frames)
+        if (frame.file->synced.get() != ErrorCode::SUCCESS) return ErrorCode::IO_ERROR;
+    return ErrorCode::SUCCESS;
+}
+
+ErrorCode VolumeManager::SliceSession::ConsumeHead(const SliceFrontConsumer& seal) {
+    auto& head = window.front();
+    if (head.retry) {
+        std::unique_lock<std::mutex> lock(vm.state_mutex_);
+        Dispatch(head, lock);
+        head.retry = false;
+    }
+    auto ret = head.worker.get();
+    if (ret != ErrorCode::SUCCESS) {
+        // 失败帧保留下载数据和压缩上界。只清理本次独占创建的临时文件。
+        if (head.input && (!head.created || !vm.RemoveOrMeasure(head.path, head.charge))) {
+            head.created = false;
+            head.retry = true;
+        }
+        return ret;
+    }
+    std::optional<SliceVolumeRange> front;
+    ret = planner.AppendFrame(head.index, head.charge, front);
+    if (ret != ErrorCode::SUCCESS) return ret;
+    if (front) {
+        ret = Describe(*front);
+        if (ret == ErrorCode::SUCCESS && !progress) ret = SyncCandidate();
+        if (ret == ErrorCode::SUCCESS) ret = progress ? QueueFront() : seal(candidate);
+        if (ret != ErrorCode::SUCCESS || deferred) return ret;
+        DeleteCandidate();
+        std::unique_lock<std::mutex> lock(vm.state_mutex_);
+        if (owns_candidate) DropCandidateLocked();
+        ret = Acquire(lock);
+        if (ret != ErrorCode::SUCCESS) return ret;
+    }
+    candidate.frames.push_back({head.path, head.charge, head.file});
+    candidate.raw_bytes += head.raw_size;
+    {
+        std::lock_guard<std::mutex> lock(vm.state_mutex_);
+        head.created = false;
+        ReturnFlightLocked(head);
+    }
+    window.pop_front();
+    return ErrorCode::SUCCESS;
+}
+
+ErrorCode VolumeManager::SliceSession::FinishTail(StagedSliceRange* tail) {
     SliceVolumeRange last;
     auto ret = planner.Finish(last);
     if (ret == ErrorCode::SUCCESS) ret = Describe(last);
-    if (ret == ErrorCode::SUCCESS && !progress) ret = syncCandidate();
+    if (ret == ErrorCode::SUCCESS && !progress) ret = SyncCandidate();
     if (ret != ErrorCode::SUCCESS) return ret;
     std::lock_guard<std::mutex> lock(vm.state_mutex_);
     if (progress) {
@@ -407,21 +526,235 @@ ErrorCode VolumeManager::SliceSession::Run(const SliceFrontConsumer& seal, Stage
     return ErrorCode::SUCCESS;
 }
 
+ErrorCode VolumeManager::DrainQueuedFront(const SlicedFile& file) {
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        if (!file.queued_front) return ErrorCode::SUCCESS;
+    }
+    PackTurn turn(*this);
+    while (delivery_ || !writes_.empty()) {
+        const auto ret = PackOne(PackTrigger::AutoOverflow);
+        if (ret != ErrorCode::SUCCESS) return ret;
+    }
+    return ErrorCode::SUCCESS;
+}
+
+// 由下载线程推进窗口。压缩工作线程不等待网络，下载方也不会等待自己尚未提交的帧。
+ErrorCode VolumeManager::SliceSession::AcquireInput(RawSliceHandle& slice) {
+    for (;;) {
+        if (window.size() < vm.slices_.window && (window.empty() || !window.front().retry)) {
+            std::unique_lock<std::mutex> lock(vm.state_mutex_);
+            const auto ret = ReserveSlot(lock, true);
+            if (ret == ErrorCode::SUCCESS) {
+                auto& slot = window.back();
+                lock.unlock();
+                slot.input->data.reserve(slot.raw_size);
+                slice.state_ = slot.input;
+                return ErrorCode::SUCCESS;
+            }
+            if (ret != ErrorCode::RAW_CACHE_FULL) return ret;
+        }
+        // 没有可回收的工作，保留空句柄表示背压。交接回调的错误须原样传给会话。
+        if (window.empty() || (!window.front().worker.valid() && !window.front().retry))
+            return ErrorCode::SUCCESS;
+        const auto ret = ConsumeHead({});
+        if (ret != ErrorCode::SUCCESS) return ret;
+    }
+}
+
+ErrorCode VolumeManager::SliceSession::SubmitInput(const std::shared_ptr<RawSliceHandle::State>& input) {
+    auto it = std::find_if(window.begin(), window.end(),
+                           [&](const Slot& slot) { return slot.input == input; });
+    if (it == window.end()) return ErrorCode::INVALID_PARAMETER;
+    {
+        std::lock_guard<std::mutex> guard(input->mutex);
+        if (input->closed || input->received.prefix != input->size)
+            return ErrorCode::INVALID_PARAMETER;
+        input->closed = true;
+    }
+    std::unique_lock<std::mutex> lock(vm.state_mutex_);
+    Dispatch(*it, lock);
+    return ErrorCode::SUCCESS;
+}
+
+SliceCollectHandle::~SliceCollectHandle() {
+    if (auto session = state_.lock()) session->vm.EndSliceCollect(session, ErrorCode::READ_FAILED);
+}
+
+SliceCollectHandle& SliceCollectHandle::operator=(SliceCollectHandle&& other) noexcept {
+    if (this != &other) {
+        if (auto session = state_.lock()) session->vm.EndSliceCollect(session, ErrorCode::READ_FAILED);
+        state_ = std::move(other.state_);
+    }
+    return *this;
+}
+
+ErrorCode VolumeManager::BeginSliceCollect(uint64_t inode, uint64_t size,
+                                           const std::string& global_metadata,
+                                           SliceCollectHandle& handle, uint64_t version) try {
+    if (!inode || !size || !handle.state_.expired()) return ErrorCode::INVALID_PARAMETER;
+    auto file = std::make_shared<SlicedFile>();
+    auto ret = PrepareCollectMetadata(file->metadata, inode, size, global_metadata, volume_size_);
+    if (ret != ErrorCode::SUCCESS) return ret;
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        if (temp_dir_.empty()) return ErrorCode::INVALID_PATH;
+        auto existing = sliced_files_.find(inode);
+        if (existing != sliced_files_.end()) {
+            file = existing->second;
+            if (file->running || file->network_version != version ||
+                file->metadata.file_size != size || file->metadata.global_metadata != global_metadata)
+                return ErrorCode::INVALID_PARAMETER;
+        } else if (InodeBusyLocked(inode) || last_admission_ == UINT64_MAX) {
+            return ErrorCode::INVALID_PARAMETER;
+        }
+        // 不让后受理的会话占住封卷范围内的窗口或候选卷。
+        if (file->admission > SealLimitLocked() || (!file->admission && !seal_cutoffs_.empty()) ||
+            std::any_of(sliced_files_.begin(), sliced_files_.end(), [](const auto& kv) {
+                return kv.second->network_version && kv.second->running;
+            })) return ErrorCode::TASK_NOT_FINISH;
+        if (!file->admission) {
+            file->network_version = version;
+            file->network_slice_bytes = std::min(slices_.slice_bytes, max_raw_cache_size_);
+            auto admission = std::make_shared<Admission>();
+            admission->id = file->admission = ++last_admission_;
+            admissions_.emplace(inode, admission);
+            try {
+                sliced_files_.emplace(inode, file);
+            } catch (...) {
+                admissions_.erase(inode);
+                throw;
+            }
+        }
+        file->running = true;
+    }
+
+    std::shared_ptr<SliceSession> session;
+    try {
+        // 恢复时先确认已绑定的前卷，再以实际交接的 next_slice 初始化定卷器。
+        ret = DrainQueuedFront(*file);
+        if (ret == ErrorCode::SUCCESS) {
+            session = std::make_shared<SliceSession>(*this, file->path, file->metadata, file.get());
+            ret = session->Start();
+        }
+    } catch (const std::bad_alloc&) {
+        ret = ErrorCode::OUT_OF_MEMORY;
+    } catch (...) {
+        ret = ErrorCode::IO_ERROR;
+    }
+    if (ret != ErrorCode::SUCCESS) session.reset();
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    if (ret == ErrorCode::SUCCESS) {
+        handle.state_ = session;
+        network_session_ = std::move(session);
+    } else {
+        file->running = false;
+        const bool retry = file->queued_front || !file->front_ids.empty();
+        if (!retry) sliced_files_.erase(inode);
+        FinishInputLocked(inode, file->admission, ret, retry);
+    }
+    return ret;
+} catch (const std::bad_alloc&) {
+    return ErrorCode::OUT_OF_MEMORY;
+}
+
+void VolumeManager::EndSliceCollect(std::shared_ptr<SliceSession>& session, ErrorCode result) {
+    const auto inode = session->metadata.inode_id;
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        network_session_.reset();
+    }
+    // 在 running 置为 false 之前收齐 worker，归还未提交的原始缓冲和暂存额度。
+    session.reset();
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        const auto file = sliced_files_.at(inode);
+        file->running = false;
+        const bool retry = result != ErrorCode::SUCCESS && (file->queued_front || !file->front_ids.empty());
+        if (!retry) sliced_files_.erase(inode);
+        FinishInputLocked(inode, file->admission, result, retry);
+    }
+    if (result == ErrorCode::SUCCESS) NotifyPacker();
+}
+
+ErrorCode VolumeManager::AcquireSlice(SliceCollectHandle& handle, RawSliceHandle& slice) {
+    if (!slice.state_.expired()) return ErrorCode::INVALID_PARAMETER;
+    return AdvanceSliceCollect(handle, &slice);
+}
+
+ErrorCode VolumeManager::SubmitSlice(RawSliceHandle& slice) {
+    auto input = slice.state_.lock();
+    if (!input || &input->owner != this) return ErrorCode::INVALID_PARAMETER;
+    std::shared_ptr<SliceSession> session;
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        session = network_session_;
+    }
+    if (!session) return ErrorCode::INVALID_PARAMETER;
+    ErrorCode ret;
+    try {
+        ret = session->SubmitInput(input);
+        if (ret == ErrorCode::SUCCESS) slice.state_.reset();
+        return ret;
+    } catch (const std::bad_alloc&) {
+        ret = ErrorCode::OUT_OF_MEMORY;
+    } catch (...) {
+        ret = ErrorCode::IO_ERROR;
+    }
+    EndSliceCollect(session, ret);
+    return ret;
+}
+
+ErrorCode VolumeManager::FinishSliceCollect(SliceCollectHandle& handle) {
+    return AdvanceSliceCollect(handle, nullptr);
+}
+
+// 申请更多帧时只回收窗口所需的队首。结束输入时必须已提交全部帧，再按序排空。
+ErrorCode VolumeManager::AdvanceSliceCollect(SliceCollectHandle& handle, RawSliceHandle* output) {
+    auto session = handle.state_.lock();
+    if (!session || &session->vm != this) return ErrorCode::INVALID_PARAMETER;
+    if (!output) {
+        if (session->next != session->count) return ErrorCode::INVALID_PARAMETER;
+        for (const auto& slot : session->window)
+            if (!slot.worker.valid() && !slot.retry) return ErrorCode::INVALID_PARAMETER;
+    }
+    ErrorCode ret = ErrorCode::SUCCESS;
+    try {
+        if (output) {
+            if (session->next == session->count) return ErrorCode::TASK_ALREADY_FINISH;
+            ret = session->AcquireInput(*output);
+            if (ret == ErrorCode::SUCCESS)
+                return output->state_.expired() ? ErrorCode::RAW_CACHE_FULL : ErrorCode::SUCCESS;
+        } else {
+            while (!session->window.empty() && ret == ErrorCode::SUCCESS)
+                ret = session->ConsumeHead({});
+            if (ret == ErrorCode::SUCCESS) ret = session->FinishTail(nullptr);
+        }
+    } catch (const std::bad_alloc&) {
+        ret = ErrorCode::OUT_OF_MEMORY;
+    } catch (...) {
+        ret = ErrorCode::IO_ERROR;
+    }
+    if (!session->window.empty() && session->window.front().retry) {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        FailAdmissionLocked(session->metadata.inode_id, session->progress->admission, ret);
+    } else {
+        EndSliceCollect(session, ret);
+    }
+    return ret;
+}
+
+ErrorCode VolumeManager::AbortSliceCollect(SliceCollectHandle& handle) {
+    auto session = handle.state_.lock();
+    if (!session || &session->vm != this) return ErrorCode::INVALID_PARAMETER;
+    EndSliceCollect(session, ErrorCode::READ_FAILED);
+    return ErrorCode::SUCCESS;
+}
+
 ErrorCode VolumeManager::ProcessSliced(const std::shared_ptr<SlicedFile>& file) {
     ErrorCode ret = ErrorCode::SUCCESS;
     try {
-        bool queued;
-        {
-            std::lock_guard<std::mutex> lock(state_mutex_);
-            queued = file->queued_front;
-        }
-        if (queued) {
-            PackTurn turn(*this);
-            while (delivery_ || !writes_.empty()) {
-                ret = PackOne(PackTrigger::AutoOverflow);
-                if (ret != ErrorCode::SUCCESS) break;
-            }
-        }
+        ret = DrainQueuedFront(*file);
         while (ret == ErrorCode::SUCCESS) {
             {
                 SliceSession session(*this, file->path, file->metadata, file.get());

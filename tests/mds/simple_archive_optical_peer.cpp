@@ -52,7 +52,7 @@ int main(int argc, char** argv) try {
         std::ofstream file(packing / std::to_string(n), std::ios::binary);
         for (int i = 0; i < n; ++i) file.put(static_cast<char>(i * 73));
     }
-    volumemanager::VolumeManager vm(200, 0.9);
+    volumemanager::VolumeManager vm(200);
     vm.SetBasePath(packing.string()); vm.SetTempDir((packing / "temp").string());
     if (vm.AddFileToCollect("12", 11, 100) != volumemanager::ErrorCode::SUCCESS ||
         vm.AddFileToCollect("180", 12, 100) != volumemanager::ErrorCode::SUCCESS ||
@@ -71,7 +71,7 @@ int main(int argc, char** argv) try {
     cfg.node_id = "optical-simple"; cfg.node_address = "127.0.0.1:" + std::string(argv[1]);
     cfg.simple_archive_mds_enabled = true; cfg.mds_address = argv[2]; cfg.archive_root = argv[3];
     cfg.scheduler_addr = "127.0.0.1:" + std::to_string(sched.listen_address().port);
-    // Both files are far below the packing threshold: only the end marker can finish them.
+    // Both files fit in one volume. The end marker seals the partial volume.
     cfg.volume_size_bytes = 65536; cfg.disc_capacity_bytes = 1048576;
     cfg.standard_images_per_disc = 1; cfg.capacity_in_images = 64; cfg.max_write_images = 32;
     cfg.total_disc_count = 4; cfg.slot_count = 4; cfg.available_id_count = 1;

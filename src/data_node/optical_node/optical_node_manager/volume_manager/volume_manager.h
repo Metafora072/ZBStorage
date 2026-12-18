@@ -114,6 +114,15 @@ struct SliceOptions {
     uint64_t threshold_bytes = 256ULL << 20;
 };
 
+struct VolumeManagerOptions {
+    uint64_t volume_size = 1ULL << 30;
+    uint64_t pack_factor = 3;
+    SliceOptions slices{};
+    uint64_t processing_bytes = 0;       // 0 按普通文件和压缩上界计算
+    uint64_t max_raw_cache_bytes = 256ULL << 20;  // 0 禁用写缓存
+    size_t worker_thread_count = 0;       // 0 由 ThreadPool 自动选择
+};
+
 class VolumeManager;
 // 分批挂载镜像时由调用方保留，同一任务串行推进。析构会清理未交付的数据。
 class FileReadTask {
@@ -166,6 +175,8 @@ struct ProcessingMemoryStats {
  */
 class VolumeManager {
 public:
+    explicit VolumeManager(const VolumeManagerOptions& options);
+
     /**
      * @brief 构造函数
      * @param volume_size 卷镜像大小限制（字节），默认1GB

@@ -66,7 +66,6 @@ using namespace zb::optical_node::test;
 // 卷镜像 10 MiB × 每卷 10 个 1 MiB 文件（语料压缩比 ≈0.97）→ 单镜像 ≈ 9.7 MiB；
 // 光盘容量 100 MiB → 单盘容纳 10 个镜像，因此需要 >10 个卷才会封印出第一张盘。
 constexpr uint64_t kVolumeSizeBytes = 10ull * 1024 * 1024;
-constexpr double kSizeThreshold = 0.9;
 constexpr uint64_t kDiscCapacityBytes = 100ull * 1024 * 1024;
 constexpr uint32_t kStandardImagesPerDisc = 10;
 constexpr size_t kFilesPerVolume = 10;
@@ -98,7 +97,7 @@ constexpr int kReportingShutdownMs = 10000;  // SIGINT → 子进程退出
 
 // ---------------------------------------------------------------------------
 // 单一综合档位：容量约束参数只有一个取值，覆盖「写链路顺跑」与「容量满载边界」两类观察面。
-// 不变式：单盘镜像数(10) < 背压上限(MAX_WRITE_IMAGES) < image_dir 容量(CAPACITY_IN_IMAGES)。
+// 不变式：单盘镜像数(10) < 背压上限(OPTICAL_ARCHIVE_MAX_WRITE_IMAGES) < image_dir 容量(OPTICAL_SPACE_CAPACITY_IN_IMAGES)。
 //   容量 14 / 背压上限 12 —— 小容量缓存：写阶段占用低（背压生效），读入若干已刻录卷后
 //   必然满载并触发 LRU 淘汰与 CD_READ 重载；背压触发/恢复也在同一档位内被观测到。
 // ---------------------------------------------------------------------------
@@ -110,8 +109,8 @@ constexpr size_t kA3ReadVolumes = 12;
 
 struct Profile {
     const char* name;              // 档位名（写入运行头部日志）
-    uint64_t capacity_in_images;   // image_dir 硬上限（CAPACITY_IN_IMAGES）
-    uint32_t max_write_images;     // 下载背压阈值（MAX_WRITE_IMAGES）
+    uint64_t capacity_in_images;   // image_dir 硬上限（OPTICAL_SPACE_CAPACITY_IN_IMAGES）
+    uint32_t max_write_images;     // 下载背压阈值（OPTICAL_ARCHIVE_MAX_WRITE_IMAGES）
     size_t a3_read_volumes;        // 测试点 A3 读取的已刻录卷数
 };
 
@@ -145,12 +144,12 @@ constexpr const char* kCaseA0Method =
 
 constexpr const char* kCaseA1Objective =
     "验证写链路：MDS 下发的归档文件应被节点按 target_node_id/target_disk_id 从 real_node 分片下载、"
-    "按 object_unit_size 拼装，压缩后按阈值累加，达到打包阈值时封装为卷镜像并上报。"
+    "按 object_unit_size 拼装，压缩后按卷容量组卷并上报。"
     "镜像随后进入光盘待打包集合，等盘装满后由封印流程一次性封成一张光盘（写入 vdisc 并提交刻录）。"
     "下发批次形态故意与卷边界不对齐（逐文件小批次 / 整卷单批次 / 跨卷边界批次 / 大小混合批次），"
     "以覆盖「一个批次内的文件分属多张卷镜像」与「多个批次累计成一张卷镜像」两种切分情形。";
 constexpr const char* kCaseA1Expectation =
-    "打包汇报行的 count 与 inode 集合等于 prepare_archive_corpus.py 用 zlib9 精确预测的分组"
+    "打包汇报行的 count 与 inode 集合等于 prepare_archive_corpus.py 给出的语料分组"
     "（批次如何切分都不改变卷分组）；封装后卷镜像出现在 image_dir（封盘刻录前一直留在缓存目录）、"
     "体积 ∈ (0, 卷大小]；各卷 volume_id 互不重复。";
 constexpr const char* kCaseA1Method =
@@ -274,7 +273,7 @@ constexpr const char* kCaseB1Method =
     "（不依赖固定 sleep，全部来自已校验过的汇报行）。";
 
 constexpr const char* kCaseB2Objective =
-    "验证下载背压的两端：写镜像数达上限（MAX_WRITE_IMAGES）时应暂停下载、不把 image_dir 堆到硬上限；"
+    "验证下载背压的两端：写镜像数达上限（OPTICAL_ARCHIVE_MAX_WRITE_IMAGES）时应暂停下载、不把 image_dir 堆到硬上限；"
     "刻录完成释放写镜像后应唤醒被阻塞的下载线程（不能睡死）。";
 constexpr const char* kCaseB2Expectation =
     "写阶段采样到 throttled=true 且写镜像数达到背压上限；过冲不超过 1 个卷镜像；"
@@ -292,14 +291,14 @@ constexpr const char* kCaseC1Objective =
 constexpr const char* kCaseC1Expectation =
     "注册恰好发送一次且被确认；spec 的 kind=OPTICAL_LIBRARY、execution_mode=PHYSICAL、不参与普通放置、"
     "activate_immediately=false、3 个设备组容量/数量与配置一致、功率四级非递增且峰值 >0、光盘延迟 >0；"
-    "收到心跳且 node_type=NODE_OPTICAL、就绪标志为真、设备清单含 1 个 hdd-cache（容量=CAPACITY_IN_IMAGES×VOLUME_SIZE）"
-    "+ 1 个 disc（容量=盘容量×盘数）+ DRIVE_COUNT 个 optical-drive；"
-    "收到光盘库状态且 observed=true、local_disc_count=TOTAL_DISC_COUNT、total_slots=SLOT_COUNT、"
-    "空库 blank=local 且 recorded=recording=defective=0、分类守恒、staging_capacity_bytes=CAPACITY_IN_IMAGES×VOLUME_SIZE；"
+    "收到心跳且 node_type=NODE_OPTICAL、就绪标志为真、设备清单含 1 个 hdd-cache（容量=OPTICAL_SPACE_CAPACITY_IN_IMAGES×OPTICAL_VOLUME_SIZE_BYTES）"
+    "+ 1 个 disc（容量=盘容量×盘数）+ OPTICAL_LIBRARY_DRIVE_COUNT 个 optical-drive；"
+    "收到光盘库状态且 observed=true、local_disc_count=OPTICAL_LIBRARY_TOTAL_DISC_COUNT、total_slots=OPTICAL_LIBRARY_SLOT_COUNT、"
+    "空库 blank=local 且 recorded=recording=defective=0、分类守恒、staging_capacity_bytes=OPTICAL_SPACE_CAPACITY_IN_IMAGES×OPTICAL_VOLUME_SIZE_BYTES；"
     "ReportNodeMetrics 调用次数为 0；SIGINT 后子进程正常退出（exit=0）。";
 constexpr const char* kCaseC1Method =
     "本用例内既有的假 scheduler 同时作为该子进程的上报终点：fork/exec 真 optical_node_server"
-    "（临时配置 SCHEDULER_ADDR 指向假 scheduler、--port=0），轮询其调用计数并对捕获的 brpc 请求逐字段断言，"
+    "（临时配置 OPTICAL_NODE_SCHEDULER_ADDRESS 指向假 scheduler、--port=0），轮询其调用计数并对捕获的 brpc 请求逐字段断言，"
     "结束后对子进程发 SIGINT 验证优雅退出；等待全部使用轮询（不使用固定 sleep），子进程日志落盘便于排障。";
 
 std::string NowString() {
@@ -1233,16 +1232,16 @@ void WriteReportingConfig(const std::string& path,
                           const std::string& archive_root) {
     std::ofstream out(path);
     out << "# 由综合集成测试生成：节点上报测试点（C1）的子进程配置\n";
-    out << "NODE_ID=" << kReportingNodeId << "\n";
-    out << "SCHEDULER_ADDR=" << scheduler_addr << "\n";
-    out << "ARCHIVE_ROOT=" << archive_root << "\n";
-    out << "HEARTBEAT_INTERVAL_MS=" << kReportingHeartbeatMs << "\n";
-    out << "VOLUME_SIZE_BYTES=" << kReportingVolumeSizeBytes << "\n";
-    out << "CAPACITY_IN_IMAGES=" << kReportingCapacityInImages << "\n";
-    out << "DISC_CAPACITY_BYTES=" << kReportingDiscCapacityBytes << "\n";
-    out << "TOTAL_DISC_COUNT=" << kReportingTotalDiscCount << "\n";
-    out << "SLOT_COUNT=" << kReportingSlotCount << "\n";
-    out << "DRIVE_COUNT=" << kReportingDriveCount << "\n";
+    out << "OPTICAL_NODE_ID=" << kReportingNodeId << "\n";
+    out << "OPTICAL_NODE_SCHEDULER_ADDRESS=" << scheduler_addr << "\n";
+    out << "OPTICAL_ARCHIVE_ROOT=" << archive_root << "\n";
+    out << "OPTICAL_NODE_HEARTBEAT_INTERVAL_MS=" << kReportingHeartbeatMs << "\n";
+    out << "OPTICAL_VOLUME_SIZE_BYTES=" << kReportingVolumeSizeBytes << "\n";
+    out << "OPTICAL_SPACE_CAPACITY_IN_IMAGES=" << kReportingCapacityInImages << "\n";
+    out << "OPTICAL_DISC_CAPACITY_BYTES=" << kReportingDiscCapacityBytes << "\n";
+    out << "OPTICAL_LIBRARY_TOTAL_DISC_COUNT=" << kReportingTotalDiscCount << "\n";
+    out << "OPTICAL_LIBRARY_SLOT_COUNT=" << kReportingSlotCount << "\n";
+    out << "OPTICAL_LIBRARY_DRIVE_COUNT=" << kReportingDriveCount << "\n";
 }
 
 // fork/exec 真 server（--port=0 由内核分配端口）；子进程 stdout/stderr 重定向到 log_path。
@@ -1306,7 +1305,7 @@ int RunOpticalNodeTest(const Options& options) {
     std::cerr << "工作目录: " << options.work_dir << std::endl;
     std::cerr << "语料目录: " << options.corpus_dir << "（" << corpus.plan().size() << " 卷 / "
               << corpus_files << " 文件 / " << corpus_bytes << " 字节）" << std::endl;
-    std::cerr << "被测参数: 卷镜像=" << kVolumeSizeBytes << " 字节; 打包阈值=" << kSizeThreshold
+    std::cerr << "被测参数: 卷镜像=" << kVolumeSizeBytes << " 字节"
               << "; image_dir 容量=" << profile.capacity_in_images
               << "; 最大写镜像数(背压上限)=" << profile.max_write_images
               << "; available_id_count=" << static_cast<int>(kAvailableIdCount)
@@ -1337,7 +1336,6 @@ int RunOpticalNodeTest(const Options& options) {
     config.scheduler_addr = scheduler_server.Address();
     config.archive_root = env.archive_root;
     config.volume_size_bytes = kVolumeSizeBytes;
-    config.size_threshold = kSizeThreshold;
     config.capacity_in_images = profile.capacity_in_images;
     config.available_id_count = kAvailableIdCount;
     config.max_write_images = profile.max_write_images;
@@ -1463,7 +1461,7 @@ int RunOpticalNodeTest(const Options& options) {
         }
 
         // 背压观测：写阶段 image_dir 里只有写镜像，逐批次采样（快照 + 占用峰值）。
-        // 节点侧按 MAX_WRITE_IMAGES 暂停下载，因此不会一路堆到硬上限而触发 VOLUME_FULL。
+        // 节点侧按 OPTICAL_ARCHIVE_MAX_WRITE_IMAGES 暂停下载，因此不会一路堆到硬上限而触发 VOLUME_FULL。
         // 注意这里无需测试主动节流——节流由被测节点自己完成，本用例只做观测。
         peak_write_images = std::max(peak_write_images, ImageFiles(env).size());
         watch.Sample();
@@ -2209,7 +2207,7 @@ int RunOpticalNodeTest(const Options& options) {
         const std::string archive_root = reporting_dir + "/archive/";
         const std::string server_log = reporting_dir + "/server.log";
 
-        Step("写临时配置（SCHEDULER_ADDR=" + scheduler_server.Address() +
+        Step("写临时配置（OPTICAL_NODE_SCHEDULER_ADDRESS=" + scheduler_server.Address() +
              "）并启动真 server 子进程（--server-bin=" + options.server_bin + "）");
         WriteReportingConfig(config_path, scheduler_server.Address(), archive_root);
         std::string spawn_error;
@@ -2265,14 +2263,14 @@ int RunOpticalNodeTest(const Options& options) {
         Expect(reg_cache != nullptr && reg_cache->kind() == zb::rpc::MANAGED_DEVICE_HDD &&
                    reg_cache->device_capacity_bytes() ==
                        kReportingCapacityInImages * kReportingVolumeSizeBytes,
-               "注册 hdd-cache 组容量 = CAPACITY_IN_IMAGES × VOLUME_SIZE_BYTES");
+               "注册 hdd-cache 组容量 = OPTICAL_SPACE_CAPACITY_IN_IMAGES × OPTICAL_VOLUME_SIZE_BYTES");
         Expect(reg_disc != nullptr && reg_disc->kind() == zb::rpc::MANAGED_DEVICE_DISC &&
                    reg_disc->device_capacity_bytes() == kReportingDiscCapacityBytes &&
                    reg_disc->device_count() == kReportingTotalDiscCount,
-               "注册 disc 组容量/数量 = DISC_CAPACITY_BYTES / TOTAL_DISC_COUNT");
+               "注册 disc 组容量/数量 = OPTICAL_DISC_CAPACITY_BYTES / OPTICAL_LIBRARY_TOTAL_DISC_COUNT");
         Expect(reg_drive != nullptr && reg_drive->kind() == zb::rpc::MANAGED_DEVICE_OPTICAL_DRIVE &&
                    reg_drive->device_count() == kReportingDriveCount,
-               "注册 optical-drive 组数量 = DRIVE_COUNT（=" + std::to_string(kReportingDriveCount) +
+               "注册 optical-drive 组数量 = OPTICAL_LIBRARY_DRIVE_COUNT（=" + std::to_string(kReportingDriveCount) +
                    "）");
         Expect(spec.power().peak_milliwatts() >= spec.power().medium_milliwatts() &&
                    spec.power().medium_milliwatts() >= spec.power().standby_milliwatts() &&
@@ -2305,12 +2303,12 @@ int RunOpticalNodeTest(const Options& options) {
         }
         Expect(hb_cache != nullptr && hb_cache->device_kind() == zb::rpc::MANAGED_DEVICE_HDD &&
                    hb_cache->capacity_bytes() == kReportingCapacityInImages * kReportingVolumeSizeBytes,
-               "心跳含 hdd-cache 设备（容量 = CAPACITY_IN_IMAGES × VOLUME_SIZE_BYTES）");
+               "心跳含 hdd-cache 设备（容量 = OPTICAL_SPACE_CAPACITY_IN_IMAGES × OPTICAL_VOLUME_SIZE_BYTES）");
         Expect(hb_disc != nullptr && hb_disc->device_kind() == zb::rpc::MANAGED_DEVICE_DISC &&
                    hb_disc->capacity_bytes() == kReportingDiscCapacityBytes * kReportingTotalDiscCount,
-               "心跳含 disc 设备（容量 = DISC_CAPACITY_BYTES × TOTAL_DISC_COUNT）");
+               "心跳含 disc 设备（容量 = OPTICAL_DISC_CAPACITY_BYTES × OPTICAL_LIBRARY_TOTAL_DISC_COUNT）");
         ExpectEqualU64(static_cast<uint64_t>(hb_drives), kReportingDriveCount,
-                       "心跳含 DRIVE_COUNT 个 optical-drive 设备条目");
+                       "心跳含 OPTICAL_LIBRARY_DRIVE_COUNT 个 optical-drive 设备条目");
 
         // 光盘库状态内容：空库盘片分类计数、暂存区容量、忙光驱。
         const zb::rpc::ReportOpticalLibraryStatusRequest ls = scheduler.LibraryStatusSnapshot();
@@ -2318,8 +2316,8 @@ int RunOpticalNodeTest(const Options& options) {
         ExpectWithDetail(ls.node_id() == kReportingNodeId && st.observed(),
                          "库状态上报带 node_id 且 observed=true", "node_id=" + ls.node_id());
         ExpectEqualU64(st.local_disc_count(), kReportingTotalDiscCount,
-                       "库状态 local_disc_count = TOTAL_DISC_COUNT");
-        ExpectEqualU64(st.total_slots(), kReportingSlotCount, "库状态 total_slots = SLOT_COUNT");
+                       "库状态 local_disc_count = OPTICAL_LIBRARY_TOTAL_DISC_COUNT");
+        ExpectEqualU64(st.total_slots(), kReportingSlotCount, "库状态 total_slots = OPTICAL_LIBRARY_SLOT_COUNT");
         ExpectEqualU64(static_cast<uint64_t>(st.recorded_disc_count()), 0,
                        "空库 recorded_disc_count = 0（未刻录任何盘）");
         ExpectEqualU64(st.recording_disc_count(), 0, "空库 recording_disc_count = 0");
@@ -2328,7 +2326,7 @@ int RunOpticalNodeTest(const Options& options) {
         ExpectEqualU64(st.defective_disc_count(), 0, "库状态 defective_disc_count = 0");
         ExpectEqualU64(static_cast<uint64_t>(st.staging_capacity_bytes()),
                        kReportingCapacityInImages * kReportingVolumeSizeBytes,
-                       "库状态 staging_capacity_bytes = CAPACITY_IN_IMAGES × VOLUME_SIZE_BYTES");
+                       "库状态 staging_capacity_bytes = OPTICAL_SPACE_CAPACITY_IN_IMAGES × OPTICAL_VOLUME_SIZE_BYTES");
         Expect(st.busy_drives() <= kReportingDriveCount,
                "库状态 busy_drives 不超过光驱总数（=" + std::to_string(st.busy_drives()) + "/" +
                    std::to_string(kReportingDriveCount) + "）");

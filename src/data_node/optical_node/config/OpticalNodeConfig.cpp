@@ -1,6 +1,7 @@
 #include "OpticalNodeConfig.h"
 
 #include <algorithm>
+#include <charconv>
 #include <cctype>
 #include <cmath>
 #include <fstream>
@@ -109,319 +110,163 @@ OpticalNodeConfig OpticalNodeConfig::LoadFromFile(const std::string& path, std::
 
         std::string key = Trim(trimmed.substr(0, eq));
         std::string value = Trim(trimmed.substr(eq + 1));
-        if (key == "NODE_ID") {
+        // 配置模板只写带作用域的名称。兼容已部署的旧文件，按键精确匹配。
+        auto matches = [&key](const char* name, const char* legacy) {
+            return key == name || key == legacy;
+        };
+        auto invalid = [&]() -> OpticalNodeConfig {
+            if (error) *error = "Invalid " + key + " at line " + std::to_string(line_no);
+            return {};
+        };
+        // 配额和线程数只接受完整的无符号十进制整数，避免负数回绕或截断。
+        auto parse_volume_setting = [&](auto& field) {
+            const char* end = value.data() + value.size();
+            const auto parsed = std::from_chars(value.data(), end, field);
+            return parsed.ec == std::errc{} && parsed.ptr == end;
+        };
+        if (matches("OPTICAL_NODE_ID", "NODE_ID")) {
             cfg.node_id = value;
-        } else if (key == "NODE_ADDRESS") {
+        } else if (matches("OPTICAL_NODE_ADDRESS", "NODE_ADDRESS")) {
             cfg.node_address = value;
-        } else if (key == "SCHEDULER_ADDR") {
-            cfg.scheduler_addr = value;
-        } else if (key == "MDS_ADDRESS") {
-            cfg.mds_address = value;
-        } else if (key == "GROUP_ID") {
+        } else if (matches("OPTICAL_NODE_GROUP_ID", "GROUP_ID")) {
             cfg.group_id = value;
-        } else if (key == "NODE_ROLE") {
+        } else if (matches("OPTICAL_NODE_ROLE", "NODE_ROLE")) {
             cfg.node_role = value;
-        } else if (key == "PEER_NODE_ID") {
+        } else if (matches("OPTICAL_NODE_WEIGHT", "NODE_WEIGHT")) {
+            if (!ParseUint32(value, &cfg.node_weight)) return invalid();
+        } else if (matches("OPTICAL_NODE_VIRTUAL_COUNT", "VIRTUAL_NODE_COUNT")) {
+            if (!ParseUint32(value, &cfg.virtual_node_count)) return invalid();
+        } else if (matches("OPTICAL_NODE_HEARTBEAT_INTERVAL_MS", "HEARTBEAT_INTERVAL_MS")) {
+            if (!ParseUint32(value, &cfg.heartbeat_interval_ms)) return invalid();
+        } else if (matches("OPTICAL_NODE_SCHEDULER_ADDRESS", "SCHEDULER_ADDR")) {
+            cfg.scheduler_addr = value;
+        } else if (matches("OPTICAL_NODE_MDS_ADDRESS", "MDS_ADDRESS")) {
+            cfg.mds_address = value;
+        } else if (matches("OPTICAL_REPLICATION_ENABLED", "REPLICATION_ENABLED")) {
+            if (!ParseBool(value, &cfg.replication_enabled)) return invalid();
+        } else if (matches("OPTICAL_REPLICATION_TIMEOUT_MS", "REPLICATION_TIMEOUT_MS")) {
+            if (!ParseUint32(value, &cfg.replication_timeout_ms)) return invalid();
+        } else if (matches("OPTICAL_REPLICATION_PEER_NODE_ID", "PEER_NODE_ID")) {
             cfg.peer_node_id = value;
-        } else if (key == "PEER_ADDRESS") {
+        } else if (matches("OPTICAL_REPLICATION_PEER_ADDRESS", "PEER_ADDRESS")) {
             cfg.peer_address = value;
-        } else if (key == "REPLICATION_ENABLED") {
-            if (!ParseBool(value, &cfg.replication_enabled)) {
-                if (error) {
-                    *error = "Invalid REPLICATION_ENABLED at line " + std::to_string(line_no);
-                }
-                return {};
-            }
-        } else if (key == "REPLICATION_TIMEOUT_MS") {
-            if (!ParseUint32(value, &cfg.replication_timeout_ms)) {
-                if (error) {
-                    *error = "Invalid REPLICATION_TIMEOUT_MS at line " + std::to_string(line_no);
-                }
-                return {};
-            }
-        } else if (key == "NODE_WEIGHT") {
-            if (!ParseUint32(value, &cfg.node_weight)) {
-                if (error) {
-                    *error = "Invalid NODE_WEIGHT at line " + std::to_string(line_no);
-                }
-                return {};
-            }
-        } else if (key == "VIRTUAL_NODE_COUNT") {
-            if (!ParseUint32(value, &cfg.virtual_node_count)) {
-                if (error) {
-                    *error = "Invalid VIRTUAL_NODE_COUNT at line " + std::to_string(line_no);
-                }
-                return {};
-            }
-        } else if (key == "HEARTBEAT_INTERVAL_MS") {
-            if (!ParseUint32(value, &cfg.heartbeat_interval_ms)) {
-                if (error) {
-                    *error = "Invalid HEARTBEAT_INTERVAL_MS at line " + std::to_string(line_no);
-                }
-                return {};
-            }
-        } else if (key == "SIMPLE_ARCHIVE_MDS_ENABLED") {
+        } else if (matches("OPTICAL_ARCHIVE_ROOT", "ARCHIVE_ROOT")) {
+            cfg.archive_root = value;
+        } else if (matches("OPTICAL_ARCHIVE_SIMPLE_MDS_ENABLED", "SIMPLE_ARCHIVE_MDS_ENABLED")) {
             if (value != "true" && value != "false") {
-                if (error) *error = "SIMPLE_ARCHIVE_MDS_ENABLED must be true or false";
+                if (error) *error = key + " must be true or false";
                 return {};
             }
             cfg.simple_archive_mds_enabled = value == "true";
-        } else if (key == "ARCHIVE_ROOT") {
-            cfg.archive_root = value;
-        } else if (key == "VOLUME_SIZE_BYTES") {
-            if (!ParseUint64(value, &cfg.volume_size_bytes)) {
-                if (error) {
-                    *error = "Invalid VOLUME_SIZE_BYTES at line " + std::to_string(line_no);
-                }
-                return {};
-            }
-        } else if (key == "SIZE_THRESHOLD") {
-            if (!ParseDouble(value, &cfg.size_threshold)) {
-                if (error) {
-                    *error = "Invalid SIZE_THRESHOLD at line " + std::to_string(line_no);
-                }
-                return {};
-            }
-        } else if (key == "CAPACITY_IN_IMAGES") {
-            if (!ParseUint64(value, &cfg.capacity_in_images)) {
-                if (error) {
-                    *error = "Invalid CAPACITY_IN_IMAGES at line " + std::to_string(line_no);
-                }
-                return {};
-            }
-        } else if (key == "AVAILABLE_ID_COUNT") {
+        } else if (matches("OPTICAL_ARCHIVE_AVAILABLE_ID_COUNT", "AVAILABLE_ID_COUNT")) {
             uint32_t count = 0;
-            if (!ParseUint32(value, &count) || count > 255) {
-                if (error) {
-                    *error = "Invalid AVAILABLE_ID_COUNT at line " + std::to_string(line_no);
-                }
-                return {};
-            }
+            if (!ParseUint32(value, &count) || count > 255) return invalid();
             cfg.available_id_count = static_cast<uint8_t>(count);
-        } else if (key == "DISC_CAPACITY_BYTES") {
-            if (!ParseUint64(value, &cfg.disc_capacity_bytes)) {
-                if (error) {
-                    *error = "Invalid DISC_CAPACITY_BYTES at line " + std::to_string(line_no);
-                }
+        } else if (matches("OPTICAL_ARCHIVE_MAX_WRITE_IMAGES", "MAX_WRITE_IMAGES")) {
+            if (!ParseUint32(value, &cfg.max_write_images)) return invalid();
+        } else if (matches("OPTICAL_VOLUME_SIZE_BYTES", "VOLUME_SIZE_BYTES")) {
+            if (!parse_volume_setting(cfg.volume_size_bytes)) return invalid();
+        } else if (matches("OPTICAL_VOLUME_PACK_FACTOR", "PACK_FACTOR")) {
+            if (!parse_volume_setting(cfg.pack_factor)) return invalid();
+        } else if (matches("OPTICAL_VOLUME_MAX_RAW_CACHE_BYTES", "MAX_RAW_CACHE_BYTES")) {
+            if (!parse_volume_setting(cfg.max_raw_cache_bytes)) return invalid();
+        } else if (matches("OPTICAL_VOLUME_SLICE_BYTES", "SLICE_BYTES")) {
+            if (!parse_volume_setting(cfg.slice_bytes)) return invalid();
+            if (cfg.slice_bytes == 0) {
+                if (error) *error = key + " must be positive at line " + std::to_string(line_no);
                 return {};
             }
-        } else if (key == "STANDARD_IMAGES_PER_DISC") {
-            if (!ParseUint32(value, &cfg.standard_images_per_disc)) {
-                if (error) {
-                    *error = "Invalid STANDARD_IMAGES_PER_DISC at line " + std::to_string(line_no);
-                }
-                return {};
-            }
-        } else if (key == "TOTAL_DISC_COUNT") {
-            if (!ParseUint64(value, &cfg.total_disc_count)) {
-                if (error) {
-                    *error = "Invalid TOTAL_DISC_COUNT at line " + std::to_string(line_no);
-                }
-                return {};
-            }
-        } else if (key == "SLOT_COUNT") {
-            if (!ParseUint64(value, &cfg.slot_count)) {
-                if (error) {
-                    *error = "Invalid SLOT_COUNT at line " + std::to_string(line_no);
-                }
-                return {};
-            }
-        } else if (key == "DISC_BLOCK_SIZE_BYTES") {
-            if (!ParseUint64(value, &cfg.disc_block_size_bytes)) {
-                if (error) {
-                    *error = "Invalid DISC_BLOCK_SIZE_BYTES at line " + std::to_string(line_no);
-                }
-                return {};
-            }
-        } else if (key == "MAX_WRITE_IMAGES") {
-            if (!ParseUint32(value, &cfg.max_write_images)) {
-                if (error) {
-                    *error = "Invalid MAX_WRITE_IMAGES at line " + std::to_string(line_no);
-                }
-                return {};
-            }
-        } else if (key == "DRIVE_COUNT") {
-            if (!ParseUint32(value, &cfg.drive_count)) {
-                if (error) *error = "Invalid DRIVE_COUNT at line " + std::to_string(line_no);
-                return {};
-            }
-        } else if (key == "ARM_COUNT") {
-            if (!ParseUint32(value, &cfg.arm_count)) {
-                if (error) *error = "Invalid ARM_COUNT at line " + std::to_string(line_no);
-                return {};
-            }
-        } else if (key == "BURN_IMAGE_SIZE_BYTES") {
-            if (!ParseUint64(value, &cfg.burn_image_size_bytes)) {
-                if (error) *error = "Invalid BURN_IMAGE_SIZE_BYTES at line " + std::to_string(line_no);
-                return {};
-            }
-        } else if (key == "BURN_BANDWIDTH_MBPS") {
-            if (!ParseDouble(value, &cfg.burn_bandwidth_mbps)) {
-                if (error) *error = "Invalid BURN_BANDWIDTH_MBPS at line " + std::to_string(line_no);
-                return {};
-            }
-        } else if (key == "BURN_FIXED_SECONDS") {
-            if (!ParseDouble(value, &cfg.burn_fixed_seconds)) {
-                if (error) *error = "Invalid BURN_FIXED_SECONDS at line " + std::to_string(line_no);
-                return {};
-            }
-        } else if (key == "READ_BANDWIDTH_MBPS") {
-            if (!ParseDouble(value, &cfg.read_bandwidth_mbps)) {
-                if (error) *error = "Invalid READ_BANDWIDTH_MBPS at line " + std::to_string(line_no);
-                return {};
-            }
-        } else if (key == "READ_FIXED_SECONDS") {
-            if (!ParseDouble(value, &cfg.read_fixed_seconds)) {
-                if (error) *error = "Invalid READ_FIXED_SECONDS at line " + std::to_string(line_no);
-                return {};
-            }
-        } else if (key == "DRIVE_LOAD_SECONDS") {
-            if (!ParseDouble(value, &cfg.drive_load_seconds)) {
-                if (error) *error = "Invalid DRIVE_LOAD_SECONDS at line " + std::to_string(line_no);
-                return {};
-            }
-        } else if (key == "DRIVE_EJECT_SECONDS") {
-            if (!ParseDouble(value, &cfg.drive_eject_seconds)) {
-                if (error) *error = "Invalid DRIVE_EJECT_SECONDS at line " + std::to_string(line_no);
-                return {};
-            }
-        } else if (key == "GRASP_SECONDS") {
-            if (!ParseDouble(value, &cfg.grasp_seconds)) {
-                if (error) *error = "Invalid GRASP_SECONDS at line " + std::to_string(line_no);
-                return {};
-            }
-        } else if (key == "ARM_SPEED_X") {
-            if (!ParseDouble(value, &cfg.arm_speed_x)) {
-                if (error) *error = "Invalid ARM_SPEED_X at line " + std::to_string(line_no);
-                return {};
-            }
-        } else if (key == "ARM_SPEED_Y") {
-            if (!ParseDouble(value, &cfg.arm_speed_y)) {
-                if (error) *error = "Invalid ARM_SPEED_Y at line " + std::to_string(line_no);
-                return {};
-            }
-        } else if (key == "ARM_SPEED_Z") {
-            if (!ParseDouble(value, &cfg.arm_speed_z)) {
-                if (error) *error = "Invalid ARM_SPEED_Z at line " + std::to_string(line_no);
-                return {};
-            }
-        } else if (key == "RACK_ROWS") {
-            if (!ParseDouble(value, &cfg.rack_rows)) {
-                if (error) *error = "Invalid RACK_ROWS at line " + std::to_string(line_no);
-                return {};
-            }
-        } else if (key == "RACK_COLS") {
-            if (!ParseDouble(value, &cfg.rack_cols)) {
-                if (error) *error = "Invalid RACK_COLS at line " + std::to_string(line_no);
-                return {};
-            }
-        } else if (key == "RACK_DEPTH") {
-            if (!ParseDouble(value, &cfg.rack_depth)) {
-                if (error) *error = "Invalid RACK_DEPTH at line " + std::to_string(line_no);
-                return {};
-            }
-        } else if (key == "SLOT_WIDTH") {
-            if (!ParseDouble(value, &cfg.slot_width)) {
-                if (error) *error = "Invalid SLOT_WIDTH at line " + std::to_string(line_no);
-                return {};
-            }
-        } else if (key == "SLOT_HEIGHT") {
-            if (!ParseDouble(value, &cfg.slot_height)) {
-                if (error) *error = "Invalid SLOT_HEIGHT at line " + std::to_string(line_no);
-                return {};
-            }
-        } else if (key == "SLOT_DEPTH") {
-            if (!ParseDouble(value, &cfg.slot_depth)) {
-                if (error) *error = "Invalid SLOT_DEPTH at line " + std::to_string(line_no);
-                return {};
-            }
-        } else if (key == "EXTERNAL_NETWORK_BANDWIDTH_BYTES_PER_SEC") {
-            if (!ParseUint64(value, &cfg.external_network_bandwidth_bytes_per_sec)) {
-                if (error) *error = "Invalid EXTERNAL_NETWORK_BANDWIDTH_BYTES_PER_SEC at line " + std::to_string(line_no);
-                return {};
-            }
-        } else if (key == "FIXED_ACCESS_LATENCY_US") {
-            if (!ParseUint64(value, &cfg.fixed_access_latency_us)) {
-                if (error) *error = "Invalid FIXED_ACCESS_LATENCY_US at line " + std::to_string(line_no);
-                return {};
-            }
-        } else if (key == "OPTICAL_LOAD_LATENCY_US") {
-            if (!ParseUint64(value, &cfg.optical_load_latency_us)) {
-                if (error) *error = "Invalid OPTICAL_LOAD_LATENCY_US at line " + std::to_string(line_no);
-                return {};
-            }
-        } else if (key == "OPTICAL_SEEK_LATENCY_US") {
-            if (!ParseUint64(value, &cfg.optical_seek_latency_us)) {
-                if (error) *error = "Invalid OPTICAL_SEEK_LATENCY_US at line " + std::to_string(line_no);
-                return {};
-            }
-        } else if (key == "CACHE_READ_BYTES_PER_SEC") {
-            if (!ParseUint64(value, &cfg.cache_read_bytes_per_sec)) {
-                if (error) *error = "Invalid CACHE_READ_BYTES_PER_SEC at line " + std::to_string(line_no);
-                return {};
-            }
-        } else if (key == "CACHE_WRITE_BYTES_PER_SEC") {
-            if (!ParseUint64(value, &cfg.cache_write_bytes_per_sec)) {
-                if (error) *error = "Invalid CACHE_WRITE_BYTES_PER_SEC at line " + std::to_string(line_no);
-                return {};
-            }
-        } else if (key == "DRIVE_READ_BYTES_PER_SEC") {
+        } else if (matches("OPTICAL_VOLUME_SLICE_THRESHOLD_BYTES", "SLICE_THRESHOLD_BYTES")) {
+            if (!parse_volume_setting(cfg.slice_threshold_bytes)) return invalid();
+        } else if (matches("OPTICAL_VOLUME_WORKER_THREAD_COUNT", "WORKER_THREAD_COUNT")) {
+            if (!parse_volume_setting(cfg.worker_thread_count)) return invalid();
+        } else if (matches("OPTICAL_SPACE_CAPACITY_IN_IMAGES", "CAPACITY_IN_IMAGES")) {
+            if (!ParseUint64(value, &cfg.capacity_in_images)) return invalid();
+        } else if (matches("OPTICAL_DISC_CAPACITY_BYTES", "DISC_CAPACITY_BYTES")) {
+            if (!ParseUint64(value, &cfg.disc_capacity_bytes)) return invalid();
+        } else if (matches("OPTICAL_DISC_STANDARD_IMAGE_COUNT", "STANDARD_IMAGES_PER_DISC")) {
+            if (!ParseUint32(value, &cfg.standard_images_per_disc)) return invalid();
+        } else if (matches("OPTICAL_DISC_BLOCK_SIZE_BYTES", "DISC_BLOCK_SIZE_BYTES")) {
+            if (!ParseUint64(value, &cfg.disc_block_size_bytes)) return invalid();
+        } else if (matches("OPTICAL_LIBRARY_TOTAL_DISC_COUNT", "TOTAL_DISC_COUNT")) {
+            if (!ParseUint64(value, &cfg.total_disc_count)) return invalid();
+        } else if (matches("OPTICAL_LIBRARY_SLOT_COUNT", "SLOT_COUNT")) {
+            if (!ParseUint64(value, &cfg.slot_count)) return invalid();
+        } else if (matches("OPTICAL_LIBRARY_DRIVE_COUNT", "DRIVE_COUNT")) {
+            if (!ParseUint32(value, &cfg.drive_count)) return invalid();
+        } else if (matches("OPTICAL_LIBRARY_ARM_COUNT", "ARM_COUNT")) {
+            if (!ParseUint32(value, &cfg.arm_count)) return invalid();
+        } else if (matches("OPTICAL_LIBRARY_BURN_IMAGE_SIZE_BYTES", "BURN_IMAGE_SIZE_BYTES")) {
+            if (!ParseUint64(value, &cfg.burn_image_size_bytes)) return invalid();
+        } else if (matches("OPTICAL_LIBRARY_BURN_BANDWIDTH_MBPS", "BURN_BANDWIDTH_MBPS")) {
+            if (!ParseDouble(value, &cfg.burn_bandwidth_mbps)) return invalid();
+        } else if (matches("OPTICAL_LIBRARY_BURN_FIXED_SECONDS", "BURN_FIXED_SECONDS")) {
+            if (!ParseDouble(value, &cfg.burn_fixed_seconds)) return invalid();
+        } else if (matches("OPTICAL_LIBRARY_READ_BANDWIDTH_MBPS", "READ_BANDWIDTH_MBPS")) {
+            if (!ParseDouble(value, &cfg.read_bandwidth_mbps)) return invalid();
+        } else if (matches("OPTICAL_LIBRARY_READ_FIXED_SECONDS", "READ_FIXED_SECONDS")) {
+            if (!ParseDouble(value, &cfg.read_fixed_seconds)) return invalid();
+        } else if (matches("OPTICAL_LIBRARY_DRIVE_LOAD_SECONDS", "DRIVE_LOAD_SECONDS")) {
+            if (!ParseDouble(value, &cfg.drive_load_seconds)) return invalid();
+        } else if (matches("OPTICAL_LIBRARY_DRIVE_EJECT_SECONDS", "DRIVE_EJECT_SECONDS")) {
+            if (!ParseDouble(value, &cfg.drive_eject_seconds)) return invalid();
+        } else if (matches("OPTICAL_LIBRARY_GRASP_SECONDS", "GRASP_SECONDS")) {
+            if (!ParseDouble(value, &cfg.grasp_seconds)) return invalid();
+        } else if (matches("OPTICAL_LIBRARY_ARM_SPEED_X", "ARM_SPEED_X")) {
+            if (!ParseDouble(value, &cfg.arm_speed_x)) return invalid();
+        } else if (matches("OPTICAL_LIBRARY_ARM_SPEED_Y", "ARM_SPEED_Y")) {
+            if (!ParseDouble(value, &cfg.arm_speed_y)) return invalid();
+        } else if (matches("OPTICAL_LIBRARY_ARM_SPEED_Z", "ARM_SPEED_Z")) {
+            if (!ParseDouble(value, &cfg.arm_speed_z)) return invalid();
+        } else if (matches("OPTICAL_LIBRARY_RACK_ROWS", "RACK_ROWS")) {
+            if (!ParseDouble(value, &cfg.rack_rows)) return invalid();
+        } else if (matches("OPTICAL_LIBRARY_RACK_COLS", "RACK_COLS")) {
+            if (!ParseDouble(value, &cfg.rack_cols)) return invalid();
+        } else if (matches("OPTICAL_LIBRARY_RACK_DEPTH", "RACK_DEPTH")) {
+            if (!ParseDouble(value, &cfg.rack_depth)) return invalid();
+        } else if (matches("OPTICAL_LIBRARY_SLOT_WIDTH", "SLOT_WIDTH")) {
+            if (!ParseDouble(value, &cfg.slot_width)) return invalid();
+        } else if (matches("OPTICAL_LIBRARY_SLOT_HEIGHT", "SLOT_HEIGHT")) {
+            if (!ParseDouble(value, &cfg.slot_height)) return invalid();
+        } else if (matches("OPTICAL_LIBRARY_SLOT_DEPTH", "SLOT_DEPTH")) {
+            if (!ParseDouble(value, &cfg.slot_depth)) return invalid();
+        } else if (matches("OPTICAL_PROFILE_EXTERNAL_NETWORK_BANDWIDTH_BYTES_PER_SEC",
+                           "EXTERNAL_NETWORK_BANDWIDTH_BYTES_PER_SEC")) {
+            if (!ParseUint64(value, &cfg.external_network_bandwidth_bytes_per_sec)) return invalid();
+        } else if (matches("OPTICAL_PROFILE_FIXED_ACCESS_LATENCY_US", "FIXED_ACCESS_LATENCY_US")) {
+            if (!ParseUint64(value, &cfg.fixed_access_latency_us)) return invalid();
+        } else if (matches("OPTICAL_PROFILE_LOAD_LATENCY_US", "OPTICAL_LOAD_LATENCY_US")) {
+            if (!ParseUint64(value, &cfg.optical_load_latency_us)) return invalid();
+        } else if (matches("OPTICAL_PROFILE_SEEK_LATENCY_US", "OPTICAL_SEEK_LATENCY_US")) {
+            if (!ParseUint64(value, &cfg.optical_seek_latency_us)) return invalid();
+        } else if (matches("OPTICAL_PROFILE_CACHE_READ_BYTES_PER_SEC", "CACHE_READ_BYTES_PER_SEC")) {
+            if (!ParseUint64(value, &cfg.cache_read_bytes_per_sec)) return invalid();
+        } else if (matches("OPTICAL_PROFILE_CACHE_WRITE_BYTES_PER_SEC", "CACHE_WRITE_BYTES_PER_SEC")) {
+            if (!ParseUint64(value, &cfg.cache_write_bytes_per_sec)) return invalid();
+        } else if (matches("OPTICAL_PROFILE_DRIVE_READ_BYTES_PER_SEC", "DRIVE_READ_BYTES_PER_SEC")) {
             drive_read_configured = true;
-            if (!ParseUint64(value, &cfg.drive_read_bytes_per_sec)) {
-                if (error) *error = "Invalid DRIVE_READ_BYTES_PER_SEC at line " + std::to_string(line_no);
-                return {};
-            }
-        } else if (key == "DRIVE_WRITE_BYTES_PER_SEC") {
+            if (!ParseUint64(value, &cfg.drive_read_bytes_per_sec)) return invalid();
+        } else if (matches("OPTICAL_PROFILE_DRIVE_WRITE_BYTES_PER_SEC", "DRIVE_WRITE_BYTES_PER_SEC")) {
             drive_write_configured = true;
-            if (!ParseUint64(value, &cfg.drive_write_bytes_per_sec)) {
-                if (error) *error = "Invalid DRIVE_WRITE_BYTES_PER_SEC at line " + std::to_string(line_no);
-                return {};
-            }
-        } else if (key == "POWER_PEAK_MILLIWATTS") {
-            if (!ParseUint64(value, &cfg.power_peak_milliwatts)) {
-                if (error) *error = "Invalid POWER_PEAK_MILLIWATTS at line " + std::to_string(line_no);
-                return {};
-            }
-        } else if (key == "POWER_MEDIUM_MILLIWATTS") {
-            if (!ParseUint64(value, &cfg.power_medium_milliwatts)) {
-                if (error) *error = "Invalid POWER_MEDIUM_MILLIWATTS at line " + std::to_string(line_no);
-                return {};
-            }
-        } else if (key == "POWER_STANDBY_MILLIWATTS") {
-            if (!ParseUint64(value, &cfg.power_standby_milliwatts)) {
-                if (error) *error = "Invalid POWER_STANDBY_MILLIWATTS at line " + std::to_string(line_no);
-                return {};
-            }
-        } else if (key == "POWER_OFF_MILLIWATTS") {
-            if (!ParseUint64(value, &cfg.power_off_milliwatts)) {
-                if (error) *error = "Invalid POWER_OFF_MILLIWATTS at line " + std::to_string(line_no);
-                return {};
-            }
-        } else if (key == "RELIABILITY_MEAN_LIFETIME_MS") {
-            if (!ParseUint64(value, &cfg.reliability_mean_lifetime_ms)) {
-                if (error) *error = "Invalid RELIABILITY_MEAN_LIFETIME_MS at line " + std::to_string(line_no);
-                return {};
-            }
-        } else if (key == "RELIABILITY_LIFETIME_STDDEV_MS") {
-            if (!ParseUint64(value, &cfg.reliability_lifetime_stddev_ms)) {
-                if (error) *error = "Invalid RELIABILITY_LIFETIME_STDDEV_MS at line " + std::to_string(line_no);
-                return {};
-            }
-        } else if (key == "RELIABILITY_MINIMUM_LIFETIME_MS") {
-            if (!ParseUint64(value, &cfg.reliability_minimum_lifetime_ms)) {
-                if (error) *error = "Invalid RELIABILITY_MINIMUM_LIFETIME_MS at line " + std::to_string(line_no);
-                return {};
-            }
-        } else if (key == "TECHNOLOGY_GENERATION") {
-            if (!ParseUint32(value, &cfg.technology_generation)) {
-                if (error) *error = "Invalid TECHNOLOGY_GENERATION at line " + std::to_string(line_no);
-                return {};
-            }
-        } else if (key == "INSTANCE_GENERATION") {
-            if (!ParseUint64(value, &cfg.instance_generation)) {
-                if (error) *error = "Invalid INSTANCE_GENERATION at line " + std::to_string(line_no);
-                return {};
-            }
+            if (!ParseUint64(value, &cfg.drive_write_bytes_per_sec)) return invalid();
+        } else if (matches("OPTICAL_PROFILE_POWER_PEAK_MILLIWATTS", "POWER_PEAK_MILLIWATTS")) {
+            if (!ParseUint64(value, &cfg.power_peak_milliwatts)) return invalid();
+        } else if (matches("OPTICAL_PROFILE_POWER_MEDIUM_MILLIWATTS", "POWER_MEDIUM_MILLIWATTS")) {
+            if (!ParseUint64(value, &cfg.power_medium_milliwatts)) return invalid();
+        } else if (matches("OPTICAL_PROFILE_POWER_STANDBY_MILLIWATTS", "POWER_STANDBY_MILLIWATTS")) {
+            if (!ParseUint64(value, &cfg.power_standby_milliwatts)) return invalid();
+        } else if (matches("OPTICAL_PROFILE_POWER_OFF_MILLIWATTS", "POWER_OFF_MILLIWATTS")) {
+            if (!ParseUint64(value, &cfg.power_off_milliwatts)) return invalid();
+        } else if (matches("OPTICAL_PROFILE_RELIABILITY_MEAN_LIFETIME_MS", "RELIABILITY_MEAN_LIFETIME_MS")) {
+            if (!ParseUint64(value, &cfg.reliability_mean_lifetime_ms)) return invalid();
+        } else if (matches("OPTICAL_PROFILE_RELIABILITY_LIFETIME_STDDEV_MS", "RELIABILITY_LIFETIME_STDDEV_MS")) {
+            if (!ParseUint64(value, &cfg.reliability_lifetime_stddev_ms)) return invalid();
+        } else if (matches("OPTICAL_PROFILE_RELIABILITY_MINIMUM_LIFETIME_MS", "RELIABILITY_MINIMUM_LIFETIME_MS")) {
+            if (!ParseUint64(value, &cfg.reliability_minimum_lifetime_ms)) return invalid();
+        } else if (matches("OPTICAL_PROFILE_TECHNOLOGY_GENERATION", "TECHNOLOGY_GENERATION")) {
+            if (!ParseUint32(value, &cfg.technology_generation)) return invalid();
+        } else if (matches("OPTICAL_PROFILE_INSTANCE_GENERATION", "INSTANCE_GENERATION")) {
+            if (!ParseUint64(value, &cfg.instance_generation)) return invalid();
         }
     }
 
@@ -443,8 +288,8 @@ OpticalNodeConfig OpticalNodeConfig::LoadFromFile(const std::string& path, std::
     if (cfg.volume_size_bytes == 0) {
         cfg.volume_size_bytes = 10ull * 1024 * 1024 * 1024;
     }
-    if (cfg.size_threshold <= 0.0 || cfg.size_threshold > 1.0) {
-        cfg.size_threshold = 0.9;
+    if (cfg.pack_factor == 0) {
+        cfg.pack_factor = 3;
     }
     if (cfg.capacity_in_images == 0) {
         cfg.capacity_in_images = 1000;
@@ -461,7 +306,10 @@ OpticalNodeConfig OpticalNodeConfig::LoadFromFile(const std::string& path, std::
     if (cfg.total_disc_count == 0) {
         // 现有 cd_manager_sim 不支持零盘，不能把请求的零盘伪报成 1000 片。
         // 这里只校验上报配置，不修改内部装盘/迁出算法。
-        if (error) *error = "TOTAL_DISC_COUNT=0 is unsupported by cd_manager_sim; cannot claim an observed empty physical library";
+        if (error) {
+            *error = "OPTICAL_LIBRARY_TOTAL_DISC_COUNT=0 is unsupported by cd_manager_sim; "
+                     "cannot claim an observed empty physical library";
+        }
         return {};
     }
     // 槽位数须 >= 光盘数量，否则 local_disc_count > total_slots 会被服务端校验拒绝。
@@ -556,12 +404,12 @@ OpticalNodeConfig OpticalNodeConfig::LoadFromFile(const std::string& path, std::
     };
     if ((!drive_read_configured || cfg.drive_read_bytes_per_sec == 0) &&
         !rate(cfg.read_bandwidth_mbps, &cfg.drive_read_bytes_per_sec)) {
-        if (error) *error = "READ_BANDWIDTH_MBPS cannot be represented in reported bytes/sec";
+        if (error) *error = "OPTICAL_LIBRARY_READ_BANDWIDTH_MBPS cannot be represented in reported bytes/sec";
         return {};
     }
     if ((!drive_write_configured || cfg.drive_write_bytes_per_sec == 0) &&
         !rate(cfg.burn_bandwidth_mbps, &cfg.drive_write_bytes_per_sec)) {
-        if (error) *error = "BURN_BANDWIDTH_MBPS cannot be represented in reported bytes/sec";
+        if (error) *error = "OPTICAL_LIBRARY_BURN_BANDWIDTH_MBPS cannot be represented in reported bytes/sec";
         return {};
     }
     return cfg;

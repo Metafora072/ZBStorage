@@ -56,8 +56,8 @@ CTest 总超时为 900 秒。设备使用原有装盘、刻录、读取时延，
 3. 启动正式光盘节点，Scheduler 地址指向模拟服务。
 4. 模拟服务调用 `SendArchiveMetadata`。节点通过 `GetClusterView` 查询源节点，
    再通过 `ResolveFileRead`、`ReadObject` 拉取原始数据。
-5. 节点按正常流程生成三卷镜像。配置为 10 MiB 卷、0.9 打包阈值、12 MiB 光盘，
-   每盘容纳一卷；第三卷触发第二盘封印。`MAX_WRITE_IMAGES=3`，`CAPACITY_IN_IMAGES=5`。
+5. 节点按正常流程生成三卷镜像。配置为 10 MiB 卷、12 MiB 光盘，
+   每盘容纳一卷；第三卷触发第二盘封印。`OPTICAL_ARCHIVE_MAX_WRITE_IMAGES=3`，`OPTICAL_SPACE_CAPACITY_IN_IMAGES=5`。
 6. 等待两张光盘完成刻录，按实际报告向模拟 MDS 发布前两卷中的四个文件。
    第三卷是封盘触发数据，留在节点待封盘集合中，不对客户端发布。
 7. 启动正式 FUSE 客户端，`--mds` 和 `--scheduler` 均指向模拟服务，
@@ -120,7 +120,7 @@ stdout 首行输出 `READY <监听地址>`，stdin 接受：
 | `QUIT` | 正常停止模拟服务 |
 
 stdin/stdout 是外部测试程序之间的控制通道，不属于客户端或光盘节点协议。
-手动运行时，节点 `SCHEDULER_ADDR`、客户端 `--mds/--scheduler` 指向模拟服务监听地址；
+手动运行时，节点 `OPTICAL_NODE_SCHEDULER_ADDRESS`、客户端 `--mds/--scheduler` 指向模拟服务监听地址；
 正式节点端口应与第二个参数一致。客户端其他参数和配置可参考自动测试生成的 `optical.conf` 及脚本。
 
 ## 结果与排障

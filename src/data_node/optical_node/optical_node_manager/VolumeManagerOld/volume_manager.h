@@ -22,10 +22,8 @@ public:
     /**
      * @brief 构造函数
      * @param volume_size 卷镜像大小限制（字节），默认1GB
-     * @param size_threshold 触发镜像封装的大小阈值（百分比0.0-1.0），默认0.9（90%）
      */
-    explicit VolumeManager(uint64_t volume_size = 1024 * 1024 * 1024,
-                           double size_threshold = 0.9);
+    explicit VolumeManager(uint64_t volume_size = 1024 * 1024 * 1024);
 
     /**
      * @brief 析构函数
@@ -115,7 +113,6 @@ public:
     std::vector<FileMetadata> pending_files_;        // 待封装文件集
     uint64_t pending_size_;                          // 待封装文件总大小
     uint64_t volume_size_;                          // 卷镜像大小限制
-    double size_threshold_;                         // 触发镜像封装的大小阈值（百分比）
 
     /**
      * @brief 初始化 temp_dir_ / image_dir_ / read_cache_dir_ 三个目录

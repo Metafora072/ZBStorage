@@ -95,7 +95,7 @@ def generate_corpus(root, demo_text=False):
     expected = root / 'expected'
     expected.mkdir()
     # First image: empty + small + large; second image: another; third: seal trigger.
-    # Each ~9.25 MiB incompressible large file crosses the 10 MiB * 0.9 pack threshold.
+    # A 10 MiB volume fits only one of the ~9.25 MiB incompressible files.
     # A 12 MiB disc holds one image, so the third image seals the second disc.
     greeting = (b'Hello from the optical node!\n'
                 b'This file was archived, prepared asynchronously, and read through FUSE.\n')
@@ -116,13 +116,12 @@ def generate_corpus(root, demo_text=False):
             pending, group = 0, []
         pending += compressed
         group.append(inode)
-        if pending >= 9 * MIB:
-            groups.append(group)
-            pending, group = 0, []
         files[inode] = {'name': name, 'size': size, 'sha256': hashlib.sha256(data).hexdigest(),
                         'source': str(source)}
         rows.append(f'{inode}\t{size}\t/{name}\t{source}')
-    require(not group and groups == [[1000, 1001, 1002], [1003], [1004]], 'unexpected compression/pack plan')
+    if group:
+        groups.append(group)
+    require(groups == [[1000, 1001, 1002], [1003], [1004]], 'unexpected compression/pack plan')
     manifest = root / 'corpus.tsv'
     manifest.write_text('\n'.join(rows) + '\n')
     (root / 'corpus.json').write_text(json.dumps(files, indent=2) + '\n')
@@ -163,13 +162,23 @@ def run(args, root, result, on_ready=None):
             env = Environment(args.environment, corpus, optical_address, env_log)
             config = root / 'optical.conf'
             config.write_text('\n'.join([
-                'NODE_ID=optical-test', f'NODE_ADDRESS={optical_address}',
-                'NODE_ROLE=PRIMARY', 'GROUP_ID=optical-test', 'REPLICATION_ENABLED=false',
-                f'SCHEDULER_ADDR={env.address}', f'ARCHIVE_ROOT={archive}',
-                f'VOLUME_SIZE_BYTES={10 * MIB}', 'SIZE_THRESHOLD=0.9',
-                f'DISC_CAPACITY_BYTES={12 * MIB}', 'STANDARD_IMAGES_PER_DISC=1',
-                'DISC_BLOCK_SIZE_BYTES=2048', 'CAPACITY_IN_IMAGES=5',
-                'MAX_WRITE_IMAGES=3', 'AVAILABLE_ID_COUNT=5', 'HEARTBEAT_INTERVAL_MS=1000', '']))
+                'OPTICAL_NODE_ID=optical-test',
+                f'OPTICAL_NODE_ADDRESS={optical_address}',
+                'OPTICAL_NODE_ROLE=PRIMARY',
+                'OPTICAL_NODE_GROUP_ID=optical-test',
+                f'OPTICAL_NODE_SCHEDULER_ADDRESS={env.address}',
+                'OPTICAL_NODE_HEARTBEAT_INTERVAL_MS=1000',
+                'OPTICAL_REPLICATION_ENABLED=false',
+                f'OPTICAL_ARCHIVE_ROOT={archive}',
+                'OPTICAL_ARCHIVE_MAX_WRITE_IMAGES=3',
+                'OPTICAL_ARCHIVE_AVAILABLE_ID_COUNT=5',
+                f'OPTICAL_VOLUME_SIZE_BYTES={10 * MIB}',
+                'OPTICAL_SPACE_CAPACITY_IN_IMAGES=5',
+                f'OPTICAL_DISC_CAPACITY_BYTES={12 * MIB}',
+                'OPTICAL_DISC_STANDARD_IMAGE_COUNT=1',
+                'OPTICAL_DISC_BLOCK_SIZE_BYTES=2048',
+                '',
+            ]))
             node = subprocess.Popen([str(args.optical), f'--config={config}', f'--port={port}'],
                                     stdout=node_log, stderr=subprocess.STDOUT, start_new_session=True)
 

@@ -404,10 +404,14 @@ void CheckBundleDelivery() {
             return ErrorCode::SUCCESS;
         }
     } receiver;
-    VolumeManager vm(MiB, 1);
+    VolumeManagerOptions options;
+    options.volume_size = MiB;
+    options.pack_factor = 1;
+    options.max_raw_cache_bytes = 0;
+    options.worker_thread_count = 1;
+    VolumeManager vm(options);
     ConfigureDirectories(vm);
     vm.SetPackReporter(&receiver);
-    vm.SetMaxCacheSize(0);
     Require(vm.HighWater() == MiB, "reserved an extra volume");
     std::ofstream("input/bundle") << "hardlink";
     Check(vm.AddFileToCollect("bundle", 90), "collect bundle");
@@ -448,9 +452,13 @@ void CheckBundleDelivery() {
 }
 
 void CheckCache() {
-    VolumeManager vm(32 * MiB);
+    VolumeManagerOptions options;
+    options.volume_size = 32 * MiB;
+    options.pack_factor = 5;
+    options.max_raw_cache_bytes = 2 * MiB;
+    VolumeManager vm(options);
+    Require(vm.HighWater() == 160 * MiB, "configured temporary budget mismatch");
     ConfigureDirectories(vm);
-    vm.SetMaxCacheSize(2 * MiB);
     std::ofstream("input/block", std::ios::binary) << std::string(MiB, 'a');
     std::ofstream("input/byte", std::ios::binary) << 'b';
     Check(vm.AddFilesToCollect({"block", "block"}, {1, 2}), "exact fit");
@@ -721,10 +729,11 @@ void CheckLegacyFrame() {
 
 // 小样本独立覆盖乱序多帧、跨片读取、重复读取、损坏及目录生命周期。
 void CheckSlices() {
-    SliceOptions options;
-    options.threshold_bytes = MiB;
-    options.slice_bytes = MiB;
-    VolumeManager vm(8 * MiB, 3, options);
+    VolumeManagerOptions options;
+    options.volume_size = 8 * MiB;
+    options.slices.threshold_bytes = 2 * MiB;
+    options.slices.slice_bytes = MiB;
+    VolumeManager vm(options);
     Check(vm.SetInputFileDir("input/"), "set slice input");
     Check(vm.SetTempDir("tmp/"), "set slice staging");
     const std::string name = "sample file";

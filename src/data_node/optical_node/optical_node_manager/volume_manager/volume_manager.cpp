@@ -126,13 +126,17 @@ std::optional<uint64_t> VolumeManager::RemoveOrMeasure(const std::string& path, 
 
 VolumeManager::VolumeManager(uint64_t volume_size, uint64_t pack_factor, SliceOptions slices,
                              uint64_t processing_bytes)
+    : VolumeManager(VolumeManagerOptions{volume_size, pack_factor, slices, processing_bytes}) {}
+
+VolumeManager::VolumeManager(const VolumeManagerOptions& options)
     : raw_cache_size_(0)
-    , volume_size_(volume_size)
-    , pack_factor_(pack_factor == 0 ? 3 : pack_factor)
-    , slices_(slices)
-    , processing_limit_(processing_bytes ? processing_bytes : ProcessingCost(256ULL << 20))
-    , max_raw_cache_size_(256 * 1024 * 1024)
-    , cache_enabled_(true) {
+    , volume_size_(options.volume_size)
+    , pack_factor_(options.pack_factor == 0 ? 3 : options.pack_factor)
+    , slices_(options.slices)
+    , processing_limit_(options.processing_bytes ? options.processing_bytes : ProcessingCost(256ULL << 20))
+    , thread_pool_(options.worker_thread_count)
+    , max_raw_cache_size_(options.max_raw_cache_bytes)
+    , cache_enabled_(options.max_raw_cache_bytes != 0) {
 
     temp_budget_ = volume_size_ > UINT64_MAX / pack_factor_ ? UINT64_MAX : volume_size_ * pack_factor_;
 

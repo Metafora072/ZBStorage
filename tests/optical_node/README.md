@@ -23,22 +23,21 @@ ctest 只注册 **一个综合用例**（`optical_node`）：一次运行覆盖�
 
 ## 二、测试规模（固定参数）
 
-| 参数 | 值 |
+| 参数（节点配置项使用对应的配置键） | 值 |
 | --- | --- |
-| `volume_size_bytes` | 10 MiB（10485760） |
-| `size_threshold` | 0.9（打包触发线 9437184 字节） |
-| `disc_capacity_bytes` | 100 MiB（104857600） |
-| `standard_images_per_disc` | 10（100 MiB 盘恰好容纳 10 个 ≈9.7 MiB 的镜像） |
-| `disc_block_size_bytes` | 2048 |
-| 每卷文件数 / 单文件大小 | 10 / 1 MiB（实测压缩率 0.97，10 个文件恰好越过触发线） |
+| `OPTICAL_VOLUME_SIZE_BYTES` | 10 MiB（10485760） |
+| `OPTICAL_DISC_CAPACITY_BYTES` | 100 MiB（104857600） |
+| `OPTICAL_DISC_STANDARD_IMAGE_COUNT` | 10（100 MiB 盘恰好容纳 10 个 ≈9.7 MiB 的镜像） |
+| `OPTICAL_DISC_BLOCK_SIZE_BYTES` | 2048 |
+| 每卷文件数 / 单文件大小 | 10 / 1 MiB（语料按压缩率 0.97 估算，每组约 9.7 MiB） |
 | 对象分片大小 | 256 KiB（4 片/文件，覆盖下载侧多分片重组） |
-| `available_id_count`（volume/disk 共用） | 5 |
-| `capacity_in_images` / `max_write_images` | 14 / 12（小容量档位：写链路必然触发背压，读入若干已刻录卷后必然满载触发淘汰） |
+| `OPTICAL_ARCHIVE_AVAILABLE_ID_COUNT`（volume/disk 共用） | 5 |
+| `OPTICAL_SPACE_CAPACITY_IN_IMAGES` / `OPTICAL_ARCHIVE_MAX_WRITE_IMAGES` | 14 / 12（小容量档位：写链路必然触发背压，读入若干已刻录卷后必然满载触发淘汰） |
 | 卷数 | 56（5 张完整光盘 + 尾盘） |
 | inode 起始号 | 1000（56 卷 × 10 文件 = 1000~1559） |
 | 读会话单次读取上限（max_read_bytes） | 4 MiB |
 
-容量约束的不变式：**单盘镜像数(10) < `MAX_WRITE_IMAGES`(12) < `CAPACITY_IN_IMAGES`(14)**。
+容量约束的不变式：**单盘镜像数(10) < `OPTICAL_ARCHIVE_MAX_WRITE_IMAGES`(12) < `OPTICAL_SPACE_CAPACITY_IN_IMAGES`(14)**。
 下限侧违反会让节点永远攒不满一张盘（不封印 → 不释放 → 下载活锁）；上限侧违反会让背压来不及生效、
 先撞上 `VOLUME_FULL_NO_READABLE`。`A0` 会断言这条不变式。
 
@@ -128,7 +127,7 @@ python3 tests/optical_node/prepare_archive_corpus.py \
 python3 tests/optical_node/prepare_archive_corpus.py --selftest
 ```
 
-语料参数必须与 C++ 侧固定常量一致（卷 10 MiB、阈值 0.9、每卷 10 个 1 MiB 文件），
+语料参数必须与 C++ 侧固定常量一致（卷 10 MiB、每卷 10 个 1 MiB 文件），
 `check_plan` 会在计划为 `volumes × files_per_volume` 之外的形态时直接报「参数已漂移」退出。
 
 ## 五、产物与结果查看
@@ -191,20 +190,20 @@ python3 tests/optical_node/prepare_archive_corpus.py --selftest
 | `A7` | 光盘封印与刻录（跨卷汇总） | 镜像按容量积攒，装不下下一个时才把当前集合封印成一张光盘（提交 `DISC_BURN`，刻录完成后物化 vdisc 并逐个释放 `image/` 中的写镜像、上报）；未装满的尾盘继续留在 pending | 写阶段 `image/` 峰值 < 容量（背压生效、未触发 `VOLUME_FULL`）、每盘 `count` == `image_ids` 数量、**`node_discs_meta` 追加块数 == 汇报盘数**、**`meta/` 无残留 `disc_<id>_meta`**、vdisc 存在且 ≤ 盘容量、`disc_sim` vdisc 数 == 已刻录盘数、已刻录镜像恰为打包顺序的前缀、尾盘镜像仍在 `image/` |
 | `A8` | 正常关机落盘与重启恢复（在途准备任务继续推进） | `Shutdown()` 把运行期内存态落到 `log/runtime_state_snapshot`；同 root 重启后读回并让关机前未完成的准备任务继续推进到可读——节点重启不丢在途工作（通知会话 / 读会话表为进程内易失态，不落盘） | 关机快照生成且非空、状态切 `STOPPED`；重启后 `RUNNING` 且原因含 `runtime state restored`、快照被消费为 `.loaded`、`image/` 与 `disc_sim/` 前后完全一致、`node_discs_meta` 块数与字节数不变、`meta/` 无残留 `disc_<id>_meta`；**在途任务用原 `task_id` 经 `AcquireReadSession` 轮询到 `OPTICAL_OK` 后仍能读回完整数据**（字节与语料一致），且不补发 `ReadReady` |
 | `B1` | 批次形态覆盖（下发切分不改变卷分组） | 批次边界（单文件小批次 / 跨卷边界批次 / 大小混合批次）不应改变卷分组、不应遗漏或重复文件；顺带覆盖「多个 MDS 批次累计成一轮下载」（一轮配额 = 卷镜像容量） | 四种形态均出现、单文件批次 ≥10、跨卷边界批次 ≥2、第 1 卷由 10 个单文件批次累计而成、汇报数 == 卷数、全部 inode 无遗漏无重复 |
-| `B2` | 背压触发与恢复 | 写镜像数达 `MAX_WRITE_IMAGES` 时暂停下载、不把 `image/` 堆到硬上限；刻录完成释放写镜像后应唤醒被阻塞的下载线程（不能睡死） | 采样到 `throttled=true`、写镜像数确实堆到上限、过冲 ≤1 个镜像、触发原因覆盖「写镜像达上限」、随后采样到 `throttled=false`（写镜像占用回落） |
+| `B2` | 背压触发与恢复 | 写镜像数达 `OPTICAL_ARCHIVE_MAX_WRITE_IMAGES` 时暂停下载、不把 `image/` 堆到硬上限；刻录完成释放写镜像后应唤醒被阻塞的下载线程（不能睡死） | 采样到 `throttled=true`、写镜像数确实堆到上限、过冲 ≤1 个镜像、触发原因覆盖「写镜像达上限」、随后采样到 `throttled=false`（写镜像占用回落） |
 
 ### 节点上报测试点（`C1`，并入综合用例）
 
 节点上报（启动期注册、运行期心跳与光盘库状态）由 `optical_node_server.cpp` 的启动逻辑触发，进程内的综合
 场景（直接构造 `OpticalStorageServiceImpl`、不走 `main()`）触发不到。因此把该测试点并入综合用例：在用例
-末尾**`fork/exec` 启动真 `optical_node_server` 子进程**（生成临时配置把 `SCHEDULER_ADDR` 指向本用例既有的
+末尾**`fork/exec` 启动真 `optical_node_server` 子进程**（生成临时配置把 `OPTICAL_NODE_SCHEDULER_ADDRESS` 指向本用例既有的
 假 scheduler、`--port=0` 由内核分配端口），轮询假 scheduler 的调用计数并对捕获的 brpc 请求逐字段断言，
 结束后对子进程发 `SIGINT` 验证优雅退出（brpc 默认只对 SIGINT 注册优雅退出处理；SIGTERM 需
 `--graceful_quit_on_sigterm=true`）。子进程配置与 stdout/stderr 落盘到 `<work>/reporting/`（成功默认随 `corpus/`、`archive/` 一并清理）。
 
 | 编号 | 测试点 | 测试目标 | 主要断言 |
 | --- | --- | --- | --- |
-| `C1` | 调度器上报链路（注册 / 心跳+设备清单 / 光盘库状态） | 光盘节点启动后应完成一次性注册并周期上报心跳（含设备清单）与光盘库状态；无数据面 I/O 时不应上报指标 | 注册恰好 1 次、`kind=OPTICAL_LIBRARY`/`execution_mode=PHYSICAL`/不参与放置/`activate_immediately=false`、3 个设备组容量与数量一致、功率四级非递增且峰值 >0、光盘延迟 >0；心跳 `node_type=NODE_OPTICAL`、就绪标志为真、含 1 个 `hdd-cache`(容量=容量上限×卷大小) + 1 个 `disc`(容量=盘容量×盘数) + `DRIVE_COUNT` 个 `optical-drive`；库状态 `observed=true`、`local_disc_count=TOTAL_DISC_COUNT`、`total_slots=SLOT_COUNT`、空库 `blank=local` 且 `recorded=recording=defective=0`、分类守恒、`staging_capacity_bytes=容量上限×卷大小`；`ReportNodeMetrics` 调用次数为 0；`SIGINT` 后子进程 `exit=0` |
+| `C1` | 调度器上报链路（注册 / 心跳+设备清单 / 光盘库状态） | 光盘节点启动后应完成一次性注册并周期上报心跳（含设备清单）与光盘库状态；无数据面 I/O 时不应上报指标 | 注册恰好 1 次、`kind=OPTICAL_LIBRARY`/`execution_mode=PHYSICAL`/不参与放置/`activate_immediately=false`、3 个设备组容量与数量一致、功率四级非递增且峰值 >0、光盘延迟 >0；心跳 `node_type=NODE_OPTICAL`、就绪标志为真、含 1 个 `hdd-cache`(容量=容量上限×卷大小) + 1 个 `disc`(容量=盘容量×盘数) + `OPTICAL_LIBRARY_DRIVE_COUNT` 个 `optical-drive`；库状态 `observed=true`、`local_disc_count=OPTICAL_LIBRARY_TOTAL_DISC_COUNT`、`total_slots=OPTICAL_LIBRARY_SLOT_COUNT`、空库 `blank=local` 且 `recorded=recording=defective=0`、分类守恒、`staging_capacity_bytes=容量上限×卷大小`；`ReportNodeMetrics` 调用次数为 0；`SIGINT` 后子进程 `exit=0` |
 
 子进程二进制路径由 ctest 经驱动脚本自动传入（`--server-bin`）；手工直跑二进制时若不传该参数，则打印
 `[SKIP] C1` 并跳过该测试点（其余测试点不受影响）。断言只依赖假 scheduler 捕获的 brpc 请求与子进程退出码，
@@ -319,7 +318,7 @@ python3 tests/optical_node/prepare_archive_corpus.py --selftest
 
 ```text
 [CASE] C1  调度器上报链路（注册 / 心跳+设备清单 / 光盘库状态）
-  [STEP] 写临时配置（SCHEDULER_ADDR=127.0.0.1:37931）并启动真 server 子进程（--server-bin=.../optical_node_server）
+  [STEP] 写临时配置（OPTICAL_NODE_SCHEDULER_ADDRESS=127.0.0.1:37931）并启动真 server 子进程（--server-bin=.../optical_node_server）
     [PASS] RegisterManagedNode 到达假 scheduler —— 已在 20ms 内满足
     [PASS] ReportHeartbeat 到达假 scheduler —— 已在 0ms 内满足
     [PASS] ReportOpticalLibraryStatus 到达假 scheduler —— 已在 0ms 内满足
@@ -327,8 +326,8 @@ python3 tests/optical_node/prepare_archive_corpus.py --selftest
     [PASS] 注册 kind=MANAGED_KIND_OPTICAL_LIBRARY
     [PASS] 注册携带 3 个设备组（hdd-cache / disc / optical-drive）（actual=3 expected=3）
     [PASS] 心跳身份正确（node_id / node_type=NODE_OPTICAL）
-    [PASS] 心跳含 DRIVE_COUNT 个 optical-drive 设备条目（actual=20 expected=20）
-    [PASS] 库状态 local_disc_count = TOTAL_DISC_COUNT（actual=1000 expected=1000）
+    [PASS] 心跳含 OPTICAL_LIBRARY_DRIVE_COUNT 个 optical-drive 设备条目（actual=20 expected=20）
+    [PASS] 库状态 local_disc_count = OPTICAL_LIBRARY_TOTAL_DISC_COUNT（actual=1000 expected=1000）
     [PASS] 空库 blank_disc_count = local（全部空白盘）（actual=1000 expected=1000）
     [PASS] 无数据面 I/O 时不上报 ReportNodeMetrics（actual=0 expected=0）
   [STEP] 对子进程发 SIGINT，验证优雅退出

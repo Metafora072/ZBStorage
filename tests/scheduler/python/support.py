@@ -102,8 +102,9 @@ class LocalCluster:
                 self.ports[name] = reservation.getsockname()[1]
         port = self.ports[name]
         config = dict(config)
-        if "NODE_ADDRESS" in config:
-            config["NODE_ADDRESS"] = f"127.0.0.1:{port}"
+        for address_key in ("NODE_ADDRESS", "OPTICAL_NODE_ADDRESS"):
+            if address_key in config:
+                config[address_key] = f"127.0.0.1:{port}"
         path = self.output / "config" / (name + ".conf")
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("".join(f"{k}={v}\n" for k, v in config.items()))
@@ -170,10 +171,15 @@ class LocalCluster:
             if self.optical:
                 (self.output / "optical").mkdir(parents=True, exist_ok=True)
                 self.optical_address = self.start("optical", "optical_node_server", {
-                    "NODE_ID": "t03-optical", "NODE_ADDRESS": "", "SCHEDULER_ADDR": self.scheduler,
-                    "HEARTBEAT_INTERVAL_MS": 200, "ARCHIVE_ROOT": self.output / "optical/archive",
-                    "VOLUME_SIZE_BYTES": 10485760, "CAPACITY_IN_IMAGES": 2,
-                    "AVAILABLE_ID_COUNT": 1})
+                    "OPTICAL_NODE_ID": "t03-optical",
+                    "OPTICAL_NODE_ADDRESS": "",
+                    "OPTICAL_NODE_SCHEDULER_ADDRESS": self.scheduler,
+                    "OPTICAL_NODE_HEARTBEAT_INTERVAL_MS": 200,
+                    "OPTICAL_ARCHIVE_ROOT": self.output / "optical/archive",
+                    "OPTICAL_ARCHIVE_AVAILABLE_ID_COUNT": 1,
+                    "OPTICAL_VOLUME_SIZE_BYTES": 10485760,
+                    "OPTICAL_SPACE_CAPACITY_IN_IMAGES": 2,
+                })
             binaries = ["scheduler_server", "mds_server"]
             if not self.simulated:
                 binaries.append("real_node_server")

@@ -31,7 +31,7 @@ class OpticalNodeManager {
 public:
     // #region 1. 构造 / 析构
 
-    // volume_size / size_threshold 透传给 volume_manager；同时构建 cd_manager 调度组件。
+    // volume_options 指定单卷容量、临时盘倍率、写缓存、分片参数和工作线程数。
     // root_dir / capacity_in_images / available_id_count 为启动所需的工作目录、
     // image_dir 镜像数上限与可用 ID 池容量上限（volume_id / disk_id 两个池共用该上限）。
     // disc_capacity_bytes / standard_images_per_disc / disc_block_size_bytes 为光盘有关参数
@@ -42,8 +42,7 @@ public:
     // cd_manager_config 为光盘库/模拟参数（光驱数、机械臂数、总光盘数、刻录与读盘带宽、
     // 动作耗时、机械臂速度、货架几何等），由上层从节点配置逐项透传；InitializeDir 仅
     // 覆盖其中的 workspace_root。
-    OpticalNodeManager(uint64_t volume_size,
-                       double size_threshold,
+    OpticalNodeManager(volumemanager::VolumeManagerOptions volume_options,
                        const std::string& root_dir,
                        uint64_t capacity_in_images,
                        uint8_t available_id_count,
@@ -107,7 +106,7 @@ public:
     // 正常关机：停止后台工作线程并停掉 cd_manager，然后把运行期内存态
     // （task_map_ / 各任务队列 / ID 计数器与可用 ID 池 / 归档下载断点 /
     //  未封盘文件集 / 镜像管理表）原子写入 log/runtime_state_snapshot，
-    // 供下次 Run() 恢复关机前未完成的任务。
+    // 供下次 Run() 恢复关机前未完成的任务。快照结束后释放卷管理器。
     //
     // 幂等：已 STOPPED 或从未 Run 过时直接返回 true。
     // kStartFailed 下只收尾不落盘——此时 runtime_state_snapshot 可能仍是上次未消费的
@@ -184,9 +183,11 @@ private:
 
     // #region 3. 初始化与目录
 
-    // 规范化 root_dir_，派生七个子目录并下发到 volume_manager；
-    // 构造 cd_manager_ / space_manager_；失败回滚已建目录与路径下发。
+    // 规范化 root_dir_，创建七个子目录并初始化底层组件；失败回滚本次新建的目录。
     bool InitializeDir();
+
+    // 三个管理器全部就绪后再交给节点。image/ 由空间管理器管理。
+    bool InitializeManagers();
 
     // 倒序删除 InitializeDir 内部本次新建的目录；非空 / 无权限时静默跳过。
     void RollbackCreatedDirs(const std::vector<std::string>& created_dirs);
@@ -435,7 +436,8 @@ private:
 
 private:
 
-    volumemanager::VolumeManager volume_manager_;
+    // 状态查询在 Run 前和 Shutdown 后也需要卷容量。
+    const volumemanager::VolumeManagerOptions volume_options_;
     // 等待提交 cd_manager 的光盘库读（镜像加载）任务队列，仅承载 CD_READ。
     WR_task::WRTaskQueue* cd_read_task_queue_;
     // 等待压缩 / 缓存查询的任务队列。
@@ -464,7 +466,7 @@ private:
     // 可用 disk_id 的 FIFO 池；容量同为 available_id_count_，取用/消费语义与 volume 池一致：
     // 封印时窥视队首，元数据定稿成功后才 pop（见 SealPendingDiscAndSubmitBurn）。
     std::queue<uint64_t> available_disk_ids;
-    // 两个可用 ID 池共用的容量上限（AVAILABLE_ID_COUNT）。
+    // 两个可用 ID 池共用的容量上限（OPTICAL_ARCHIVE_AVAILABLE_ID_COUNT）。
     uint8_t available_id_count_{0};
 
     // 按 volume_id 索引的挂起读任务映射（线程安全）；
@@ -476,6 +478,9 @@ private:
 
     // 卷镜像目录的容量管理 + LRU 淘汰；InitializeDir 阶段构造。
     std::unique_ptr<space_manager::SpaceManager> space_manager_;
+
+    // 在启动节点线程前配置好 input/、temp/、read/，在线程退出后释放。
+    std::unique_ptr<volumemanager::VolumeManager> volume_manager_;
 
     // 后台工作线程：光盘库读 / 压缩 / 刻录 / 归档。
     std::thread cd_read_task_thread_;

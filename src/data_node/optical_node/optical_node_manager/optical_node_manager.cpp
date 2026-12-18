@@ -511,8 +511,7 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
 
 // #region 1. 构造 / 析构 / 状态查询
 
-    OpticalNodeManager::OpticalNodeManager(uint64_t volume_size,
-                                           double size_threshold,
+    OpticalNodeManager::OpticalNodeManager(volumemanager::VolumeManagerOptions volume_options,
                                            const std::string& root_dir,
                                            uint64_t capacity_in_images,
                                            uint8_t available_id_count,
@@ -522,7 +521,7 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
                                            uint32_t max_write_images,
                                            const std::string& scheduler_addr,
                                            cd_manager_sim::CDManagerConfig cd_manager_config)
-        : volume_manager_(volume_size, size_threshold),
+        : volume_options_(volume_options),
           cd_read_task_queue_(new WR_task::WRTaskQueue()),
           zip_task_queue_(new WR_task::WRTaskQueue()),
           archive_task_queue_(new ArchiveRequestQueue()),
@@ -543,10 +542,9 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
 
     OpticalNodeManager::~OpticalNodeManager() {
         StopBackgroundWorkers();
-
-        if (cd_manager_ != nullptr) {
-            cd_manager_.reset();
-        }
+        // 未显式 Shutdown 时也要等待卷管理器内部线程退出，再释放节点资源。
+        volume_manager_.reset();
+        cd_manager_.reset();
 
         // 清理 volume_read_index_ 残留 mapping，避免外部观察到指向已 Stop task 的引用。
         volume_read_index_.Clear();
@@ -748,6 +746,7 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
             // StartBackgroundWorkers 已写完整结构化 KV，直接转发给 SetStatus。
             SetStatus(manager_status::kStartFailed, last_failure_reason_buf_);
             StopBackgroundWorkers();
+            volume_manager_.reset();
             return false;
         }
         // 保留 LoadRuntimeState 的结果：区分「无快照的正常退化」与「有快照但加载失败」。
@@ -796,6 +795,7 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
         read_sessions_.CloseAll();
 
         const bool persisted = PersistRuntimeState();
+        volume_manager_.reset();
         SetStatus(manager_status::kStopped,
                   persisted ? "Shutdown completed, runtime state persisted"
                             : "Shutdown completed, runtime state NOT persisted (see sidecar)");
@@ -803,6 +803,10 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
     }
 
     bool OpticalNodeManager::StartBackgroundWorkers() {
+        if (!volume_manager_) {
+            last_failure_reason_buf_ = FormatFailureDetail(start_failure_phase::kStartWorkers, "volume_manager_null");
+            return false;
+        }
         if (cd_manager_ == nullptr) {
             // 防御性兜底：InitializeDir 实际未成功但 Run() 仍走到这里。
             // 收尾由 Run() 统一调 StopBackgroundWorkers() 完成。
@@ -823,7 +827,13 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
             });
 
         // cd_manager_->Start() 在所有 thread 创建之前调用；失败路径收尾由 Run() 统一 Stop。
-        cd_manager_->Start();
+        try {
+            cd_manager_->Start();
+        } catch (const std::system_error& e) {
+            last_failure_reason_buf_ = FormatFailureDetail(start_failure_phase::kStartWorkers, "cd_manager_start_failed",
+                std::string("what=") + e.what());
+            return false;
+        }
 
         if (!cd_read_task_thread_.joinable()) {
             try {
@@ -954,6 +964,10 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
             last_failure_reason_buf_ = "root_dir_empty";
             return false;
         }
+        if (root_dir_.find('\0') != std::string::npos) {
+            last_failure_reason_buf_ = "root_dir_invalid";
+            return false;
+        }
 
         // 规范化 root_dir_ 并派生七个子目录。
         if (root_dir_.back() != '/') {
@@ -984,133 +998,84 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
         created_dirs.reserve(sizeof(dirs) / sizeof(dirs[0]));
 
         for (const auto& dir : dirs) {
-            if (dir.empty()) {
+            if (::mkdir(dir.c_str(), 0755) == 0) {
+                created_dirs.push_back(dir);
                 continue;
             }
-            struct stat dir_stat{};
-            if (::stat(dir.c_str(), &dir_stat) == 0) {
-                if (S_ISDIR(dir_stat.st_mode)) {
+            const int error = errno;
+            if (error == EEXIST) {
+                struct stat dir_stat{};
+                if (::stat(dir.c_str(), &dir_stat) == 0 && S_ISDIR(dir_stat.st_mode)) {
                     continue;
                 }
-                last_failure_reason_buf_ = std::string("dir_not_directory path=")
-                    + dir + " errno=" + std::to_string(errno);
-                RollbackCreatedDirs(created_dirs);
-                return false;
-            }
-            if (::mkdir(dir.c_str(), 0755) != 0 && errno != EEXIST) {
+                last_failure_reason_buf_ = "dir_not_directory path=" + dir;
+            } else {
                 last_failure_reason_buf_ = std::string("mkdir_failed path=")
-                    + dir + " errno=" + std::to_string(errno);
-                RollbackCreatedDirs(created_dirs);
-                return false;
+                    + dir + " errno=" + std::to_string(error);
             }
-            created_dirs.push_back(dir);
-        }
-
-        // 下发子目录到 volume_manager；失败回滚路径与已建目录。
-        const std::string saved_base_path        = volume_manager_.base_path_;
-        const std::string saved_temp_dir         = volume_manager_.temp_dir_;
-        const std::string saved_image_dir        = volume_manager_.image_dir_;
-        const std::string saved_read_cache_dir   = volume_manager_.read_cache_dir_;
-
-        auto rollback_volume_manager = [&]() {
-            (void)volume_manager_.SetBasePath(saved_base_path);
-            (void)volume_manager_.SetTempDir(saved_temp_dir);
-            (void)volume_manager_.SetImageDir(saved_image_dir);
-            (void)volume_manager_.SetReadCacheDir(saved_read_cache_dir);
-        };
-
-        if (volume_manager_.SetBasePath(input_file_dir_) != volumemanager::ErrorCode::SUCCESS) {
-            last_failure_reason_buf_ = "SetBasePath_failed path=" + input_file_dir_;
-            rollback_volume_manager();
-            RollbackCreatedDirs(created_dirs);
-            return false;
-        }
-        if (volume_manager_.SetTempDir(temp_dir_) != volumemanager::ErrorCode::SUCCESS) {
-            last_failure_reason_buf_ = "SetTempDir_failed path=" + temp_dir_;
-            rollback_volume_manager();
-            RollbackCreatedDirs(created_dirs);
-            return false;
-        }
-        if (volume_manager_.SetImageDir(image_dir_) != volumemanager::ErrorCode::SUCCESS) {
-            last_failure_reason_buf_ = "SetImageDir_failed path=" + image_dir_;
-            rollback_volume_manager();
-            RollbackCreatedDirs(created_dirs);
-            return false;
-        }
-        if (volume_manager_.SetReadCacheDir(read_dir_) != volumemanager::ErrorCode::SUCCESS) {
-            last_failure_reason_buf_ = "SetReadCacheDir_failed path=" + read_dir_;
-            rollback_volume_manager();
             RollbackCreatedDirs(created_dirs);
             return false;
         }
 
-        // 每次 InitializeDir 入口强制重建 cd_manager_ / space_manager_：
-        // 旧对象（若存在）先 Stop / reset，注入本轮 disc_sim_dir_。
-        if (cd_manager_ != nullptr) {
-            cd_manager_->Stop();
-            cd_manager_.reset();
+        if (!InitializeManagers()) {
+            RollbackCreatedDirs(created_dirs);
+            return false;
         }
+        last_failure_reason_buf_.clear();
+        return true;
+    }
 
-        cd_manager_sim::CDManagerConfig config = cd_manager_config_;
-        config.workspace_root = disc_sim_dir_;
+    bool OpticalNodeManager::InitializeManagers() {
+        // 先用局部对象完成配置，任何一步失败都会在回滚目录前释放本轮资源。
+        const char* stage = "CDManager_ctor";
         try {
-            cd_manager_ = std::make_unique<cd_manager_sim::CDManager>(config);
-        } catch (const std::exception& e) {
-            last_failure_reason_buf_ = std::string("CDManager_ctor_failed what=") + e.what();
-            cd_manager_.reset();
-            rollback_volume_manager();
-            RollbackCreatedDirs(created_dirs);
-            return false;
-        } catch (...) {
-            last_failure_reason_buf_ = "CDManager_ctor_failed what=<unknown>";
-            cd_manager_.reset();
-            rollback_volume_manager();
-            RollbackCreatedDirs(created_dirs);
-            return false;
-        }
+            auto config = cd_manager_config_;
+            config.workspace_root = disc_sim_dir_;
+            auto cd_manager = std::make_unique<cd_manager_sim::CDManager>(std::move(config));
 
-        if (space_manager_ != nullptr) {
-            space_manager_.reset();
-        }
-        try {
-            space_manager_ = std::make_unique<space_manager::SpaceManager>(image_dir_);
-            const volumemanager::ErrorCode rebuild_ret =
-                space_manager_->RebuildManagementTable();
+            stage = "SpaceManager_init";
+            auto space_manager = std::make_unique<space_manager::SpaceManager>(image_dir_);
+            const auto rebuild_ret = space_manager->RebuildManagementTable();
             if (rebuild_ret != volumemanager::ErrorCode::SUCCESS) {
                 last_failure_reason_buf_ = std::string("SpaceManager_Rebuild_failed code=")
                     + std::to_string(static_cast<int>(rebuild_ret));
-                space_manager_.reset();
-                rollback_volume_manager();
-                RollbackCreatedDirs(created_dirs);
                 return false;
             }
-            const volumemanager::ErrorCode cap_ret =
-                space_manager_->SetCapacityInImages(capacity_in_images_);
+            const auto cap_ret = space_manager->SetCapacityInImages(capacity_in_images_);
             if (cap_ret != volumemanager::ErrorCode::SUCCESS) {
                 last_failure_reason_buf_ = std::string("SpaceManager_SetCapacity_failed code=")
                     + std::to_string(static_cast<int>(cap_ret))
                     + " capacity=" + std::to_string(capacity_in_images_);
-                space_manager_.reset();
-                rollback_volume_manager();
-                RollbackCreatedDirs(created_dirs);
                 return false;
             }
-        } catch (const std::exception& e) {
-            last_failure_reason_buf_ = std::string("SpaceManager_init_failed what=") + e.what();
-            space_manager_.reset();
-            rollback_volume_manager();
-            RollbackCreatedDirs(created_dirs);
-            return false;
-        } catch (...) {
-            last_failure_reason_buf_ = "SpaceManager_init_failed what=<unknown>";
-            space_manager_.reset();
-            rollback_volume_manager();
-            RollbackCreatedDirs(created_dirs);
-            return false;
-        }
 
-        last_failure_reason_buf_.clear();
-        return true;
+            stage = "VolumeManager_init";
+            auto volume_manager = std::make_unique<volumemanager::VolumeManager>(volume_options_);
+            auto check_dir = [this](const char* operation, const std::string& path,
+                                    volumemanager::ErrorCode result) {
+                if (result == volumemanager::ErrorCode::SUCCESS) {
+                    return true;
+                }
+                last_failure_reason_buf_ = std::string(operation) + "_failed path=" + path
+                    + " code=" + std::to_string(static_cast<int>(result));
+                return false;
+            };
+            if (!check_dir("SetInputFileDir", input_file_dir_, volume_manager->SetInputFileDir(input_file_dir_)) ||
+                !check_dir("SetTempDir", temp_dir_, volume_manager->SetTempDir(temp_dir_)) ||
+                !check_dir("SetReadDir", read_dir_, volume_manager->SetReadDir(read_dir_))) {
+                return false;
+            }
+
+            cd_manager_ = std::move(cd_manager);
+            space_manager_ = std::move(space_manager);
+            volume_manager_ = std::move(volume_manager);
+            return true;
+        } catch (const std::exception& e) {
+            last_failure_reason_buf_ = std::string(stage) + "_failed what=" + e.what();
+        } catch (...) {
+            last_failure_reason_buf_ = std::string(stage) + "_failed what=<unknown>";
+        }
+        return false;
     }
 
     // 倒序删除本次 InitializeDir 新建的目录；非空 / 无权限时静默跳过。
@@ -1545,9 +1510,9 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
         //    temp/*.compressed 反推，因此必须走快照而不是扫目录重建。
         {
             std::vector<uint8_t> payload;
-            AppendU64(payload, volume_manager_.pending_size_);
-            AppendU32(payload, static_cast<uint32_t>(volume_manager_.pending_files_.size()));
-            for (const volumemanager::FileMetadata& meta : volume_manager_.pending_files_) {
+            AppendU64(payload, volume_manager_->pending_size_);
+            AppendU32(payload, static_cast<uint32_t>(volume_manager_->pending_files_.size()));
+            for (const volumemanager::FileMetadata& meta : volume_manager_->pending_files_) {
                 std::vector<uint8_t> record;
                 const volumemanager::ErrorCode ret =
                     volumemanager::Serializer::SerializeFileMetadata(meta, record);
@@ -2071,8 +2036,8 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
                 last_sidecar_failure_reason_buf_ = FormatFailureDetail(
                     start_failure_phase::kLoadRuntimeState, "pending_files_truncated");
             } else {
-                volume_manager_.pending_files_ = std::move(metas);
-                volume_manager_.pending_size_ = pending_size;
+                volume_manager_->pending_files_ = std::move(metas);
+                volume_manager_->pending_size_ = pending_size;
             }
         }
 
@@ -3085,7 +3050,7 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
                 }
 
                 std::string output_path;
-                volumemanager::ErrorCode ret = volume_manager_.ReadFile(inode_id_num, output_path);
+                volumemanager::ErrorCode ret = volume_manager_->ReadFile(inode_id_num, output_path);
 
                 if (ret == volumemanager::ErrorCode::SUCCESS) {
                     TouchVolume(full_task->volume_id);
@@ -3098,7 +3063,7 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
 
                 // INODE_NOT_FOUND / VOLUME_NOT_FOUND：尝试 MountVolume。
                 if (ret == volumemanager::ErrorCode::INODE_NOT_FOUND || ret == volumemanager::ErrorCode::VOLUME_NOT_FOUND) {
-                    volumemanager::ErrorCode mount_ret = volume_manager_.MountVolume(full_task->volume_id);
+                    volumemanager::ErrorCode mount_ret = volume_manager_->MountVolume(full_task->volume_id);
                     if (mount_ret == volumemanager::ErrorCode::FILE_NOT_FOUND) {
                         // 卷尚未就绪 → 转异步等待；超限后强制 FAILED 防重试风暴。
                         if (ShouldGiveUpRetry(full_task->task_id)) {
@@ -3121,7 +3086,7 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
                         continue;
                     } else if (mount_ret == volumemanager::ErrorCode::SUCCESS) {
                         output_path.clear();
-                        ret = volume_manager_.ReadFile(inode_id_num, output_path);
+                        ret = volume_manager_->ReadFile(inode_id_num, output_path);
                         if (ret == volumemanager::ErrorCode::SUCCESS) {
                             TouchVolume(full_task->volume_id);
                             full_task->file_path = std::move(output_path);
@@ -3186,7 +3151,7 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
                         continue;
                     }
                     // UnmountVolume 对未挂载卷返回 VOLUME_NOT_FOUND，视为幂等 no-op。
-                    (void)volume_manager_.UnmountVolume(parsed_volume_id);
+                    (void)volume_manager_->UnmountVolume(parsed_volume_id);
                     volume_read_index_.AddTask(full_task->volume_id, full_task->task_id);
                     // 镜像被换出：同样委托光盘库重新加载，本 READ 任务留在 WAITING 等唤醒。
                     // 注意：必须在 Update(std::move(...)) 之前取用 disk_id / volume_id。
@@ -3229,7 +3194,7 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
                 }
 
                 const volumemanager::ErrorCode mount_ret =
-                    volume_manager_.MountVolume(full_task->volume_id);
+                    volume_manager_->MountVolume(full_task->volume_id);
                 if (mount_ret == volumemanager::ErrorCode::FILE_NOT_FOUND) {
                     // 镜像被 LRU 换出：派发 CD_READ 重新加载；本 batch 一次性 FINISH。
                     // 加载完成后 OnCDReadComplete 会再派发一批 batch 唤醒仍挂起的读任务。
@@ -3277,7 +3242,7 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
                     }
                     std::string output_path;
                     const volumemanager::ErrorCode sub_ret =
-                        volume_manager_.ReadFile(sub->inode_id_num, output_path);
+                        volume_manager_->ReadFile(sub->inode_id_num, output_path);
                     if (sub_ret == volumemanager::ErrorCode::SUCCESS) {
                         sub->file_path = std::move(output_path);
                         task_map_->Update(std::move(*sub));
@@ -3332,7 +3297,7 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
                     std::lock_guard<std::mutex> lock(pending_pack_inode_ids_mutex_);
                     pending_pack_inode_ids_.insert(inode_id_num);
                 }
-                volumemanager::ErrorCode add_ret = volume_manager_.AddFileToCollect(full_task->file_path, inode_id_num, volume_id_num);
+                volumemanager::ErrorCode add_ret = volume_manager_->AddFileToCollect(full_task->file_path, inode_id_num, volume_id_num);
                 if (add_ret != volumemanager::ErrorCode::SUCCESS) {
                     // 压缩失败：未生成 temp_*.compressed，本次 inode 不会被打包，从待打包集合移除。
                     std::lock_guard<std::mutex> lock(pending_pack_inode_ids_mutex_);
@@ -3717,7 +3682,7 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
             task.disk_id,
             task.volume_id,
             task.inode_id,
-            volume_manager_.volume_size_
+            volume_options_.volume_size
         };
 
         return cd_manager_->SubmitReadTask(request);
@@ -3904,12 +3869,12 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
     }
 
     volumemanager::ErrorCode OpticalNodeManager::FlushArchiveTail() {
-        if (!volume_manager_.pending_files_.empty()) {
+        if (!volume_manager_->pending_files_.empty()) {
             EnsureAvailableVolumeIds();
             if (available_volume_ids.empty()) return volumemanager::ErrorCode::IO_ERROR;
             const auto id = available_volume_ids.front();
             std::string path;
-            auto ret = volume_manager_.PackVolume(path, id);
+            auto ret = volume_manager_->PackVolume(path, id);
             if (ret != volumemanager::ErrorCode::SUCCESS) return ret;
             available_volume_ids.pop();
             if (!ReportPackedInodes(std::to_string(id))) return volumemanager::ErrorCode::IO_ERROR;
@@ -4331,7 +4296,7 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
         }
 
         // 硬编码：原始文件积压阈值 = 卷镜像容量的 10%，避免一次性下载太多原始文件。
-        state.input_pending_limit = volume_manager_.volume_size_ / 10;
+        state.input_pending_limit = volume_options_.volume_size / 10;
         state.input_pending_bytes = EstimateInputPendingBytes();
 
         state.write_overloaded =
@@ -4370,7 +4335,7 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
     }
 
     bool OpticalNodeManager::WaitIfArchiveDownloadThrottled() {
-        const uint64_t round_quota = volume_manager_.volume_size_;
+        const uint64_t round_quota = volume_options_.volume_size;
         const bool round_exhausted =
             round_quota > 0 && archive_round_downloaded_bytes_ >= round_quota;
         const bool load_throttled = GetArchiveBackpressureState().throttled;

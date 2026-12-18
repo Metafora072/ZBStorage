@@ -40,43 +40,20 @@ public:
         }
 
         workers_.reserve(num_threads);
-        for (size_t i = 0; i < num_threads; ++i) {
-            workers_.emplace_back([this] {
-                while (true) {
-                    std::function<void()> task;
-
-                    {
-                        std::unique_lock<std::mutex> lock(queue_mutex_);
-                        condition_.wait(lock, [this] {
-                            return stop_ || !tasks_.empty();
-                        });
-
-                        if (stop_ && tasks_.empty()) {
-                            return;
-                        }
-
-                        task = std::move(tasks_.front());
-                        tasks_.pop();
-                    }
-
-                    task();
-                }
-            });
+        try {
+            for (size_t i = 0; i < num_threads; ++i) {
+                workers_.emplace_back(&ThreadPool::WorkerLoop, this);
+            }
+        } catch (...) {
+            // 构造未完成时不会调用 ~ThreadPool，先回收已启动的线程再向上层报错。
+            StopAndJoin();
+            throw;
         }
     }
 
     ~ThreadPool()
     {
-        {
-            std::unique_lock<std::mutex> lock(queue_mutex_);
-            stop_ = true;
-        }
-        condition_.notify_all();
-        for (auto& worker : workers_) {
-            if (worker.joinable()) {
-                worker.join();
-            }
-        }
+        StopAndJoin();
     }
 
     /// @brief 向线程池提交一个任务
@@ -122,6 +99,35 @@ public:
     ThreadPool& operator=(const ThreadPool&) = delete;
 
 private:
+    void WorkerLoop() {
+        while (true) {
+            std::function<void()> task;
+            {
+                std::unique_lock<std::mutex> lock(queue_mutex_);
+                condition_.wait(lock, [this] { return stop_ || !tasks_.empty(); });
+                if (stop_ && tasks_.empty()) {
+                    return;
+                }
+                task = std::move(tasks_.front());
+                tasks_.pop();
+            }
+            task();
+        }
+    }
+
+    void StopAndJoin() {
+        {
+            std::lock_guard<std::mutex> lock(queue_mutex_);
+            stop_ = true;
+        }
+        condition_.notify_all();
+        for (auto& worker : workers_) {
+            if (worker.joinable()) {
+                worker.join();
+            }
+        }
+    }
+
     std::vector<std::thread> workers_;
     std::queue<std::function<void()>> tasks_;
 

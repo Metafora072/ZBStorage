@@ -172,6 +172,15 @@ add_library(optical_node_manager STATIC
     src/data_node/optical_node/optical_node_manager/volume_manager/compression_utils.cpp
     src/data_node/optical_node/optical_node_manager/volume_manager/error_codes.cpp
     src/data_node/optical_node/optical_node_manager/volume_manager/utils.cpp
+    src/data_node/optical_node/optical_node_manager/volume_manager/async_file_io.cpp
+    src/data_node/optical_node/optical_node_manager/volume_manager/pack_selector.cpp
+    src/data_node/optical_node/optical_node_manager/volume_manager/prepared_file.cpp
+    src/data_node/optical_node/optical_node_manager/volume_manager/seal_scope.cpp
+    src/data_node/optical_node/optical_node_manager/volume_manager/slice_pipeline.cpp
+    src/data_node/optical_node/optical_node_manager/volume_manager/slice_read.cpp
+    src/data_node/optical_node/optical_node_manager/volume_manager/slice_volume_planner.cpp
+    src/data_node/optical_node/optical_node_manager/volume_manager/staging_sync.cpp
+    src/data_node/optical_node/optical_node_manager/volume_manager/volume_bundle.cpp
 )
 target_include_directories(optical_node_manager
     PUBLIC
@@ -184,6 +193,7 @@ target_include_directories(optical_node_manager
 target_link_libraries(optical_node_manager
     PRIVATE
         ZLIB::ZLIB
+        zstd
         ${CMAKE_THREAD_LIBS_INIT}
         zb_proto
         brpc-static

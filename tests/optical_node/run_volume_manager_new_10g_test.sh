@@ -8,7 +8,7 @@
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
-src="$here/../../src/data_node/optical_node/optical_node_manager/VolumeManagerNew"
+src="$here/../../src/data_node/optical_node/optical_node_manager/volume_manager"
 # 可选本地依赖目录，提供 include/zstd.h 和 lib/libzstd.so，未提供时使用系统开发包。
 deps="$here/../../build/volume_manager_new_deps"
 

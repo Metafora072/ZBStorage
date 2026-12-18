@@ -28,7 +28,7 @@ namespace optical_node_manager {
 
 // 光盘库库存快照：供对外上报（心跳设备清单 / ReportOpticalLibraryStatus）读取真实库状态。
 // 纯只读聚合，不改变任何运行态。镜像数量单位为「镜像个数」——字节数由调用方结合
-// 单卷镜像大小（VOLUME_SIZE_BYTES）自行换算，避免在此层引入容量单位约定。
+// 单卷镜像大小（OPTICAL_VOLUME_SIZE_BYTES）自行换算，避免在此层引入容量单位约定。
 struct OpticalLibraryInventory {
     // 只读上报质量；当前盘片/光驱来自 cd_manager_sim，不等于硬件探测。
     bool inventory_valid{false};
@@ -1037,7 +1037,7 @@ private:
 // 判定为「需暂停下一批下载」当且仅当：写镜像占用达上限，或原始文件积压超阈值。
 struct ArchiveBackpressureState {
     uint64_t write_images{0};         // image_dir 中当前写镜像数（含已封印、等刻录释放的）
-    uint64_t write_image_limit{0};    // 写镜像数上限（MAX_WRITE_IMAGES）
+    uint64_t write_image_limit{0};    // 写镜像数上限（OPTICAL_ARCHIVE_MAX_WRITE_IMAGES）
     uint64_t input_pending_bytes{0};  // input/ 未压缩原始文件总量（粗略估算）
     uint64_t input_pending_limit{0};  // 原始文件积压阈值（硬编码 = 卷镜像容量 10%）
     bool write_overloaded{false};     // 写镜像数达上限

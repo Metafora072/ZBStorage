@@ -7,18 +7,9 @@
 的实测压缩比稳定落在目标值（默认 0.97）附近。这样既去掉了对 ~/WR/testWrite 的
 依赖，又能让「每卷 10 个 1 MiB 文件」的封装分组保持稳定。
 
-本脚本模拟"真实节点(real node)"磁盘上待归档的文件布局，并基于 zlib 逐字节
-复刻被测节点的打包行为，产出"期望打包计划"供测试断言。
-
-被测节点侧的打包逻辑（src/data_node/optical_node/optical_node_manager/
-volume_manager/volume_manager.cpp::AddFileToCollect）：
-    1. compress2(..., Z_BEST_COMPRESSION) 压缩文件 —— 与 python zlib.compress(data, 9) 逐字节一致；
-    2. 单文件压缩后 > 卷大小 -> VOLUME_FULL；
-    3. pending + 压缩后大小 > 卷大小 -> 先打包当前分组（溢出预打包分支）；
-    4. 累加 pending，若 pending / volume_size >= size_threshold -> 打包并清零。
-
-压缩比口径：压缩比 = 压缩后大小 / 原始大小。目标 0.97 时，每卷 10 个 1 MiB 文件
-压缩后 ≈ 9.7 MiB（≥ 0.9 × 10 MiB 触发线、< 10 MiB 卷大小），故每组恰好 10 个文件。
+本脚本模拟 real node 的文件布局，用 zlib 压缩长度估算语料分组。
+目标压缩比 0.97 时，10 个 1 MiB 文件合计约 9.7 MiB，再加一个就超过 10 MiB。
+该估算仅用于检查测试语料，实际卷管理器使用 Zstd 和独立的选批策略。
 """
 
 import argparse
@@ -27,9 +18,8 @@ import random
 import sys
 import zlib
 
-# 被测节点构造参数：10 MiB 卷 + 0.9 阈值
+# 被测节点的单卷容量
 VOLUME_SIZE = 10 * 1024 * 1024
-SIZE_THRESHOLD = 0.9
 
 # 目标压缩比（压缩后 / 原始）。0.97 使每卷恰好装 10 个 1 MiB 文件。
 DEFAULT_TARGET_RATIO = 0.97
@@ -57,7 +47,7 @@ def build_high_entropy_content(size: int, seed: int, target_ratio: float) -> byt
 
 
 def predict_plan_and_write(args, write_corpus: bool):
-    """逐个文件复刻 AddFileToCollect 的判断顺序，产出计划与统计。
+    """按文件顺序估算容量分组，产出计划与统计。
 
     返回 (plan, raw_total, comp_total, single_ratio)：
       plan        每个元素是一卷的 inode 列表（按打包顺序）
@@ -84,7 +74,6 @@ def predict_plan_and_write(args, write_corpus: bool):
         inode_id = args.inode_base + f
         content = build_high_entropy_content(file_size, args.seed + f, args.target_ratio)
 
-        # 与本节点侧完全一致：zlib 级别 9 == compress2(Z_BEST_COMPRESSION)
         compressed = zlib.compress(content, 9)
         c = len(compressed)
         raw_total += len(content)
@@ -125,20 +114,13 @@ def predict_plan_and_write(args, write_corpus: bool):
                 )
             )
 
-        # ---- 以下顺序严格复刻 AddFileToCollect ----
         if pending + c > VOLUME_SIZE:
-            # 溢出预打包分支：先把当前分组打包
             plan.append(group)
             group = []
             pending = 0
         group.append(inode_id)
         pending += c
-        if pending / float(VOLUME_SIZE) >= SIZE_THRESHOLD:
-            plan.append(group)
-            group = []
-            pending = 0
 
-    # 正常情况下末尾分组应恰好清空；若仍有残留则保留，让后续一致性检查报错
     if group:
         plan.append(group)
 
@@ -187,8 +169,7 @@ def main():
                         help="输出目录（--selftest 时可省略）")
     parser.add_argument("--volumes", type=int, default=26, help="卷数量")
     parser.add_argument("--files-per-volume", type=int, default=10,
-                        help="每卷文件数（1 MiB × 10，压缩比 0.97 时压缩后 ≈ 9.7 MiB，"
-                             "越过 10 MiB 卷的 0.9 封装阈值）")
+                        help="每卷文件数（1 MiB × 10，压缩比 0.97 时压缩后 ≈ 9.7 MiB）")
     parser.add_argument("--file-size-mb", type=int, default=1,
                         help="每个归档文件大小(MiB)")
     parser.add_argument("--object-unit-kib", type=int, default=256,
@@ -207,13 +188,12 @@ def main():
     if not args.selftest and not args.out_dir:
         parser.error("--out-dir 为必填（除 --selftest 外）")
 
-    trigger = int(VOLUME_SIZE * SIZE_THRESHOLD)
     print("[info] 合成高熵语料：目标压缩比=%.4f（随机主体 %d%% + 可压缩填充 %d%%）"
           % (args.target_ratio, round(args.target_ratio * 100),
              round((1 - args.target_ratio) * 100)))
     print(
-        "[info] volume_size=%d 阈值=%.2f 触发线=%d 字节；单文件=%d 字节"
-        % (VOLUME_SIZE, SIZE_THRESHOLD, trigger, args.file_size_mb * 1024 * 1024)
+        "[info] volume_size=%d 字节；单文件=%d 字节"
+        % (VOLUME_SIZE, args.file_size_mb * 1024 * 1024)
     )
 
     plan, raw_total, comp_total, single_ratio = predict_plan_and_write(
@@ -246,8 +226,6 @@ def main():
         fp.write("file_size_bytes\t%d\n" % (args.file_size_mb * 1024 * 1024))
         fp.write("object_unit_bytes\t%d\n" % (args.object_unit_kib * 1024))
         fp.write("volume_size_bytes\t%d\n" % VOLUME_SIZE)
-        fp.write("size_threshold\t%.2f\n" % SIZE_THRESHOLD)
-        fp.write("trigger_bytes\t%d\n" % trigger)
         fp.write("expected_volume_file_counts\t%s\n"
                  % ",".join(str(len(g)) for g in plan))
     print("[info] 语料已写入：%s" % os.path.abspath(args.out_dir))

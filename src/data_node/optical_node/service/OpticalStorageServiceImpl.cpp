@@ -30,6 +30,17 @@ bool ExtractTrailingSeq(const std::string& value, std::string* seq) {
     return true;
 }
 
+volumemanager::VolumeManagerOptions BuildVolumeManagerOptions(const OpticalNodeConfig& cfg) {
+    volumemanager::VolumeManagerOptions options;
+    options.volume_size = cfg.volume_size_bytes;
+    options.pack_factor = cfg.pack_factor;
+    options.max_raw_cache_bytes = cfg.max_raw_cache_bytes;
+    options.slices.slice_bytes = cfg.slice_bytes;
+    options.slices.threshold_bytes = cfg.slice_threshold_bytes;
+    options.worker_thread_count = cfg.worker_thread_count;
+    return options;
+}
+
 // 从节点配置逐项构建光盘库/模拟参数（原 cd_manager 内写死的常量现全部外部化）。
 // workspace_root 不在此设置——由 OpticalNodeManager::InitializeDir 按 disc_sim_dir_ 覆盖。
 cd_manager_sim::CDManagerConfig BuildCDManagerConfig(const OpticalNodeConfig& cfg) {
@@ -66,7 +77,7 @@ void OpticalStorageServiceImpl::ResetHandoffEngine() {
     // 与进程重启一致地创建新引擎，再走既有 Run 重建。不能在已 Shutdown
     // 的旧引擎上直接 Run：其消费者队列已 Close，会静默丢弃新准备任务。
     optical_node_manager_ = std::make_unique<optical_node_manager::OpticalNodeManager>(
-        config.volume_size_bytes, config.size_threshold, config.archive_root,
+        BuildVolumeManagerOptions(config), config.archive_root,
         config.capacity_in_images, config.available_id_count, config.disc_capacity_bytes,
         config.standard_images_per_disc, config.disc_block_size_bytes, config.max_write_images,
         config.scheduler_addr, BuildCDManagerConfig(config));

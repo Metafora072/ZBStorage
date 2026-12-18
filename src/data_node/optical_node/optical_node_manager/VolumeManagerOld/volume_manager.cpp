@@ -23,19 +23,13 @@ ErrorCode ReadFileContent(const std::string& path, std::vector<uint8_t>& content
 ErrorCode WriteFileContent(const std::string& path, const std::vector<uint8_t>& content);
 ErrorCode DeleteFile(const std::string& path);
 
-VolumeManager::VolumeManager(uint64_t volume_size, double size_threshold)
+VolumeManager::VolumeManager(uint64_t volume_size)
     : base_path_("./")
     , temp_dir_("./")
     , image_dir_("./")
     , read_cache_dir_("./")
     , pending_size_(0)
-    , volume_size_(volume_size)
-    , size_threshold_(size_threshold) {
-
-    // 限制阈值在合理范围内
-    if (size_threshold_ <= 0.0 || size_threshold_ > 1.0) {
-        size_threshold_ = 0.9;
-    }
+    , volume_size_(volume_size) {
 
     // 初始化三个目录（temp_dir_ / image_dir_ / read_cache_dir_）
     InitializeTempDir();
@@ -135,12 +129,7 @@ uint64_t VolumeManager::GenerateInodeId() {
 }
 
 bool VolumeManager::ShouldPackVolume() const {
-    if (pending_files_.empty()) {
-        return false;
-    }
-
-    double threshold = static_cast<double>(pending_size_) / static_cast<double>(volume_size_);
-    return threshold >= size_threshold_;
+    return !pending_files_.empty() && pending_size_ >= volume_size_;
 }
 
 // ErrorCode VolumeManager::AddFileToCollect(const std::string& file_path) {

@@ -25,6 +25,7 @@ find_package(Protobuf REQUIRED)
 find_package(GFLAGS REQUIRED)
 find_package(Threads REQUIRED)
 find_package(ZLIB REQUIRED)
+find_package(OpenSSL 1.1 REQUIRED COMPONENTS Crypto)
 if(UNIX)
     find_package(PkgConfig REQUIRED)
     pkg_check_modules(FUSE3 REQUIRED fuse3)
@@ -166,7 +167,7 @@ add_library(optical_node_manager STATIC
     src/data_node/optical_node/optical_node_manager/optical_node_manager.cpp
     src/data_node/optical_node/optical_node_manager/cd_manager_sim/cd_manager.cpp
     src/data_node/optical_node/optical_node_manager/space_manager/space_manager.cpp
-    src/data_node/optical_node/optical_node_manager/space_manager/sha256.cpp
+    src/data_node/optical_node/optical_node_manager/utils/sha256.cpp
     src/data_node/optical_node/optical_node_manager/volume_manager/volume_manager.cpp
     src/data_node/optical_node/optical_node_manager/volume_manager/serializer.cpp
     src/data_node/optical_node/optical_node_manager/volume_manager/compression_utils.cpp
@@ -191,8 +192,10 @@ target_include_directories(optical_node_manager
         ${CMAKE_CURRENT_BINARY_DIR}
 )
 target_link_libraries(optical_node_manager
-    PRIVATE
+    PUBLIC
         ZLIB::ZLIB
+        OpenSSL::Crypto
+    PRIVATE
         zstd
         ${CMAKE_THREAD_LIBS_INIT}
         zb_proto
@@ -1202,6 +1205,8 @@ if(UNIX)
         add_executable(client_optical_read_test EXCLUDE_FROM_ALL tests/client/client_optical_read_test.cpp)
         add_executable(optical_cache_lifetime_test EXCLUDE_FROM_ALL tests/client/optical_cache_lifetime_test.cpp)
         target_include_directories(optical_cache_lifetime_test PRIVATE
+            ${ZLIB_INCLUDE_DIRS}
+            ${OPENSSL_INCLUDE_DIR}
             ${CMAKE_CURRENT_SOURCE_DIR}/src/data_node/optical_node/optical_node_manager)
         target_link_libraries(optical_cache_lifetime_test PRIVATE Threads::Threads)
         target_include_directories(client_optical_read_test PRIVATE ${FUSE3_INCLUDE_DIRS} ${GFLAGS_INCLUDE_PATH})
@@ -1273,11 +1278,25 @@ if(BUILD_TESTING)
     # 综合用例内含「节点上报」测试点：会 fork/exec 真 optical_node_server 子进程，故建立构建依赖。
     add_dependencies(optical_node_archive_integration_test optical_node_server)
 
+    add_executable(cd_manager_sim_test EXCLUDE_FROM_ALL tests/optical_node/cd_manager_sim_test.cpp)
+    target_link_libraries(cd_manager_sim_test PRIVATE optical_node_manager)
+
+    add_executable(optical_disc_assembly_test EXCLUDE_FROM_ALL
+        tests/optical_node/optical_disc_assembly_test.cpp)
+    target_link_libraries(optical_disc_assembly_test PRIVATE optical_node_manager zb_node_metrics)
+    target_link_options(optical_disc_assembly_test PRIVATE -Wl,--wrap=pread)
+
+    add_executable(pack_handoff_test EXCLUDE_FROM_ALL tests/optical_node/pack_handoff_test.cpp)
+    target_link_libraries(pack_handoff_test PRIVATE optical_node_manager)
+    target_link_options(pack_handoff_test PRIVATE -Wl,--wrap=fsync)
+
     add_executable(optical_node_runtime_state_codec_test EXCLUDE_FROM_ALL
         tests/optical_node/optical_node_runtime_state_codec_test.cpp
     )
     target_include_directories(optical_node_runtime_state_codec_test
         PRIVATE
+            ${ZLIB_INCLUDE_DIRS}
+            ${OPENSSL_INCLUDE_DIR}
             ${CMAKE_CURRENT_SOURCE_DIR}/src/data_node/optical_node/optical_node_manager
     )
 endif()

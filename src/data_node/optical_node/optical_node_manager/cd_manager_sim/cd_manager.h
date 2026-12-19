@@ -27,6 +27,11 @@ struct ReadCompleteEvent {
     std::string inode_id;
 };
 
+// 光盘库准备好接收数据后调用 stream。sink 同步消费当前块，返回 false 立即中止。
+// 只有 stream 返回 true 且光盘库写入成功，才能确认刻录完成。Stop 返回前须结束所有调用。
+using BurnSink = std::function<bool(const uint8_t*, size_t)>;
+using BurnSource = std::function<bool(const BurnSink&)>;
+
 // BurnRequest 表示一个刻录任务输入。
 // 刻录任务不经过缓存，直接由 cd_manager 调度执行。
 struct BurnRequest {
@@ -34,16 +39,18 @@ struct BurnRequest {
     std::string disk_id;
     std::string volume_id;
     std::string image_path;
-    uint64_t image_size_bytes = 0;  // 实际待刻录镜像文件大小（字节），由调用方填入
+    uint64_t image_size_bytes = 0;  // 含卷尾、填充的流总长度
+    BurnSource stream;              // image_path 只供仿真器作为输出位置
 };
 
 // BurnCompleteEvent 表示 cd_manager 对外通知的"刻录阶段完成事件"。
-// 刻录完成意味着数据已成功写入光盘，卸盘/归位释放流程可能仍在内部继续。
+// stream_written 为 true 时文件已发布且已到预测时刻，false 表示本次写入失败。
 struct BurnCompleteEvent {
     uint64_t task_id = 0;
     std::string disk_id;
     std::string volume_id;
     std::string image_path;
+    bool stream_written = false;  // 仅到达预测时刻不能确认写入成功
 };
 
 // CDManagerConfig 用于集中管理 cd_manager 的基础配置。
@@ -90,7 +97,7 @@ public:
     using ReadCompleteCallback = std::function<void(const ReadCompleteEvent& event)>;
 
     // BurnCompleteCallback 由上层注册。
-    // 当某个任务完成模拟刻录阶段时，cd_manager 会通过该回调通知上层。
+    // 成功在预测时刻和文件写完两者中较晚的时刻通知，写入失败立即通知。
     using BurnCompleteCallback = std::function<void(const BurnCompleteEvent& event)>;
 
     explicit CDManager(CDManagerConfig config = {});
@@ -111,8 +118,10 @@ public:
     // 返回 true 表示任务已被 cd_manager 接管；返回 false 表示提交失败。
     bool SubmitReadTask(const ReadRequest& request);
 
-    // SubmitBurnTask() 提交一个刻录任务。
-    // 返回 true 表示任务已被 cd_manager 接管；返回 false 表示提交失败。
+    // 受理后立即异步拉流，写入 workspace_root/disc_<disk_id>.vdisc。
+    // 需要非空 stream、盘号及准确的流长度（0 沿用配置长度）。
+    // 可用 image_path 指定 workspace_root 内的其他 .vdisc 文件。
+    // 返回 false 代表未受理，不会产生完成回调。
     bool SubmitBurnTask(const BurnRequest& request);
 
     // SetReadCompleteCallback() 注册读完成回调。

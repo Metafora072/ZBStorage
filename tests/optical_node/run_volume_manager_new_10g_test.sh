@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Linux，依赖 C++17、libzstd-dev、GNU time 和 timeout。
+# Linux，依赖 C++17、libzstd-dev、zlib1g-dev、GNU time 和 timeout。
 # metadata 检查 V4 二进制归档、长度校验和取号失败重试。
 # cache 和 slices 用小样本检查写缓存、分片目录及区间读取，mixed / cross 测试混装和跨卷续读。
 # chunked / bulk 使用同一组 32 MiB 文件，分别按 8 个一批和一次提交全部文件测试。
@@ -41,7 +41,7 @@ if (( large && $(df -Pk "$work" | awk 'END {print $4}') < required_gib * 1024 * 
 fi
 
 "${CXX:-c++}" -std=c++17 -O2 -pthread -I"$src" -isystem "$deps/include" \
-    "$here/volume_manager_new_10g_test.cpp" "$src"/*.cpp -L"$deps/lib" -lzstd -o "$work/driver"
+    "$here/volume_manager_new_10g_test.cpp" "$src"/*.cpp -L"$deps/lib" -lzstd -lz -o "$work/driver"
 
 for scenario in "$@"; do
     echo "=== $scenario ==="

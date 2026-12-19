@@ -407,19 +407,19 @@ ErrorCode VolumeManager::WriteBoundVolume() {
     for (auto& entry : write.entries)
         if (!entry.metadata.volume_table.empty()) entry.metadata.volume_table.back() = write.id;
 
-    PackReport report{};
-    report.fragments.reserve(write.entries.size());
-    report.inode_ids.reserve(write.entries.size());
-    report.admission_ids.reserve(write.entries.size());
+    Delivery pending{};
+    pending.receiver = write.receiver;
+    auto& report = pending.report;
+    // 提前分配，避免目录已发布后因构造交接数据失败而重新写卷。
+    if (write.receiver) {
+        report.inode_ids.reserve(write.entries.size());
+        pending.admission_ids.reserve(write.entries.size());
+    }
     WriteResult result = WriteVolume(write.id, write.entries);
     report.trigger = write.trigger;
     report.result = result.code;
     report.volume_id = write.id;
     report.file_count = static_cast<uint32_t>(write.entries.size());
-    for (const auto& entry : write.entries) {
-        report.inode_ids.push_back(entry.metadata.inode_id);
-        report.admission_ids.push_back(entry.admission);
-    }
 
     if (result.code != ErrorCode::SUCCESS) {
         // 构建可能在检查硬链接时提前退出，仍须收齐本批次的写入描述符。
@@ -429,24 +429,28 @@ ErrorCode VolumeManager::WriteBoundVolume() {
             for (const auto& frame : entry.frames) frame.file->synced.wait();
         }
         // 发布失败时原暂存路径、绑定卷号和批次仍可用于重试。
-        if (write.receiver) {
-            for (const auto& entry : write.entries) {
-                report.fragments.push_back(entry.metadata);
-                report.fragments.back().volume_id = write.id;
-            }
-            // 写卷失败通知不会转换为交接确认。
-            (void)NotifyReceiver(*write.receiver, report);
-        }
+        if (write.receiver) (void)NotifyReceiver(*write.receiver, report);
         return result.code;
     }
 
     report.volume_path = std::move(result.directory);
     report.image_size = result.image_size;
     report.user_data_size = result.user_data_size;
-    for (auto& entry : write.entries) {
+    uint64_t extents = 0;
+    for (const auto& entry : write.entries) {
+        if (write.receiver) {
+            const auto& file = entry.metadata;
+            extents += file.slice_end - file.slice_start;
+            pending.admission_ids.push_back(entry.admission);
+            if (file.IsFrontFragment()) {
+                pending.front_inode = file.inode_id;
+                pending.next_slice = file.slice_end;
+            } else {
+                report.inode_ids.push_back(file.inode_id);
+            }
+        }
         if (entry.segment || !entry.staging_path.empty()) {
             ReleaseOrdinary(entry, true);
-            report.fragments.push_back(std::move(entry.metadata));
             continue;
         }
         auto discard = [&](const std::string& path, uint64_t size) {
@@ -459,21 +463,24 @@ ErrorCode VolumeManager::WriteBoundVolume() {
         for (const auto& frame : entry.frames) discard(frame.path, frame.compressed_bytes);
         std::lock_guard<std::mutex> lock(state_mutex_);
         const auto record_bytes = entry.cost - entry.metadata.compressed_size;
-        report.fragments.push_back(std::move(entry.metadata));
         if (write.trigger == PackTrigger::AutoOverflow) staging_bytes_ -= record_bytes;
         else {
             --inflight_count_;
             inflight_bytes_ -= record_bytes;
         }
     }
+    if (write.receiver) report.handoff_crc = report.ComputeHandoffCrc(result.metadata_crc, extents);
     {
         std::lock_guard<std::mutex> lock(state_mutex_);
         // 发布后的目录由上层接管，不能进入读侧挂载表或重复计入暂存预算。
         if (write.receiver) {
-            delivery_ = Delivery{std::move(report), write.receiver};
+            delivery_ = std::move(pending);
         } else {
-            for (size_t i = 0; i < report.fragments.size(); ++i)
-                CompleteRecordLocked(report.fragments[i], report.admission_ids[i]);
+            for (const auto& entry : write.entries) {
+                const auto& file = entry.metadata;
+                CompleteRecordLocked(file.inode_id, entry.admission, write.id,
+                                     file.IsFrontFragment() ? file.slice_end : 0);
+            }
             writing_ids_.erase(write.id);
         }
         ++round_;
@@ -482,18 +489,19 @@ ErrorCode VolumeManager::WriteBoundVolume() {
     return DeliverVolume();
 }
 
-void VolumeManager::CompleteRecordLocked(const FileMetadata& meta, uint64_t admission) {
-    const auto task = admissions_.at(meta.inode_id);
+void VolumeManager::CompleteRecordLocked(uint64_t inode, uint64_t admission, uint64_t volume_id,
+                                         uint32_t next_slice) {
+    const auto task = admissions_.at(inode);
     if (task->id != admission) throw std::logic_error("volume admission mismatch");
-    if (meta.volume_table.empty() && meta.file_size < meta.total_file_size) {
-        auto& progress = *sliced_files_.at(meta.inode_id);
-        progress.front_ids.push_back(meta.volume_id);
-        progress.next_slice = meta.slice_end;
+    if (next_slice) {
+        auto& progress = *sliced_files_.at(inode);
+        progress.front_ids.push_back(volume_id);
+        progress.next_slice = next_slice;
         progress.queued_front = false;
     } else {
-        pending_inode_ids_.erase(meta.inode_id);
+        pending_inode_ids_.erase(inode);
         task->final_acked = true;
-        if (task->input_done) admissions_.erase(meta.inode_id);
+        if (task->input_done) admissions_.erase(inode);
     }
     budget_cv_.notify_all();
 }
@@ -506,8 +514,8 @@ ErrorCode VolumeManager::DeliverVolume() {
     const uint64_t id = report.volume_id;
     {
         std::lock_guard<std::mutex> lock(state_mutex_);
-        for (size_t i = 0; i < report.fragments.size(); ++i)
-            CompleteRecordLocked(report.fragments[i], report.admission_ids[i]);
+        for (size_t i = 0; i < delivery_->admission_ids.size(); ++i)
+            CompleteRecordLocked(delivery_->InodeAt(i), delivery_->admission_ids[i], id, delivery_->next_slice);
         delivery_.reset();
         writing_ids_.erase(id);
     }
@@ -534,9 +542,8 @@ ErrorCode VolumeManager::PackOne(PackTrigger trigger) {
         pack_in_progress_ = false;
         if (ret != ErrorCode::SUCCESS) {
             if (delivery_) {
-                const auto& r = delivery_->report;
-                for (size_t i = 0; i < r.inode_ids.size(); ++i)
-                    FailAdmissionLocked(r.inode_ids[i], r.admission_ids[i], ret);
+                for (size_t i = 0; i < delivery_->admission_ids.size(); ++i)
+                    FailAdmissionLocked(delivery_->InodeAt(i), delivery_->admission_ids[i], ret);
             } else if (!writes_.empty()) {
                 for (const auto& e : writes_.front().entries)
                     FailAdmissionLocked(e.metadata.inode_id, e.admission, ret);
@@ -618,7 +625,7 @@ VolumeManager::WriteResult VolumeManager::WriteVolume(uint64_t volume_id,
                                                       std::vector<PackEntry>& batch) {
     WriteResult result;
 
-    // 批次在写卷期间独占，成功后才移动到交接报告，失败时保留供重试。
+    // 批次在写卷期间独占。发布失败时保留原记录供重试，成功时在回调前释放。
     uint64_t metadata_size = 0;
     for (auto& entry : batch) {
         auto& file_meta = entry.metadata;
@@ -663,11 +670,19 @@ VolumeManager::WriteResult VolumeManager::WriteVolume(uint64_t volume_id,
     volume_meta.user_data_offset = user_data_offset;
     volume_meta.user_data_size = user_data_size;
 
+    // 交接报告不再携带文件记录。在发布前核实分片边界和卷表，保证前卷独占。
+    for (const auto& entry : batch) {
+        if (!entry.admission || !ValidSliceRecord(entry.metadata, volume_meta)) {
+            result.code = ErrorCode::INVALID_VOLUME_FORMAT;
+            return result;
+        }
+    }
+
     result.directory = temp_dir_ + std::to_string(volume_id);
     result.image_size = user_data_offset + user_data_size;
     result.user_data_size = user_data_size;
     staging_sync_.Flush();
-    result.code = PublishBundle(result.directory, volume_meta, batch);
+    result.code = PublishBundle(result.directory, volume_meta, batch, result.metadata_crc);
     return result;
 }
 

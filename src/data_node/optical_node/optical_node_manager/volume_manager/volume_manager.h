@@ -45,12 +45,14 @@ struct PackReport {
     ErrorCode result;
     uint64_t volume_id;
     std::string volume_path; // 已发布的卷目录，包含 volume.meta、manifest 和只读硬链接
-    uint32_t file_count;
+    uint32_t file_count; // 卷内记录数，包含跨卷前卷的记录
+    uint32_t handoff_crc = 0;
     uint64_t user_data_size;
-    std::vector<uint64_t> inode_ids;  // 本次打包包含的所有文件 inode（顺序与卷内元数据顺序一致）
-    std::vector<FileMetadata> fragments; // 本卷文件/分片元数据，含 slice 范围和尾卷表
-    std::vector<uint64_t> admission_ids; // 与 fragments 对齐，仅用于本次运行的受理标识
     uint64_t image_size = 0;  // 逻辑 V4 镜像长度，不含 manifest
+    // 仅含可作为读入口的 inode，按卷内顺序排列。独占前卷或写卷失败时为空。
+    std::vector<uint64_t> inode_ids;
+    // 写卷时用实际序列化字节、数据区间数和上报名单计算，接收方可直接核对。
+    uint32_t ComputeHandoffCrc(uint32_t metadata_crc, uint64_t extent_count) const;
 };
 
 class IPackReporter {
@@ -531,7 +533,7 @@ private:
     void CacheRawLocked(FileMetadata& metadata, std::vector<uint8_t>& data, uint64_t admission,
                         StagingBatch* batch = nullptr, PackEntry* staged = nullptr);
     ErrorCode ProcessSliced(const std::shared_ptr<SlicedFile>& file);
-    void CompleteRecordLocked(const FileMetadata& meta, uint64_t admission);
+    void CompleteRecordLocked(uint64_t inode, uint64_t admission, uint64_t volume_id, uint32_t next_slice);
     SliceOptions slices_;
     // 在派发前预留，worker 不持有线程池名额等待内存。计数由 state_mutex_ 保护。
     const uint64_t processing_limit_;
@@ -563,6 +565,7 @@ private:
         std::string directory;
         uint64_t image_size = 0;
         uint64_t user_data_size = 0;
+        uint32_t metadata_crc = 0;
     };
 
     std::string input_file_dir_;
@@ -592,6 +595,14 @@ private:
     struct Delivery {
         PackReport report;
         IPackReporter* receiver;
+        // 受理编号只在本次进程内用于确认和重投。普通卷复用上报名单，前卷独占一卷。
+        std::vector<uint64_t> admission_ids;
+        uint64_t front_inode = 0;
+        uint32_t next_slice = 0;
+
+        uint64_t InodeAt(size_t i) const {
+            return front_inode ? front_inode : report.inode_ids[i];
+        }
     };
     std::deque<BoundWrite> writes_; // 仅由当前打包执行者推进
     std::optional<Delivery> delivery_; // 已发布目录，按 report.volume_id 确认
@@ -658,7 +669,7 @@ private:
 
     // 生成 V4 前缀和字节区间清单，硬链接暂存数据，等待同步后原子发布。
     ErrorCode PublishBundle(const std::string& directory, const VolumeMetadata& volume,
-                            const std::vector<PackEntry>& batch);
+                            const std::vector<PackEntry>& batch, uint32_t& metadata_crc);
     WriteResult WriteVolume(uint64_t volume_id, std::vector<PackEntry>& batch);
 
     struct CollectJob {

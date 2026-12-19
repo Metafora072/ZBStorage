@@ -196,6 +196,7 @@ std::string ArchiveBytes(uint64_t inode) {
 struct Receiver final : IPackReporter {
     uint64_t next = firstVolume;
     bool reject_next = false;
+    bool reject_front_once = false;
     std::unordered_map<uint64_t, uint64_t> sizes;
     ErrorCode RequestVolumeId(uint64_t& id) override {
         if (reject_next) {
@@ -207,8 +208,37 @@ struct Receiver final : IPackReporter {
     }
     ErrorCode OnPackFinished(const PackReport& report) override {
         if (report.result != ErrorCode::SUCCESS) return report.result;
-        for (const auto& m : report.fragments)
-            Require(m.global_metadata == ArchiveBytes(m.inode_id), "wrong opaque bytes in report");
+        if (reject_front_once) {
+            Require(report.volume_id == firstVolume && report.file_count == 1 && report.inode_ids.empty(),
+                    "unexpected report for the first fragment");
+            reject_front_once = false;
+            return ErrorCode::IO_ERROR;
+        }
+        // 从实际 V4 记录检查归档字节，同时独立核对回调只列出完整文件和尾卷。
+        std::ifstream input(report.volume_path + "/volume.meta", std::ios::binary);
+        uint64_t cursor = VOLUME_METADATA_SIZE;
+        const uint64_t end = report.image_size - report.user_data_size;
+        input.seekg(cursor);
+        size_t reported = 0;
+        for (uint32_t i = 0; i < report.file_count; ++i) {
+            FileIndex index;
+            Check(Serializer::ReadFileIndex(input, cursor, end, index), "read published index");
+            const auto expected = ArchiveBytes(index.inode_id);
+            Require(index.global_size == expected.size(), "wrong opaque length in volume.meta");
+            if (index.global_size) {
+                std::string actual(index.global_size, '\0');
+                input.seekg(index.global_offset);
+                Require(input.read(actual.data(), index.global_size) && actual == expected,
+                        "wrong opaque bytes in volume.meta");
+                input.seekg(cursor);
+            }
+            if (index.file_size == index.total_file_size || !index.volume_table.empty()) {
+                Require(reported < report.inode_ids.size() && report.inode_ids[reported] == index.inode_id,
+                        "missing or misplaced report inode");
+                ++reported;
+            }
+        }
+        Require(cursor == end && reported == report.inode_ids.size(), "extra record or reported inode");
         Receive(report);
         sizes.emplace(report.volume_id, report.image_size);
         return ErrorCode::SUCCESS;
@@ -396,6 +426,7 @@ void CheckBundleDelivery() {
     struct LostAck final : IPackReporter {
         size_t requests = 0, calls = 0;
         std::string directory;
+        uint32_t handoff_crc = 0;
         ErrorCode RequestVolumeId(uint64_t& id) override {
             ++requests;
             id = firstVolume;
@@ -403,13 +434,16 @@ void CheckBundleDelivery() {
         }
         ErrorCode OnPackFinished(const PackReport& report) override {
             if (report.result != ErrorCode::SUCCESS) return report.result;
+            Require(report.inode_ids == std::vector<uint64_t>{90}, "lost inode on delivery");
             ++calls;
             if (calls == 1) {
                 directory = report.volume_path;
+                handoff_crc = report.handoff_crc;
                 Receive(report);
                 return ErrorCode::IO_ERROR;
             }
-            Require(report.volume_path == directory && fs::is_directory(Received(report.volume_id)),
+            Require(report.volume_path == directory && report.handoff_crc == handoff_crc &&
+                    fs::is_directory(Received(report.volume_id)),
                     "lost directory after missing ack");
             return ErrorCode::SUCCESS;
         }
@@ -1144,7 +1178,13 @@ void CheckNetworkSliceResume() {
     Require(begin(18) == ErrorCode::INVALID_PARAMETER &&
             vm.BeginSliceCollect(8, bytes.size(), "changed", file, 17) == ErrorCode::INVALID_PARAMETER,
             "accepted changed network source");
+    // 前卷的上报名单为空，交接失败仍须关联原受理记录，重试复用已绑定卷号。
+    receiver.reject_front_once = true;
+    Require(begin(17) == ErrorCode::IO_ERROR && !receiver.reject_front_once && !file.Active(),
+            "failed front delivery was acknowledged");
     Check(begin(17), "retry outstanding front");
+    Require(receiver.next == firstVolume + 1 && receiver.sizes.count(firstVolume) == 1,
+            "front retry allocated a new volume");
     send(1);
     send(2);
     Check(vm.AcquireSlice(file, slice), "acquire before interrupt");

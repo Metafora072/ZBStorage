@@ -10,24 +10,27 @@ volume images, packs those images onto optical discs, burns the discs, and serve
   READ images, and the available `volume_id` pool.
 - Stage compressed files under a temporary storage budget of `OPTICAL_VOLUME_PACK_FACTOR × OPTICAL_VOLUME_SIZE_BYTES`.
   The volume manager selects files for each volume based on available space and pool usage.
-- Pack volume images onto discs: accumulate images while they fit in `OPTICAL_DISC_CAPACITY_BYTES`, seal the
-  set as one disc (commit a `DISC_BURN` task), and release the cached write images one by one as the
-  burn completes. The disc file itself (`disc_sim/disc_<disk_id>.vdisc`) is materialized **on burn
-  completion**, not at seal time (the images exist only in `image/` until then).
-- Persist and rebuild disc metadata: `meta/pending_disc_meta` (in-progress disc) is renamed to
-  `meta/disc_<disk_id>_meta` at seal and kept only until the disc is materialized **and** indexed —
-  it is then deleted, so its presence means "sealed but not finished yet". `meta/node_discs_meta` is
-  the durable append-only index of `volume_id -> disc_id / offset / size / SHA-256`, scanned at
-  startup to rebuild `disc_image_index_`.
+- Keep compressed frames in WRITE bundles under `image/`. Sealing a disc freezes its layout
+  in `meta/disc_<id>_header` and `meta/disc_<id>_meta` and queues a `DISC_BURN` task.
+  The node streams volumes in layout order and appends each SHA-256 digest at the volume tail.
+  The simulator starts writing `disc_sim/disc_<id>.vdisc` when it accepts the request.
+  Successful completion requires both file publication and the predicted completion time.
+- Save the burn receipt in `meta/disc_<id>_burned`. The result worker appends the volume
+  locations and digests to `meta/node_discs_meta`, reports the disc to MDS, then releases
+  the WRITE bundles and removes temporary receipts. A pending report can resume after restart.
 - Persist and restore runtime state: `Shutdown()` writes a snapshot of the whole in-memory state to
   `log/runtime_state_snapshot`, and the next `Run()` reads it back (combining it with the real
   directory contents) so unfinished work keeps progressing across a restart.
 - Rebuild the volume-image management table from **snapshot + directory**: the directory decides
   existence, the snapshot supplies the READ/WRITE category and the LRU order (neither can be derived
   from the flat `volume_<id>.vimg` naming).
-- Pause archive downloads when the write-image count reaches `OPTICAL_ARCHIVE_MAX_WRITE_IMAGES`.
-  The volume manager reserves raw cache space before each file or frame. Downloads wait for space
-  when the cache is full. The `input_pending` metric estimates reserved and submitted raw bytes.
+- Apply the download watermark to allocated WRITE bytes, counting hard-linked files once.
+  At `OPTICAL_ARCHIVE_MAX_WRITE_IMAGES × OPTICAL_VOLUME_SIZE_BYTES`, pause new files and
+  frames while a burn can free space. Otherwise keep filling the disc within the directory
+  capacity. A blocked handoff waits for queued volumes to be placed and for active burns to
+  release space. Pressure seals a partial disc only when no burn can free space and evicting
+  every READ image would still leave too little room. The volume manager reserves raw cache
+  space separately before each file or frame.
 - Simulate optical library scheduling (read / pack / burn) through `cd_manager_sim`. Configure
   drive, arm and timing parameters with `OPTICAL_LIBRARY_*` in the node config file.
 - Serve the brpc service `OpticalNodeService`: the archive entry (`SendArchiveMetadata`) plus the
@@ -35,36 +38,28 @@ volume images, packs those images onto optical discs, burns the discs, and serve
   → `ReadPreparedFile` → `ReleaseReadSession` / `ReleasePreparedRead`).
 
 ## Implementation status
-- Archive engine is wired in: constructing `OpticalStorageServiceImpl(config)` immediately runs
-  `OpticalNodeManager::Run`, which creates
-  `input/ temp/ image/ read/ disc_sim/ meta/ log/` under `OPTICAL_ARCHIVE_ROOT` and starts the
-  background workers (`archive` download / `zip` pack / `cd_read` / `cd_burn` / `cleanup`). A failure
-  makes the node exit at startup (fail fast).
+- The storage service starts the node manager during construction. The manager creates
+  `input/` `temp/` `image/` `read/` `disc_sim/` `meta/` `log/` under the archive root, restores pending work and starts the download, volume ID,
+  pack result, read, burn, burn result and cleanup workers.
 - Within each archive batch, `ArchiveDownloads` schedules asynchronous layout and read RPCs.
   The limits are 16 outstanding RPCs per optical node, 8 per hot-node address and 4 per file.
   Each read covers at most 4 MiB and stays within one object and one compression frame.
   The archive thread writes replies to raw cache by offset, so replies may arrive out of order.
   It submits each complete file or frame immediately. Ordinary files can overlap with one active
-  sliced file. Downloads bypass `input/` and `WRTaskType::WRITE`. The archive thread queues
-  `ARCHIVE_FLUSH` only after it finishes processing all files in the batch.
-- Disc packing / burning / read-back are implemented: seal on capacity overflow, materialize the
-  vdisc (`superblock + metadata area + data area`, all aligned to `OPTICAL_DISC_BLOCK_SIZE_BYTES`), release
-  write images on burn completion, and copy a volume image range back from the vdisc into `image/`
-  (with LRU eviction) on a read miss.
-- The two MDS reports (`ReportFilesPackedToImage` / `ReportImagesBurnedToDisc`) are not implemented
-  yet; both are printed to the console with the MDS request field names as placeholders.
-- `volume_id` (MDS `image_id`) and `disk_id` (MDS `disc_id`) are generated locally as increasing
-  counters, because MDS `AllocateAvailableImageId` / `AllocateAvailableDiscId` are not implemented.
-- Runtime state **is** persistent: `OpticalNodeManager::Shutdown()` (called by `optical_node_server`
-  after `RunUntilAskedToQuit()`, i.e. on SIGINT — brpc's default graceful-quit signal; SIGTERM only
-  quits gracefully when `--graceful_quit_on_sigterm=true` is set) stops the workers and atomically writes
-  `log/runtime_state_snapshot` (task table, the three task queues, ID counters and available-ID pools,
-  archive queue + download breakpoint, volume-read index, pending-file set, image management table).
-  The next `Run()` reads it back — combining the image table with the real `image/` contents — then
-  reconciles leftovers (re-submit a sealed-but-unburned disc, index a materialized-but-unindexed disc,
-  drop half-written `vdisc.tmp`) and renames the file to `runtime_state_snapshot.loaded` so it is
-  replayed only once. Not persisted (must be redone after a restart): in-progress `WriteObject` shard
-  state, `cd_manager_sim` active tasks (their burns restart from zero), and raw download buffers.
+  sliced file. Downloads bypass `input/` and `WRTaskType::WRITE`.
+- An `end_of_batch` request may carry files or arrive as a separate marker. The archive
+  thread runs `ARCHIVE_FLUSH` before consuming the next request. It calls `ForceSeal()`,
+  waits for all handed-off volumes to be reported and placed, then submits a nonempty
+  tail disc for burning. The burn completes asynchronously. Ordinary requests without
+  a marker can share a disc. The runtime snapshot preserves queued end markers.
+- With an archive MDS configured, the node obtains volume and disc IDs from MDS and calls
+  `ReportFilesPackedToImage` and `ReportImagesBurnedToDisc`. Standalone mode uses local
+  IDs and logs both reports.
+- Graceful shutdown saves queues, download positions, tasks, IDs and image inventory in
+  `log/runtime_state_snapshot`. On startup the node reconciles these records with local
+  manifests, burn receipts and the disc index before starting the workers. A simulator
+  file alone cannot confirm a burn. Raw download buffers and simulator operations are
+  in memory and must be restarted if interrupted.
 - Scheduler heartbeat reports readiness from `IsArchiveEngineReady()` and now carries a device
   inventory aligned with the profile's three groups: one `hdd-cache` (`OPTICAL_SPACE_CAPACITY_IN_IMAGES ×
   OPTICAL_VOLUME_SIZE_BYTES`, free derived from `staging_used_images`),
@@ -114,6 +109,25 @@ volume images, packs those images onto optical discs, burns the discs, and serve
   `OpticalNodeService` via the 6 read RPCs (`SubscribeReadEvents` / `PrepareRead` /
   `AcquireReadSession` / `ReadPreparedFile` / `ReleaseReadSession` / `ReleasePreparedRead`) plus the
   server-pushed `ReadReady` event. Optical nodes are excluded from normal replica placement by default.
+
+## 归档重启恢复
+
+未封盘的卷只在内存中按交接顺序积累。每次加入一卷，节点更新包含卷尾和块填充的累计字节数，按新条目数计算盘元数据预留空间。封盘时一次确定各卷偏移，先同步盘头，再原子发布 `disc_<盘号>_meta`。元数据发布前中断时，重启按卷交接记录重新组盘。发布后按已固化的布局恢复刻录。旧版本留下的 `pending_disc_meta` 不参与恢复。
+
+光盘节点启动时先核对磁盘上的卷目录、交接记录、封盘记录和刻录索引，再恢复任务与预取编号。正常关机生成的 `log/runtime_state_snapshot` 在核对通过后改名为 `runtime_state_snapshot.loaded`。V2 快照校验全部数据段的 CRC32，也可读取 V1 快照。校验失败时保留原快照，节点依靠磁盘记录恢复，库存上报标记 `metadata_ready=false`。
+
+| 重启时的磁盘记录 | 节点处理 |
+| --- | --- |
+| `temp/<卷号>/` 已发布，尚无交接记录 | 读取卷元数据和清单重建回调，在新下载之前交接。单个打包令牌最多留下一个这样的目录，发现多个时停止启动以保留现场。 |
+| `pack_<卷号>.preparing` 或 `.state` | 补齐中断的移动，按交接序号恢复未封盘卷。已封盘卷由刻录任务接管。 |
+| `pack_<卷号>.result` | 校验回执和卷信息，已确认的上报直接跳过，结果不确定时暂停顺序处理。未封盘卷的回执须按交接顺序连续，发现中间缺失或孤立回执时拒绝启动。 |
+| `archive_flush` | 批尾刷新尚未完成。等待交接队列重放完成后提交尾盘。缺少批尾标记时仍按正常封盘条件处理。 |
+| `disc_<盘号>_meta`，无成功回执或完整索引 | 根据盘头与原布局重新提交刻录。仿真器可能提前写完 `.vdisc`，该文件单独出现时只保留盘号。 |
+| `disc_<盘号>_burned` 或已登记的完整盘索引 | 继续未完成的索引登记、上报和释放，跳过刻录。按盘号去重恢复已用盘数。 |
+
+索引尾部只写入部分字节时，节点仅在残块与成功回执的对应前缀逐字节一致时续写。缺少匹配回执、卷归属冲突或盘头损坏时，启动失败并保留未消费的快照和源卷。排障时应先核对状态详情中的盘号、卷号及对应元数据。
+
+自动恢复从卷目录原子发布开始。内存中的原始数据、未发布的 `.building.*` 目录和独立压缩帧无法仅凭文件名还原打包顺序。
 
 ## MDS 只读清单适配
 

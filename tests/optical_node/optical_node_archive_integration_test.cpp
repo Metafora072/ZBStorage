@@ -2,7 +2,7 @@
 //   进程内起真光节点 server（OpticalStorageServiceImpl + BrpcOpticalNodeService），
 //   配合假 real_node / scheduler 两个 brpc server，以及假 MDS / client 两个 brpc 客户端，
 //   在小规模参数（卷镜像 10MiB、每文件 1MiB 按 256KiB 切成 4 个对象分片、语料压缩比 ≈0.97、
-//   光盘容量 100MiB、image_dir 上限 14 / 背压上限 12）下仿真完整生命周期：
+//   光盘容量 100MiB、image_dir 上限 140 MiB / 背压水位 120 MiB）下仿真完整生命周期：
 //     归档下发（四种批次形态）→ （下载侧背压节流）从 real_node 按分片下载 → 压缩封装
 //     → 打包汇报（控制台）→ 按容量积攒 → 装满封印为一张光盘（disc_sim/disc_<id>.vdisc）→ 刻录
 //     → 逐个释放 image_dir 中的镜像副本 → 刻录汇报（控制台）
@@ -109,8 +109,8 @@ constexpr size_t kA3ReadVolumes = 12;
 
 struct Profile {
     const char* name;              // 档位名（写入运行头部日志）
-    uint64_t capacity_in_images;   // image_dir 硬上限（OPTICAL_SPACE_CAPACITY_IN_IMAGES）
-    uint32_t max_write_images;     // 下载背压阈值（OPTICAL_ARCHIVE_MAX_WRITE_IMAGES）
+    uint64_t capacity_in_images;   // 目录容量的标准卷倍数
+    uint32_t max_write_images;     // 背压水位的标准卷倍数
     size_t a3_read_volumes;        // 测试点 A3 读取的已刻录卷数
 };
 
@@ -207,12 +207,12 @@ constexpr const char* kCaseA4Method =
     "记录读前读后的目录快照并比对，同时以「准备到就绪」耗时作为交叉证据（两者需同时成立）。";
 
 constexpr const char* kCaseA5Objective =
-    "验证 image_dir 达到容量上限后读入新卷时，节点应淘汰一个已有的 READ 镜像（直接删除缓存副本）"
+    "验证 image_dir 达到容量上限后读入新卷时，节点应淘汰足够的 READ 镜像（直接删除缓存副本）"
     "以腾出空间，且被淘汰的卷之后仍能从其 vdisc 重新装载读通——淘汰只影响缓存层级，不影响数据可用性。";
 constexpr const char* kCaseA5Expectation =
-    "淘汰后 image_dir 镜像数恰为 capacity_in_images；刚读入的卷保留在 image_dir；"
+    "淘汰后 image_dir 已分配字节数不超过配额；刚读入的卷保留在 image_dir；"
     "disc_sim 中的 vdisc 数量不变（淘汰只删缓存副本，不动光盘本体）；"
-    "victim 恰为读前读后快照的差集那一个；被淘汰卷重新读时能再次从 vdisc 装载并读通、并回到 image_dir。";
+    "从读前读后快照差集中选取一个被淘汰的卷；被淘汰卷重新读时能再次从 vdisc 装载并读通、并回到 image_dir。";
 constexpr const char* kCaseA5Method =
     "先读满 image_dir 再读一个「已刻录但不在 image_dir」的卷，随后对比读前/读后目录快照求出 victim，"
     "再对 victim 发起一次完整读（含字节比对）。";
@@ -273,10 +273,10 @@ constexpr const char* kCaseB1Method =
     "（不依赖固定 sleep，全部来自已校验过的汇报行）。";
 
 constexpr const char* kCaseB2Objective =
-    "验证下载背压的两端：写镜像数达上限（OPTICAL_ARCHIVE_MAX_WRITE_IMAGES）时应暂停下载、不把 image_dir 堆到硬上限；"
+    "验证下载背压的两端：写镜像占用达到字节水位时应暂停下载、不把 image_dir 堆到硬上限；"
     "刻录完成释放写镜像后应唤醒被阻塞的下载线程（不能睡死）。";
 constexpr const char* kCaseB2Expectation =
-    "写阶段采样到 throttled=true 且写镜像数达到背压上限；过冲不超过 1 个卷镜像；"
+    "写阶段采样到 throttled=true 且写镜像占用达到背压水位，且未超过缓存硬容量；"
     "随后在刻录完成释放写镜像后采样到 throttled=false（阻塞被解除、下载线程被唤醒）。";
 constexpr const char* kCaseB2Method =
     "逐批次采样 GetArchiveStatusDetail() 的 backpressure 快照并累计"
@@ -1073,15 +1073,15 @@ std::string JoinNames(const std::vector<std::string>& names) {
 // 背压观测（测试点 B2 的证据来源）
 //
 // 被测节点把归档下载背压快照追加在 GetStatusDetail() 文本末尾，形如：
-//   "... backpressure=(throttled=true write_images=30/30 input_pending=0/1048576)"
+//   "... backpressure=(throttled=true write_bytes=30/30 input_pending=0/1048576)"
 // 测试只需解析这几个数，即可判定「为什么暂停 / 是否恢复」，不必靠最终文件数反推。
 // 注意：是否过载由这两个数值与各自阈值的比较决定（与节点侧判定口径一致）。
 // ---------------------------------------------------------------------------
 
 struct BackpressureSample {
     bool throttled{false};
-    uint64_t write_images{0};
-    uint64_t write_image_limit{0};
+    uint64_t write_bytes{0};
+    uint64_t write_byte_limit{0};
     uint64_t input_pending_bytes{0};
     uint64_t input_pending_limit{0};
     bool write_overloaded{false};
@@ -1090,13 +1090,13 @@ struct BackpressureSample {
     std::string Describe() const {
         std::ostringstream os;
         os << "throttled=" << (throttled ? "true" : "false")
-           << " write_images=" << write_images << "/" << write_image_limit
+           << " write_bytes=" << write_bytes << "/" << write_byte_limit
            << " input_pending=" << input_pending_bytes << "/" << input_pending_limit;
         return os.str();
     }
 };
 
-// 解析 "key=A/B" 形式的数值对（如 write_images=30/30）；缺失或格式不符返回 false。
+// 解析 "key=A/B" 形式的数值对（如 write_bytes=30/30）；缺失或格式不符返回 false。
 bool ParseSlashPair(const std::string& text,
                     const std::string& key,
                     uint64_t* first,
@@ -1125,13 +1125,13 @@ bool ParseBackpressureSample(const std::string& detail, BackpressureSample* out)
     }
     const std::string tail = detail.substr(pos);
     out->throttled = tail.find("throttled=true") != std::string::npos;
-    if (!ParseSlashPair(tail, "write_images=", &out->write_images, &out->write_image_limit) ||
+    if (!ParseSlashPair(tail, "write_bytes=", &out->write_bytes, &out->write_byte_limit) ||
         !ParseSlashPair(tail, "input_pending=", &out->input_pending_bytes,
                         &out->input_pending_limit)) {
         return false;
     }
     out->write_overloaded =
-        out->write_image_limit > 0 && out->write_images >= out->write_image_limit;
+        out->write_byte_limit > 0 && out->write_bytes >= out->write_byte_limit;
     out->input_overloaded =
         out->input_pending_limit > 0 && out->input_pending_bytes >= out->input_pending_limit;
     return true;
@@ -1156,7 +1156,7 @@ public:
         }
         ++sample_count_;
         last_ = sample;
-        peak_write_images_ = std::max(peak_write_images_, sample.write_images);
+        peak_write_bytes_ = std::max(peak_write_bytes_, sample.write_bytes);
         peak_input_pending_ = std::max(peak_input_pending_, sample.input_pending_bytes);
         if (sample.throttled) {
             saw_throttled_ = true;
@@ -1171,15 +1171,15 @@ public:
 
     size_t sample_count() const { return sample_count_; }
     const BackpressureSample& last() const { return last_; }
-    uint64_t peak_write_images() const { return peak_write_images_; }
+    uint64_t peak_write_bytes() const { return peak_write_bytes_; }
     bool saw_throttled() const { return saw_throttled_; }
     bool saw_write_overloaded() const { return saw_write_overloaded_; }
     bool saw_input_overloaded() const { return saw_input_overloaded_; }
 
     std::string Describe() const {
         std::ostringstream os;
-        os << "采样 " << sample_count_ << " 次；最近一次[" << last_.Describe() << "]；峰值 write_images="
-           << peak_write_images_ << "/" << profile_.max_write_images << "；峰值 input_pending="
+        os << "采样 " << sample_count_ << " 次；最近一次[" << last_.Describe() << "]；峰值 write_bytes="
+           << peak_write_bytes_ << "/" << profile_.max_write_images * kVolumeSizeBytes << "；峰值 input_pending="
            << peak_input_pending_ << " 字节；曾出现 throttled/写镜像过载/原始积压过载="
            << (saw_throttled_ ? "Y" : "N") << "/" << (saw_write_overloaded_ ? "Y" : "N") << "/"
            << (saw_input_overloaded_ ? "Y" : "N");
@@ -1191,7 +1191,7 @@ private:
     Profile profile_;
     BackpressureSample last_;
     size_t sample_count_{0};
-    uint64_t peak_write_images_{0};
+    uint64_t peak_write_bytes_{0};
     uint64_t peak_input_pending_{0};
     bool saw_throttled_{false};
     bool saw_write_overloaded_{false};
@@ -1306,8 +1306,8 @@ int RunOpticalNodeTest(const Options& options) {
     std::cerr << "语料目录: " << options.corpus_dir << "（" << corpus.plan().size() << " 卷 / "
               << corpus_files << " 文件 / " << corpus_bytes << " 字节）" << std::endl;
     std::cerr << "被测参数: 卷镜像=" << kVolumeSizeBytes << " 字节"
-              << "; image_dir 容量=" << profile.capacity_in_images
-              << "; 最大写镜像数(背压上限)=" << profile.max_write_images
+              << "; image_dir 容量(字节)=" << profile.capacity_in_images * kVolumeSizeBytes
+              << "; 写镜像背压水位(字节)=" << profile.max_write_images * kVolumeSizeBytes
               << "; available_id_count=" << static_cast<int>(kAvailableIdCount)
               << "; 光盘容量=" << kDiscCapacityBytes
               << " 字节; 单盘标准镜像数=" << kStandardImagesPerDisc
@@ -1431,7 +1431,9 @@ int RunOpticalNodeTest(const Options& options) {
     std::vector<PackedVolume> packed_volumes;
     std::set<uint64_t> volume_ids;
     std::set<uint64_t> sent_inodes;
-    size_t peak_write_images = 0;
+    const uint64_t cache_capacity = profile.capacity_in_images * kVolumeSizeBytes;
+    const uint64_t write_limit = profile.max_write_images * kVolumeSizeBytes;
+    uint64_t peak_cache_bytes = 0;
     size_t plan_cursor = 0;
     BackpressureWatch watch(service.get(), profile);
     for (size_t b = 0; b < batches.size(); ++b) {
@@ -1463,7 +1465,11 @@ int RunOpticalNodeTest(const Options& options) {
         // 背压观测：写阶段 image_dir 里只有写镜像，逐批次采样（快照 + 占用峰值）。
         // 节点侧按 OPTICAL_ARCHIVE_MAX_WRITE_IMAGES 暂停下载，因此不会一路堆到硬上限而触发 VOLUME_FULL。
         // 注意这里无需测试主动节流——节流由被测节点自己完成，本用例只做观测。
-        peak_write_images = std::max(peak_write_images, ImageFiles(env).size());
+        const auto inv = service->GetLibraryInventory();
+        Expect(inv.staging_valid && inv.staging_capacity_bytes == cache_capacity &&
+                   inv.staging_used_bytes == inv.staging_read_bytes + inv.staging_write_bytes,
+               "写阶段缓存容量和分类字节统计一致");
+        peak_cache_bytes = std::max(peak_cache_bytes, inv.staging_used_bytes);
         watch.Sample();
     }
     Require(plan_cursor == volume_total,
@@ -1548,15 +1554,14 @@ int RunOpticalNodeTest(const Options& options) {
         Step("写阶段背压采样：" + watch.Describe());
         ExpectWithDetail(watch.saw_throttled(),
                          "下载确因负载过载被暂停过（采样到 throttled=true）", watch.Describe());
-        ExpectWithDetail(watch.peak_write_images() >= profile.max_write_images,
-                         "写镜像数确实堆到过背压上限：" + std::to_string(profile.max_write_images),
+        ExpectWithDetail(watch.last().write_byte_limit == write_limit &&
+                             watch.peak_write_bytes() >= write_limit,
+                         "累计 WRITE 占用达到配置水位 " + std::to_string(write_limit) + " 字节",
                          watch.Describe());
-        ExpectWithDetail(watch.saw_write_overloaded(),
-                         "触发原因覆盖「写镜像数达上限」",
+        ExpectWithDetail(watch.saw_write_overloaded(), "触发原因包含写镜像占用达到水位",
                          watch.Describe());
-        ExpectWithDetail(watch.peak_write_images() <= profile.max_write_images + 1,
-                         "过冲不超过 1 个卷镜像（背压判定在「下一个文件之前」）",
-                         watch.Describe());
+        ExpectWithDetail(watch.peak_write_bytes() <= cache_capacity,
+                         "包含在途任务的 WRITE 占用未超过缓存硬容量", watch.Describe());
         Step("背压原因观测：写镜像过载=" + std::string(watch.saw_write_overloaded() ? "有" : "无") +
              "，原始文件积压过载=" + std::string(watch.saw_input_overloaded() ? "有" : "无") +
              "（阈值=" + std::to_string(kVolumeSizeBytes / 10) + " 字节 = 卷镜像容量 10%）");
@@ -1569,8 +1574,8 @@ int RunOpticalNodeTest(const Options& options) {
             },
             kBackpressureTimeoutMs, "背压解除（快照 throttled=false，写镜像占用回落）", env.dirs());
         ExpectWithDetail(recovered,
-                         "背压已解除且下载线程被唤醒（最近一次快照 write_images=" +
-                             std::to_string(watch.last().write_images) + "）",
+                         "背压已解除且下载线程被唤醒（最近一次快照 write_bytes=" +
+                             std::to_string(watch.last().write_bytes) + "）",
                          watch.Describe());
     }
 
@@ -1582,16 +1587,10 @@ int RunOpticalNodeTest(const Options& options) {
         CaseScope scope("A7", "光盘封印与刻录（跨卷汇总）", kCaseA7Objective, kCaseA7Expectation,
                         kCaseA7Method);
 
-        // 背压生效观测：写阶段逐批次采样的占用峰值必须低于 image_dir 硬上限。
-        // 若背压失效，占用会一路堆到 capacity，随后 MoveFrom(WRITE) 因全是 WRITE、
-        // 无可淘汰项而返回 VOLUME_FULL_NO_READABLE —— 本项与 A1 全卷通过互为证据。
-        Step("写阶段 image_dir 占用峰值=" + std::to_string(peak_write_images) +
-             "（背压上限 " + std::to_string(profile.max_write_images) + "，硬上限 " +
-             std::to_string(profile.capacity_in_images) + "）");
-        ExpectWithDetail(peak_write_images < profile.capacity_in_images,
-                         "背压生效：写阶段占用始终低于 image_dir 硬上限（未触发 VOLUME_FULL）",
-                         "峰值=" + std::to_string(peak_write_images) + " 硬上限=" +
-                             std::to_string(profile.capacity_in_images));
+        ExpectWithDetail(peak_cache_bytes < cache_capacity,
+                         "写阶段缓存占用峰值低于字节硬上限",
+                         "峰值=" + std::to_string(peak_cache_bytes) + " 硬上限=" +
+                             std::to_string(cache_capacity));
 
         // 封印时即生成 meta/disc_<id>_meta，刻录 + 索引完成后被节点删除；因此
         // 「无残留 disc_<id>_meta」+「vdisc 数等于刻录汇报行数」就是「所有已封印盘都已完成」
@@ -1891,10 +1890,9 @@ int RunOpticalNodeTest(const Options& options) {
                    "CD_READ 后镜像回到 image_dir（volume_" + std::to_string(packed.volume_id) + "）");
             ExpectEqualU64(static_cast<uint64_t>(DiscFiles(env).size()), disc_outcome.disc_count,
                            "光盘文件持久保留（读回只复制区间，不搬移/删除 vdisc）");
-            Expect(ImageFiles(env).size() <= profile.capacity_in_images,
-                   "image_dir 镜像数不超过容量上限（当前 " +
-                       std::to_string(ImageFiles(env).size()) + " / " +
-                       std::to_string(profile.capacity_in_images) + "）");
+            const auto inv = service->GetLibraryInventory();
+            Expect(inv.staging_valid && inv.staging_used_bytes <= cache_capacity,
+                   "读回后的镜像占用未超过缓存字节配额");
         }
 
         // 测试点 A4.<i>：同卷另一 inode，镜像已在 image_dir，应为缓存命中（不触发第二次 CD_READ）。
@@ -2103,66 +2101,42 @@ int RunOpticalNodeTest(const Options& options) {
         }
     }
 
-    // 测试点 A5：满载后的 LRU 淘汰与重新提取（容量 14 / 背压上限 12）。
-    // 前置：A3 已读入若干卷，叠加「尾盘未刻录镜像」后 image_dir 恰好满载。
-    // 选一个「已刻录但不在 image_dir」的卷（= 已刻录前缀的最后一个，不在 A3 读取范围内），
-    // 其读回必然走 CD_READ 并从 vdisc 提取，从而触发一次淘汰。
-    if (disc_outcome.burned_count > read_total &&
-        packed_volumes.size() > profile.capacity_in_images) {
+    // A5 依次加载未读卷，直到首次触发字节 LRU。单次加载可能淘汰多个卷。
+    if (disc_outcome.burned_count > read_total) {
         CaseScope scope("A5", "LRU 淘汰与重载（image_dir 满载后读入新卷）", kCaseA5Objective,
                         kCaseA5Expectation, kCaseA5Method);
         Step("读前快照 " + DirSnapshot(env.image_dir) + "；" + DirSnapshot(env.disc_sim_dir));
-        ExpectEqualU64(static_cast<uint64_t>(ImageFiles(env).size()),
-                       profile.capacity_in_images,
-                       "读满后 image_dir 镜像数量等于 capacity_in_images");
-
-        const PackedVolume& last = packed_volumes[disc_outcome.burned_count - 1];
-        const uint64_t last_inode = last.inodes.front();
-        const std::vector<std::string> images_before = ImageFiles(env);
-        const std::vector<std::string> discs_before = DiscFiles(env);
-        Expect(!FileExists(ImagePath(env, last.volume_id)),
-               "待读入的卷已从 image_dir 释放（volume_" + std::to_string(last.volume_id) +
-                   "，读回必须走 CD_READ）");
-
-        Step("读 volume_" + std::to_string(last.volume_id) + " inode=" + std::to_string(last_inode) +
-             "（image_dir 已满，预期淘汰一个 READ 受害者）");
-        const ReadOutcome outcome =
-            ReadInode(client.get(), corpus, env, notify_session_id, last.volume_id, last_inode,
-                      kCdReadTimeoutMs, /*release_at_end=*/true);
-        ExpectWithDetail(outcome.ok, "满载后读入新卷仍可读通（字节与语料一致）", outcome.error);
-
-        const std::vector<std::string> images_after = ImageFiles(env);
-        const std::vector<std::string> discs_after = DiscFiles(env);
-        Step("读后快照 image=[" + JoinNames(images_after) + "] disc_sim=[" +
-             JoinNames(discs_after) + "]");
-        ExpectEqualU64(static_cast<uint64_t>(images_after.size()),
-                       profile.capacity_in_images,
-                       "淘汰后 image_dir 镜像数量保持不变");
-        ExpectWithDetail(discs_after == discs_before,
-                         "淘汰只删缓存副本，disc_sim 中的 vdisc 不变",
-                         "读前 disc_sim=[" + JoinNames(discs_before) + "]；读后 disc_sim=[" +
-                             JoinNames(discs_after) + "]");
-        Expect(FileExists(ImagePath(env, last.volume_id)),
-               "刚加载的卷保留在 image_dir（volume_" + std::to_string(last.volume_id) + "）");
-
-        // victim = (读前镜像 ∪ {新卷}) \ 读后镜像：恰好一个，且不是刚加载的卷。
-        std::set<std::string> expected_after(images_before.begin(), images_before.end());
-        expected_after.insert("volume_" + std::to_string(last.volume_id) + ".vimg");
+        const auto discs_before = DiscFiles(env);
         std::vector<std::string> victims;
-        for (const std::string& name : expected_after) {
-            const bool present =
-                std::find(images_after.begin(), images_after.end(), name) != images_after.end();
-            if (!present) {
-                victims.push_back(name);
+        uint64_t loaded_id = 0;
+        for (size_t i = read_total; i < disc_outcome.burned_count && victims.empty(); ++i) {
+            const auto& next = packed_volumes[i];
+            if (FileExists(ImagePath(env, next.volume_id))) continue;  // A8 可能已加载
+            const auto images_before = ImageFiles(env);
+            loaded_id = next.volume_id;
+            Step("读取未缓存卷 volume_" + std::to_string(loaded_id));
+            const auto outcome = ReadInode(client.get(), corpus, env, notify_session_id, loaded_id,
+                                           next.inodes.front(), kCdReadTimeoutMs, /*release_at_end=*/true);
+            ExpectWithDetail(outcome.ok, "新增读缓存后数据与语料一致", outcome.error);
+            const auto inv = service->GetLibraryInventory();
+            Expect(inv.staging_valid && inv.staging_used_bytes <= cache_capacity,
+                   "镜像占用仍在字节配额内");
+            Expect(FileExists(ImagePath(env, loaded_id)), "刚加载的卷保留在 image_dir");
+            const auto images_after = ImageFiles(env);
+            for (const auto& name : images_before) {
+                if (std::find(images_after.begin(), images_after.end(), name) == images_after.end())
+                    victims.push_back(name);
             }
         }
-        ExpectEqualU64(static_cast<uint64_t>(victims.size()), 1,
-                       "恰好淘汰一个 READ 受害者（原 image_dir 中的镜像）");
-        if (victims.size() == 1) {
+        const auto discs_after = DiscFiles(env);
+        ExpectWithDetail(discs_after == discs_before, "淘汰只删除缓存副本，vdisc 保持不变",
+                         "读前 [" + JoinNames(discs_before) + "] 读后 [" + JoinNames(discs_after) + "]");
+        Expect(!victims.empty(), "至少淘汰一个旧 READ 镜像");
+        if (!victims.empty()) {
             const uint64_t victim = ParseVolumeIdFromName(victims.front());
-            Expect(victim != last.volume_id && victim != 0,
+            Expect(victim != loaded_id && victim != 0,
                    "被淘汰的不是刚加载的卷（victim=" + std::to_string(victim) +
-                       "，新卷=" + std::to_string(last.volume_id) + "）");
+                       "，新卷=" + std::to_string(loaded_id) + "）");
             uint64_t victim_inode = 0;
             for (const PackedVolume& packed : packed_volumes) {
                 if (packed.volume_id == victim && !packed.inodes.empty()) {

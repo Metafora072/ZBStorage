@@ -175,6 +175,9 @@ void TestWriterTaskRoundTrip() {
     RoundTripTask(MakeWriteTask(), "WRITE/START");
     RoundTripTask(MakeCDReadTask(), "CD_READ/LOADING");
     RoundTripTask(MakeDiscBurnTask(), "DISC_BURN/CD_BURNING");
+    auto finalizing = MakeDiscBurnTask();
+    finalizing.state = WR_task::WRTaskState::BURN_FINALIZING;
+    RoundTripTask(finalizing, "DISC_BURN/BURN_FINALIZING");
     RoundTripTask(MakeCDBurnTask(), "CD_BURN/START");
     RoundTripTask(MakeReadBatchTask(), "READ_BATCH_BY_VOLUME");
     RoundTripTask(MakeFailedTask(), "READ/FAILED");
@@ -252,11 +255,13 @@ void TestArchiveRequestRoundTrip() {
     // 空批次（files 为空）也要能往返。
     SendArchiveMetadataRequest empty_batch;
     empty_batch.batch_id = 77;
+    empty_batch.end_of_batch = true;
     const std::vector<uint8_t> empty_blob = SerializeArchiveRequestBlob(empty_batch);
     SendArchiveMetadataRequest parsed_empty;
     Check(ParseArchiveRequestBlob(empty_blob.data(), empty_blob.size(), parsed_empty),
           "空批次解析失败");
-    Check(parsed_empty.batch_id == 77 && parsed_empty.files.empty(), "空批次字段不一致");
+    Check(parsed_empty.batch_id == 77 && parsed_empty.files.empty() && parsed_empty.end_of_batch,
+          "独立批尾标记丢失");
 
     // 多文件批次：逐字段往返（含空 target_node_id / target_disk_id 的边界样本）。
     SendArchiveMetadataRequest batch;
@@ -269,7 +274,13 @@ void TestArchiveRequestRoundTrip() {
     const std::vector<uint8_t> blob = SerializeArchiveRequestBlob(batch);
     SendArchiveMetadataRequest parsed;
     Check(ParseArchiveRequestBlob(blob.data(), blob.size(), parsed), "归档批次解析失败");
-    Check(parsed.batch_id == batch.batch_id, "batch_id 不一致");
+    Check(parsed.batch_id == batch.batch_id && !parsed.end_of_batch, "普通批次字段不一致");
+    auto last = batch;
+    last.end_of_batch = true;
+    const auto marked = SerializeArchiveRequestBlob(last);
+    SendArchiveMetadataRequest parsed_last;
+    Check(ParseArchiveRequestBlob(marked.data(), marked.size(), parsed_last) && parsed_last.end_of_batch &&
+          parsed_last.files.size() == batch.files.size(), "携带文件的批尾标记丢失");
     Check(parsed.files.size() == batch.files.size(), "files 数量不一致");
     for (size_t i = 0; i < batch.files.size(); ++i) {
         Check(parsed.files[i].inode_id == batch.files[i].inode_id, "inode_id 不一致");
@@ -327,6 +338,11 @@ void TestHeaderRoundTripAndRejection() {
     PatchU32(&bad_magic, 0, RUNTIME_STATE_MAGIC + 1);
     Check(!RuntimeStateMetaHeader::Parse(bad_magic.data(), bad_magic.size(), null_header),
           "错误魔数被接受");
+
+    std::vector<uint8_t> legacy = bytes;
+    PatchU32(&legacy, 4, 1);
+    Check(RuntimeStateMetaHeader::Parse(legacy.data(), legacy.size(), parsed) && parsed.format_version == 1,
+          "V1 快照头应保持可读");
 
     std::vector<uint8_t> bad_version = bytes;
     PatchU32(&bad_version, 4, RUNTIME_STATE_FORMAT_VERSION + 1);

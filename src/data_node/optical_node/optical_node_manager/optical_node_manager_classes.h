@@ -1,14 +1,23 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <cerrno>
+#include <charconv>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <filesystem>
+#include <fstream>
+#include <functional>
 #include <list>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <queue>
@@ -18,6 +27,15 @@
 #include <utility>
 #include <vector>
 
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <zlib.h>
+
+#include "space_manager/space_manager.h"
+#include "utils/sha256.h"
+#include "volume_manager/serializer.h"
+#include "volume_manager/volume_bundle.h"
 #include "volume_manager/volume_manager.h"
 
 // ============================================================================
@@ -28,9 +46,12 @@
 // 字符串值需保持稳定，上层可直接做 == 比较或拼入日志 / RPC 返回。
 namespace optical_node_manager {
 
-// 光盘库库存快照：供对外上报（心跳设备清单 / ReportOpticalLibraryStatus）读取真实库状态。
-// 纯只读聚合，不改变任何运行态。镜像数量单位为「镜像个数」——字节数由调用方结合
-// 单卷镜像大小（OPTICAL_VOLUME_SIZE_BYTES）自行换算，避免在此层引入容量单位约定。
+// 配置仍以标准卷为单位。0 表示容量非法或换算溢出，由启动方报告配置错误。
+inline uint64_t ImageCapacityBytes(uint64_t count, uint64_t volume_size) {
+    return volume_size && count <= UINT64_MAX / volume_size ? count * volume_size : 0;
+}
+
+// 光盘库库存快照。镜像容量和占用直接取自 SpaceManager。
 struct OpticalLibraryInventory {
     // 只读上报质量；当前盘片/光驱来自 cd_manager_sim，不等于硬件探测。
     bool inventory_valid{false};
@@ -48,10 +69,11 @@ struct OpticalLibraryInventory {
     uint64_t slot_count{0};               // 光盘架槽位数（cd_manager 总槽数，= total_slots）
     uint64_t disc_used{0};                // 已用光盘数（刻录完成计数，= recorded_disc_count）
     uint64_t disc_burning{0};             // 正在执行的刻录任务数（= recording_disc_count）
-    uint64_t staging_capacity_images{0};  // image_dir 容量（镜像数上限）
-    uint64_t staging_used_images{0};      // image_dir 已用（镜像数）
-    uint64_t staging_write_images{0};     // 写镜像数
-    uint64_t staging_read_images{0};      // 读镜像数
+    uint64_t staging_capacity_bytes{0};
+    uint64_t staging_used_bytes{0};
+    uint64_t staging_write_bytes{0};
+    uint64_t staging_read_bytes{0};
+    uint64_t staging_used_images{0};      // 迁移判空时也要识别零占用镜像
     uint64_t pending_read_tasks{0};       // 非终态读任务（READ / CD_READ）
     uint64_t pending_write_tasks{0};      // 非终态写任务（WRITE）
 };
@@ -114,7 +136,6 @@ inline constexpr const char* kSealPendingDiscAndSubmitBurn = "SealPendingDiscAnd
 // 运行期状态快照：关机落盘 / 重启恢复 / 恢复后幂等补齐。
 inline constexpr const char* kPersistRuntimeState  = "PersistRuntimeState";
 inline constexpr const char* kLoadRuntimeState     = "LoadRuntimeState";
-inline constexpr const char* kLoadPendingDiscMeta  = "LoadPendingDiscMeta";
 inline constexpr const char* kReconcileAndReplay   = "ReconcileAndReplay";
 // 重建时扫描 read/ 清理无任务认领的孤儿读产物。
 inline constexpr const char* kCleanupOrphanReadArtifacts = "CleanupOrphanReadArtifacts";
@@ -132,8 +153,9 @@ namespace WR_task {
 // 任务生命周期状态：START 等待 zip；WAITING 等底层调度；LOADING 已下发 cd_manager（仅 CD_READ）；
 // READY 读产物已解压可读（仅 READ）；ZIPPED 压缩完成；CD_BURNING 刻录中（仅 CD_BURN / DISC_BURN）；
 // FINISH 已消费完毕（READ 读完 / WRITE 压缩完 / CD_BURN 烧完 / DISC_BURN 刻录完 / batch 处理完 / CD_READ 加载完）；FAILED 终态。
+// BURN_FINALIZING 表示刻录已确认，正在登记索引、上报或释放。追加枚举值以保留已有快照编号。
 // FINISH / FAILED 为终态，由清理线程周期性从 task_map_ 移除 FINISH 任务。
-enum class WRTaskState { START, WAITING, LOADING, READY, ZIPPED, CD_BURNING, FINISH, FAILED };
+enum class WRTaskState { START, WAITING, LOADING, READY, ZIPPED, CD_BURNING, FINISH, FAILED, BURN_FINALIZING };
 
 inline const char* WRTaskStateToString(WRTaskState state) {
     switch (state) {
@@ -143,6 +165,7 @@ inline const char* WRTaskStateToString(WRTaskState state) {
         case WRTaskState::READY:   return "READY";
         case WRTaskState::ZIPPED:  return "ZIPPED";
         case WRTaskState::CD_BURNING: return "CD_BURNING";
+        case WRTaskState::BURN_FINALIZING: return "BURN_FINALIZING";
         case WRTaskState::FINISH:  return "FINISH";
         case WRTaskState::FAILED:  return "FAILED";
     }
@@ -211,7 +234,7 @@ public:
     // 仅 DISC_BURN 有效：本张光盘包含的全部卷镜像 ID（顺序与光盘数据区顺序一致）。
     std::vector<std::string> volume_ids;
 
-    // 仅 DISC_BURN 有效：待刻录光盘文件的预期字节数（封印时按布局算出）。
+    // 仅 DISC_BURN 有效：包含卷尾、填充的完整刻录流长度。
     // 提交刻录任务时 vdisc 尚未生成，供 cd_manager 估算刻录时长，避免回退到默认值。
     uint64_t expected_image_size_bytes{0};
 
@@ -312,8 +335,7 @@ public:
         state_changed_at_ms = NowMs();
     }
 
-    // 设置光盘级刻录任务载荷：disk_id 为光盘 ID，file_path 为待刻录的光盘文件
-    // （vdisc）路径，volume_ids 为本张光盘包含的全部卷镜像 ID，
+    // 设置光盘级刻录任务载荷。file_path 仅供仿真器输出，volume_ids 保持盘内顺序，
     // expected_image_size_bytes 为该盘封盘后应占的字节数；不含 inode_id。
     void SetDiscBurnTask(const std::string& disk_id,
                          const std::string& file_path,
@@ -553,6 +575,13 @@ public:
         condition_variable_.notify_all();
     }
 
+    // 仅在上次运行的消费者全部退出、开始恢复快照前调用。
+    void Reset() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        queue_ = {};
+        closed_ = false;
+    }
+
     bool IsClosed() const {
         std::lock_guard<std::mutex> lock(mutex_);
         return closed_;
@@ -622,6 +651,14 @@ public:
         std::lock_guard<std::mutex> lock(mutex_);
         const uint64_t task_id = task.task_id;
         task_map_[task_id] = std::move(task);
+    }
+
+    bool HasActiveDiscBurn() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (const auto& kv : task_map_) {
+            if (kv.second.type == WRTaskType::DISC_BURN && !kv.second.isTaskTerminal()) return true;
+        }
+        return false;
     }
 
     // 不存在时返回空值。
@@ -1038,13 +1075,13 @@ private:
 // 归档下载背压判定的一次快照：记录「为什么暂停/放行」，便于日志与排查。
 // raw 空间是否足够容纳下个文件或帧，由卷管理器在申请时判断。
 struct ArchiveBackpressureState {
-    uint64_t write_images{0};         // image_dir 中当前写镜像数（含已封印、等刻录释放的）
-    uint64_t write_image_limit{0};    // 写镜像数上限（OPTICAL_ARCHIVE_MAX_WRITE_IMAGES）
+    uint64_t write_bytes{0};          // image_dir 中 WRITE 去重后的分配空间
+    uint64_t write_byte_limit{0};     // 写镜像背压水位
     uint64_t input_pending_bytes{0};  // 已提交及在途预留的 raw 字节数
     uint64_t input_pending_limit{0};  // raw 缓存容量
-    bool write_overloaded{false};     // 写镜像数达上限
+    bool write_overloaded{false};     // 写镜像占用达到水位
     bool input_overloaded{false};     // raw 缓存已满
-    bool throttled{false};            // 写镜像或 raw 达到上限
+    bool throttled{false};            // 实际暂停下载，软水位需结合可释放空间的刻录任务判断
 };
 
 // MDS 下发的单个归档文件信息（对应设计文档中的 ArchiveFile）。
@@ -1063,7 +1100,7 @@ struct ArchiveFileInfo {
 struct SendArchiveMetadataRequest {
     uint64_t batch_id{0};
     std::vector<ArchiveFileInfo> files;
-    bool end_of_batch{false}; // ephemeral, no restart guarantee
+    bool end_of_batch{false};  // 文件接收完成后，先刷新尾盘再消费下一批
 };
 
 // 一批归档文件的并行下载。Rpc 由节点实现，让仅使用任务和快照的调用方无需链接 brpc。
@@ -1106,6 +1143,7 @@ class ArchiveDownloads {
         Source& source;
         typename Rpc::Operation operation;
         Stage stage = Stage::Resolve;
+        bool waiting_for_raw = false;
         size_t outstanding = 0;
         typename Rpc::Layout layout;
         volumemanager::CollectHandle whole;
@@ -1207,7 +1245,8 @@ private:
     // 即使 MDS 按节点排列文件，也轮转取件。重复 inode 必须等上次接收结束后再尝试续传。
     void Admit() {
         size_t skipped = 0;
-        while (!Stopping() && active.size() < kMaxDownloadRpcs && skipped < waiting.size()) {
+        while (!Stopping() && active.size() < kMaxDownloadRpcs && skipped < waiting.size() &&
+               !node.ArchiveWriteThrottled(node.space_manager_->GetWriteBytes())) {
             auto& source = *waiting.front();
             waiting.pop_front();
             const auto index = source.queue.front();
@@ -1299,10 +1338,15 @@ private:
     // 没有剩余 RPC 且本帧的全部区间均已写入，才能移交 raw 所有权。
     void Advance(File& file) {
         if (file.outstanding) return;
+        file.waiting_for_raw = false;
         const auto& info = file.info;
         if (file.stage == Stage::Reserve) {
+            if (node.ArchiveWriteThrottled(node.space_manager_->GetWriteBytes())) return;
             const auto ret = vm.BeginCollect(info.inode_id, info.size, {}, file.whole);
-            if (ret == ErrorCode::RAW_CACHE_FULL) return;
+            if (ret == ErrorCode::RAW_CACHE_FULL) {
+                file.waiting_for_raw = true;
+                return;
+            }
             if (ret == ErrorCode::SUCCESS) {
                 file.end = info.size;
                 file.stage = Stage::Read;
@@ -1338,8 +1382,13 @@ private:
             }
         }
         if (file.stage == Stage::Acquire) {
+            // 已经收到的帧先提交，只在申请下一帧之前暂停。
+            if (node.ArchiveWriteThrottled(node.space_manager_->GetWriteBytes())) return;
             const auto ret = vm.AcquireSlice(file.sliced, file.frame);
-            if (ret == ErrorCode::RAW_CACHE_FULL) return;
+            if (ret == ErrorCode::RAW_CACHE_FULL) {
+                file.waiting_for_raw = true;
+                return;
+            }
             if (ret != ErrorCode::SUCCESS)
                 return Fail(file, "AcquireSlice_failed", volumemanager::GetErrorMessage(ret));
             const uint64_t offset = file.frame.Offset();
@@ -1389,7 +1438,7 @@ private:
     // 只有所有在途 RPC 都已处理完才能等待 raw，否则释放空间所需的回包会无人处理。
     void WaitForRaw() {
         for (auto& file : active) {
-            if (file.stage != Stage::Reserve && file.stage != Stage::Acquire) continue;
+            if (!file.waiting_for_raw) continue;
             uint64_t bytes = file.info.size - file.next;
             if (file.stage == Stage::Acquire)
                 bytes = std::min({bytes, node.volume_options_.slices.slice_bytes, node.RawCacheLimit()});
@@ -1412,14 +1461,18 @@ private:
                     ++it;
                 }
             }
-            // 先回收已完成的文件，再立即补满空位。写镜像达上限时仍需处理在途回包。
-            if (!waiting.empty() && active.size() < kMaxDownloadRpcs) {
-                if (active.empty() && !node.WaitIfArchiveDownloadThrottled()) break;
-                if (node.space_manager_->GetWriteImageCount() < node.max_write_images_) Admit();
-            }
+            if (!waiting.empty() && active.size() < kMaxDownloadRpcs) Admit();
             Dispatch();
-            if (!calls.empty()) ReceiveReady();
-            else if (!Stopping()) WaitForRaw();
+            // 先处理在途回包。最后一项已经移交时直接返回，让批尾越过下载水位。
+            if (!calls.empty()) {
+                ReceiveReady();
+            } else if (!Stopping() && (!waiting.empty() || !active.empty())) {
+                if (node.ArchiveWriteThrottled(node.space_manager_->GetWriteBytes())) {
+                    if (!node.WaitIfArchiveDownloadThrottled()) break;
+                } else {
+                    WaitForRaw();
+                }
+            }
         }
     }
 };
@@ -1451,7 +1504,7 @@ struct PreparedFileReadyEvent {
 };
 
 // 归档请求队列：多生产者（MDS RPC 线程）/ 单消费者（archive_task_thread_）。
-// 生命周期语义与 WRTaskQueue 一致：Close 后 Push 静默丢弃、Pop 返回空值作为退出信号。
+// 关闭与入队在同一锁内判定，保证已确认的结束标记进入队列或关机快照。
 class ArchiveRequestQueue {
 public:
     ArchiveRequestQueue() = default;
@@ -1459,27 +1512,14 @@ public:
     ArchiveRequestQueue(const ArchiveRequestQueue&) = delete;
     ArchiveRequestQueue& operator=(const ArchiveRequestQueue&) = delete;
 
-    // 队尾入队；关闭后静默丢弃。
-    void Push(const SendArchiveMetadataRequest& request) {
+    bool Push(SendArchiveMetadataRequest request) {
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            if (closed_) {
-                return;
-            }
-            queue_.push(request);
-        }
-        condition_variable_.notify_one();
-    }
-
-    void Push(SendArchiveMetadataRequest&& request) {
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            if (closed_) {
-                return;
-            }
+            if (closed_) return false;
             queue_.push(std::move(request));
         }
         condition_variable_.notify_one();
+        return true;
     }
 
     // 阻塞出队；关闭后返回空值作为退出信号。
@@ -1504,6 +1544,13 @@ public:
             closed_ = true;
         }
         condition_variable_.notify_all();
+    }
+
+    // 仅在上次运行的消费者全部退出、开始恢复快照前调用。
+    void Reset() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        queue_ = {};
+        closed_ = false;
     }
 
     bool IsClosed() const {
@@ -1552,19 +1599,541 @@ private:
 };
 
 // ============================================================================
+// 卷目录交接、持久化记录和后台通知
+// ============================================================================
+
+// 文件级信息只保留首次上报所需的 inode，顺序与 PackReport 一致。
+struct PackedVolume {
+    uint64_t sequence;
+    uint64_t volume_id;
+    uint64_t image_size;
+    uint32_t file_count;
+    uint32_t metadata_crc = 0;
+    // 空列表表示跨卷前卷，无需上报。仅从交接记录恢复的任务没有列表。
+    std::optional<std::vector<uint64_t>> inode_ids = std::nullopt;
+};
+
+class PackHandoff {
+    using ErrorCode = volumemanager::ErrorCode;
+    using PackReport = volumemanager::PackReport;
+
+public:
+    // 启动阶段在恢复镜像表之后、卷号分配之前调用。先完成中断的交接，再开放接收。
+    ErrorCode Open(space_manager::SpaceManager& space, const std::string& temp_dir,
+                   const std::string& meta_dir, uint64_t volume_size,
+                   const std::unordered_set<uint64_t>& sealed = {}) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (space_ || !volume_size) return ErrorCode::INVALID_PARAMETER;
+        last_failure_.clear();
+        ResetQueueLocked();
+        volume_size_ = volume_size;
+        ErrorCode ret = ErrorCode::IO_ERROR;
+        try {
+            temp_dir_ = DirectoryName(temp_dir);
+            meta_dir_ = DirectoryName(meta_dir);
+            const auto image = DirectoryName(space.image_dir_path());
+            struct stat src {}, dst {}, meta {};
+            if (::lstat(temp_dir_.c_str(), &src) != 0 || !S_ISDIR(src.st_mode) ||
+                ::lstat(image.c_str(), &dst) != 0 || !S_ISDIR(dst.st_mode) ||
+                ::lstat(meta_dir_.c_str(), &meta) != 0 || !S_ISDIR(meta.st_mode) ||
+                src.st_dev != dst.st_dev)
+                return ErrorCode::INVALID_PATH;
+            space_ = &space;
+            ret = RestoreLocked(sealed);
+        } catch (const std::bad_alloc&) {
+            ret = ErrorCode::OUT_OF_MEMORY;
+        } catch (const std::exception&) {
+            ret = ErrorCode::IO_ERROR;
+        }
+        if (ret != ErrorCode::SUCCESS) {
+            space_ = nullptr;
+            ResetQueueLocked();
+        }
+        return ret;
+    }
+
+    ErrorCode Accept(const PackReport& report) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        // 失败通知可能没有目录和镜像长度，批次及已绑定卷号均由卷管理器保留。
+        auto ret = report.result;
+        if (ret == ErrorCode::SUCCESS) {
+            try {
+                if (!space_) ret = ErrorCode::MANAGER_NOT_READY;
+                else if (!report.volume_id) ret = ErrorCode::INVALID_VOLUME_ID;
+                else {
+                    PackedVolume task{};
+                    ret = DeliverLocked(report.volume_id, &report, task);
+                    if (ret == ErrorCode::SUCCESS && task.sequence > last_enqueued_) {
+                        EnqueueLocked(std::move(task));
+                        available_.notify_one();
+                    }
+                }
+            } catch (const std::bad_alloc&) {
+                ret = ErrorCode::OUT_OF_MEMORY;
+            } catch (const std::exception&) {
+                ret = ErrorCode::IO_ERROR;
+            }
+        }
+        // 可等待刻录释放的容量不足由节点在原回调内重试，无需记作打包失败。
+        if (ret != ErrorCode::SUCCESS && ret != ErrorCode::VOLUME_FULL_NO_READABLE &&
+            processing_error_ == ErrorCode::SUCCESS) {
+            last_failure_ = "volume_id=" + std::to_string(report.volume_id) +
+                            " trigger=" + std::to_string(static_cast<int>(report.trigger)) +
+                            " files=" + std::to_string(report.file_count) +
+                            " code=" + std::to_string(static_cast<int>(ret));
+        }
+        return ret;
+    }
+
+    void Close() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        space_ = nullptr;
+        available_.notify_all();
+        processed_.notify_all();
+    }
+
+    // 关闭时唤醒等待者并返回空值。出队不删除持久化记录。
+    std::optional<PackedVolume> WaitPop() {
+        std::unique_lock<std::mutex> lock(mutex_);
+        available_.wait(lock, [this] { return !space_ || !pending_.empty(); });
+        if (!space_) return std::nullopt;
+        auto task = std::move(pending_.front());
+        pending_.pop();
+        processing_ = true;
+        return task;
+    }
+
+    // 批尾只等到调用时已交接的最后一卷。出队、上报中均不算处理完成。
+    ErrorCode WaitProcessed() {
+        std::unique_lock<std::mutex> lock(mutex_);
+        const uint64_t target = last_enqueued_;
+        processed_.wait(lock, [&] {
+            return !space_ || last_processed_ >= target || processing_error_ != ErrorCode::SUCCESS;
+        });
+        if (!space_) return ErrorCode::MANAGER_NOT_READY;
+        return last_processed_ >= target ? ErrorCode::SUCCESS : processing_error_;
+    }
+
+    size_t PendingCount(bool include_processing = false) const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return pending_.size() + (include_processing && processing_);
+    }
+
+    // 启动时检查重放队列与已刻录索引、刻录回执之间的卷号冲突。
+    std::vector<uint64_t> RestoredVolumeIds() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto tasks = pending_;
+        std::vector<uint64_t> ids;
+        ids.reserve(tasks.size());
+        while (!tasks.empty()) {
+            ids.push_back(tasks.front().volume_id);
+            tasks.pop();
+        }
+        return ids;
+    }
+
+    std::string LastFailure() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return last_failure_;
+    }
+
+private:
+    friend class PackResultProcessor;
+
+    void Finish(const PackedVolume& task, ErrorCode ret, const std::string& detail) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (ret == ErrorCode::SUCCESS) {
+            last_processed_ = task.sequence;
+            processing_ = false;
+        } else {
+            processing_error_ = ret;
+            last_failure_ = "volume_id=" + std::to_string(task.volume_id) +
+                            " sequence=" + std::to_string(task.sequence) +
+                            " code=" + std::to_string(static_cast<int>(ret)) + " " + detail;
+        }
+        processed_.notify_all();
+    }
+
+    // 与 V4、manifest 相同，逐字段按本机字节序保存。后缀 .preparing / .state
+    // 分别表示接管意图和已交付，最终确认只需改名，无需改写记录。
+    static constexpr uint64_t kReceiptV1 = 0x5a425041434b0001ULL;
+    static constexpr uint64_t kManifestV1 = 0x5a42504c414e0001ULL;
+    using ReceiptBytes = std::array<uint64_t, 9>;
+    struct Receipt {
+        PackedVolume task{};
+        uint64_t device = 0;
+        uint64_t inode = 0;
+    };
+
+    using File = std::unique_ptr<FILE, decltype(&std::fclose)>;
+
+    static File OpenRegular(const std::string& path, uint64_t& bytes) {
+        const int fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+        if (fd < 0) return {nullptr, std::fclose};
+        struct stat st {};
+        if (::fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size >= 0) {
+            bytes = static_cast<uint64_t>(st.st_size);
+            if (auto* file = ::fdopen(fd, "rb")) return {file, std::fclose};
+        }
+        ::close(fd);
+        return {nullptr, std::fclose};
+    }
+
+    static bool SyncDirectory(const std::string& path) {
+        const int fd = ::open(path.c_str(), O_DIRECTORY | O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        if (fd < 0) return false;
+        const bool ok = ::fsync(fd) == 0;
+        return ::close(fd) == 0 && ok;
+    }
+
+    template<size_t N>
+    static uint32_t ReceiptChecksum(const std::array<uint64_t, N>& raw) {
+        return ::crc32(0, reinterpret_cast<const Bytef*>(raw.data()), sizeof(raw) - sizeof(uint64_t));
+    }
+
+    static ErrorCode LoadReceipt(const std::string& path, uint64_t id, Receipt& record) {
+        ReceiptBytes raw{};
+        uint64_t bytes = 0;
+        auto file = OpenRegular(path, bytes);
+        if (!file) return ErrorCode::IO_ERROR;
+        if (bytes != sizeof(raw) || std::fread(raw.data(), 1, sizeof(raw), file.get()) != sizeof(raw) ||
+            raw[0] != kReceiptV1 || !raw[1] || raw[2] != id || !raw[3] ||
+            !raw[4] || raw[4] > UINT32_MAX || raw[7] > UINT32_MAX || raw[8] != ReceiptChecksum(raw))
+            return ErrorCode::INVALID_VOLUME_FORMAT;
+        record = {{raw[1], id, raw[3], static_cast<uint32_t>(raw[4]), static_cast<uint32_t>(raw[7])},
+                  raw[5], raw[6]};
+        return ErrorCode::SUCCESS;
+    }
+
+    static ErrorCode RenameExclusive(const std::string& from, const std::string& to) {
+        if (::renameat2(AT_FDCWD, from.c_str(), AT_FDCWD, to.c_str(), RENAME_NOREPLACE) == 0)
+            return ErrorCode::SUCCESS;
+        return errno == EEXIST ? ErrorCode::VOLUME_ALREADY_EXISTS : ErrorCode::IO_ERROR;
+    }
+
+    static ErrorCode WriteIntent(const std::string& path, const Receipt& record) {
+        const auto& task = record.task;
+        ReceiptBytes raw{kReceiptV1, task.sequence, task.volume_id, task.image_size, task.file_count,
+                         record.device, record.inode, task.metadata_crc, 0};
+        raw.back() = ReceiptChecksum(raw);
+        return WriteRecord(path, raw, false);
+    }
+
+    template<size_t N>
+    static ErrorCode WriteRecord(const std::string& path, const std::array<uint64_t, N>& raw, bool replace) {
+        std::string tmp = path + ".tmp.XXXXXX";
+        const int fd = ::mkostemp(tmp.data(), O_CLOEXEC);
+        if (fd < 0) return ErrorCode::IO_ERROR;
+        size_t written = 0;
+        while (written < sizeof(raw)) {
+            const auto n = ::write(fd, reinterpret_cast<const char*>(raw.data()) + written,
+                                   sizeof(raw) - written);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) break;
+            written += static_cast<size_t>(n);
+        }
+        const bool synced = written == sizeof(raw) && ::fsync(fd) == 0;
+        const bool closed = ::close(fd) == 0;
+        auto ret = ErrorCode::IO_ERROR;
+        if (synced && closed) {
+            if (!replace) ret = RenameExclusive(tmp, path);
+            else if (::rename(tmp.c_str(), path.c_str()) == 0) ret = ErrorCode::SUCCESS;
+        }
+        if (ret != ErrorCode::SUCCESS) ::unlink(tmp.c_str());
+        return ret;
+    }
+
+    static ErrorCode CheckReport(const PackReport& report, const std::string& source, uint64_t capacity) {
+        if (report.volume_path != source && report.volume_path != source + "/")
+            return ErrorCode::INVALID_PATH;
+        if (!report.file_count || report.image_size > capacity ||
+            report.image_size < volumemanager::VOLUME_METADATA_SIZE ||
+            report.user_data_size > report.image_size - volumemanager::VOLUME_METADATA_SIZE)
+            return ErrorCode::INVALID_VOLUME_FORMAT;
+
+        // 只有独占前卷没有文件入口。其余卷的上报名单与卷内记录一一对应。
+        if (report.inode_ids.empty()) {
+            if (report.file_count != 1 || !report.user_data_size) return ErrorCode::INVALID_VOLUME_FORMAT;
+        } else if (report.inode_ids.size() != report.file_count ||
+                   std::find(report.inode_ids.begin(), report.inode_ids.end(), 0) != report.inode_ids.end()) {
+            return ErrorCode::INVALID_VOLUME_FORMAT;
+        }
+        return ErrorCode::SUCCESS;
+    }
+
+    // 只读 V4 元文件和 manifest 头。刻录时才读取压缩帧和计算整卷摘要。
+    static ErrorCode CheckBundle(const std::string& path, const PackReport* report, uint64_t capacity,
+                                 Receipt& record, bool first) {
+        const auto& task = record.task;
+        struct stat st {};
+        if (::lstat(path.c_str(), &st) != 0) return ErrorCode::IO_ERROR;
+        if (!S_ISDIR(st.st_mode)) return ErrorCode::INVALID_VOLUME_FORMAT;
+        if (!first && (record.device != st.st_dev || record.inode != st.st_ino))
+            return ErrorCode::VOLUME_ALREADY_EXISTS;
+
+        uint64_t meta_size = 0, plan_size = 0;
+        auto meta = OpenRegular(path + "/volume.meta", meta_size);
+        auto manifest = OpenRegular(path + "/manifest", plan_size);
+        if (!meta || !manifest) return ErrorCode::IO_ERROR;
+        std::array<uint64_t, 4> plan{};
+        std::vector<uint8_t> bytes(volumemanager::VOLUME_METADATA_SIZE);
+        volumemanager::VolumeMetadata volume;
+        using volumemanager::Serializer;
+        if (plan_size < sizeof(plan) || plan_size % sizeof(plan) || meta_size < bytes.size() ||
+            meta_size > task.image_size || meta_size > UINT32_MAX ||
+            std::fread(plan.data(), 1, sizeof(plan), manifest.get()) != sizeof(plan) ||
+            plan[0] != kManifestV1 || plan[1] != task.volume_id || plan[2] != task.image_size ||
+            plan[3] != meta_size ||
+            std::fread(bytes.data(), 1, bytes.size(), meta.get()) != bytes.size() ||
+            Serializer::DeserializeVolumeMetadata(bytes, volume) != ErrorCode::SUCCESS ||
+            !Serializer::ValidateVolumeMetadata(volume) || volume.volume_id != task.volume_id ||
+            volume.file_count != task.file_count || volume.volume_size != capacity ||
+            volume.metadata_offset != bytes.size() || volume.metadata_size != meta_size - bytes.size() ||
+            volume.user_data_offset != meta_size || volume.user_data_size != task.image_size - meta_size ||
+            (report && report->user_data_size != volume.user_data_size))
+            return ErrorCode::INVALID_VOLUME_FORMAT;
+
+        // 写卷端已校验文件记录并计算校验值。这里按固定缓冲区核对落盘前缀，
+        // 交接记录仍只存 volume.meta 的 CRC，重启恢复沿用原格式。
+        uint32_t crc = ::crc32(0, bytes.data(), bytes.size());
+        uint64_t left = volume.metadata_size;
+        std::array<uint8_t, 16384> chunk;
+        while (left) {
+            const auto n = static_cast<size_t>(std::min<uint64_t>(left, chunk.size()));
+            if (std::fread(chunk.data(), 1, n, meta.get()) != n) return ErrorCode::IO_ERROR;
+            crc = ::crc32(crc, chunk.data(), n);
+            left -= n;
+        }
+        if (report && report->ComputeHandoffCrc(crc, plan_size / sizeof(plan) - 1) != report->handoff_crc)
+            return ErrorCode::INVALID_VOLUME_FORMAT;
+        if (!first && task.metadata_crc != crc) return ErrorCode::VOLUME_ALREADY_EXISTS;
+        record.device = st.st_dev;
+        record.inode = st.st_ino;
+        record.task.metadata_crc = crc;
+        return ErrorCode::SUCCESS;
+    }
+
+    static std::string DirectoryName(std::string path) {
+        while (path.size() > 1 && path.back() == '/') path.pop_back();
+        return path;
+    }
+
+    void ResetQueueLocked() {
+        while (!pending_.empty()) pending_.pop();
+        last_sequence_ = last_enqueued_ = last_processed_ = 0;
+        processing_ = false;
+        processing_error_ = ErrorCode::SUCCESS;
+    }
+
+    void EnqueueLocked(PackedVolume&& task) {
+        // 入队成功后再更新序号，分配失败时仍可凭 .state 重投。
+        pending_.push(std::move(task));
+        last_enqueued_ = pending_.back().sequence;
+    }
+
+    ErrorCode RestoreLocked(const std::unordered_set<uint64_t>& sealed) {
+        // 先收集再恢复，避免在遍历 meta/ 时改名。跳过未发布的 .tmp.* 残片。
+        std::unordered_set<uint64_t> ids, sealed_sequences, results;
+        for (const auto& file : std::filesystem::directory_iterator(meta_dir_)) {
+            const auto name = file.path().filename().string();
+            if (name.compare(0, 5, "pack_") != 0) continue;
+            const auto suffix = file.path().extension();
+            if (suffix != ".preparing" && suffix != ".state" && suffix != ".result") continue;
+            const auto end = name.data() + name.rfind('.');
+            uint64_t id = 0;
+            const auto parsed = std::from_chars(name.data() + 5, end, id);
+            if (parsed.ec != std::errc{} || parsed.ptr != end || !id || name[5] == '0')
+                return ErrorCode::INVALID_VOLUME_FORMAT;
+            if (suffix == ".result") {
+                if (!sealed.count(id)) {
+                    if (!std::filesystem::is_regular_file(file.symlink_status())) return ErrorCode::INVALID_VOLUME_FORMAT;
+                    results.insert(id);
+                }
+                continue;
+            }
+            // 封盘已接管这些卷。释放可能中断在目录删除与回执删除之间，
+            // 不再检查目录内容或交给 PackResultProcessor 重复上报。
+            if (!ids.insert(id).second) return ErrorCode::VOLUME_ALREADY_EXISTS;
+            if (sealed.count(id)) {
+                Receipt receipt;
+                if (suffix != ".state" || LoadReceipt(file.path().string(), id, receipt) != ErrorCode::SUCCESS)
+                    return ErrorCode::INVALID_VOLUME_FORMAT;
+                if (!sealed_sequences.insert(receipt.task.sequence).second)
+                    return ErrorCode::VOLUME_ALREADY_EXISTS;
+                if (space_->HasWriteBundle(id)) {
+                    const auto path = DirectoryName(space_->image_dir_path()) + "/volume_" +
+                                      std::to_string(id) + ".bundle";
+                    struct stat st {};
+                    if (::lstat(path.c_str(), &st) || !S_ISDIR(st.st_mode) ||
+                        st.st_dev != receipt.device || st.st_ino != receipt.inode)
+                        return ErrorCode::VOLUME_ALREADY_EXISTS;
+                }
+                last_sequence_ = std::max(last_sequence_, receipt.task.sequence);
+                last_processed_ = last_enqueued_ = last_sequence_;
+                continue;
+            }
+        }
+        for (const auto id : results) {
+            if (!ids.count(id)) {
+                last_failure_ = "orphan pack result volume_id=" + std::to_string(id);
+                return ErrorCode::INVALID_VOLUME_FORMAT;
+            }
+        }
+        std::vector<PackedVolume> restored;
+        restored.reserve(ids.size());
+        for (uint64_t id : ids) {
+            if (sealed.count(id)) continue;
+            PackedVolume task{};
+            const auto ret = DeliverLocked(id, nullptr, task);
+            if (ret != ErrorCode::SUCCESS) {
+                last_failure_ = "restore volume_id=" + std::to_string(id);
+                return ret;
+            }
+            restored.push_back(std::move(task));
+        }
+        // 缺少交接记录时不能根据卷号猜测顺序，也不能让待刻录卷一直占用未跟踪的名额。
+        for (const auto& image : space_->SnapshotImageEntries()) {
+            if (image.category == space_manager::ImageCategory::WRITE &&
+                !ids.count(image.volume_id) && space_->HasWriteBundle(image.volume_id)) {
+                last_failure_ = "missing receipt volume_id=" + std::to_string(image.volume_id);
+                return ErrorCode::INVALID_VOLUME_FORMAT;
+            }
+        }
+        // 只有恢复时目录遍历顺序不确定。按原交接序号排序，禁止不同卷共用序号。
+        std::sort(restored.begin(), restored.end(), [](const PackedVolume& a, const PackedVolume& b) {
+            return a.sequence < b.sequence;
+        });
+        for (auto& task : restored) {
+            // 单消费者顺序上报，未封盘卷的 .result 只能形成前缀。
+            // 后卷已有回执时不能把缺失的前卷回执当作从未上报而重发。
+            if (!results.erase(task.volume_id) && !results.empty()) {
+                last_failure_ = "missing pack result volume_id=" + std::to_string(task.volume_id);
+                return ErrorCode::INVALID_VOLUME_FORMAT;
+            }
+            if (task.sequence <= last_enqueued_) {
+                last_failure_ = "duplicate pack sequence=" + std::to_string(task.sequence);
+                return ErrorCode::VOLUME_ALREADY_EXISTS;
+            }
+            EnqueueLocked(std::move(task));
+        }
+        return ErrorCode::SUCCESS;
+    }
+
+    ErrorCode DeliverLocked(uint64_t id, const PackReport* report, PackedVolume& task) {
+        const auto number = std::to_string(id);
+        const auto source = temp_dir_ + "/" + number;
+        const auto stem = meta_dir_ + "/pack_" + number;
+        const auto intent = stem + ".preparing";
+        const auto adopted = stem + ".state";
+
+        // 在检查源目录之前按卷号查交接记录。不能把确认丢失后的源目录缺失当作写卷失败。
+        struct stat st {};
+        const bool committed = ::lstat(adopted.c_str(), &st) == 0;
+        if (!committed && errno != ENOENT) return ErrorCode::IO_ERROR;
+        const bool preparing = ::lstat(intent.c_str(), &st) == 0;
+        if (!preparing && errno != ENOENT) return ErrorCode::IO_ERROR;
+        if (committed && preparing) return ErrorCode::VOLUME_ALREADY_EXISTS;
+        const bool first = !committed && !preparing;
+        // 后台失败后不接新卷，已完成交接的重投仍可按原记录确认。
+        if (first && processing_error_ != ErrorCode::SUCCESS) return processing_error_;
+        const bool moved = space_->HasWriteBundle(id);
+        if (first && moved) return ErrorCode::VOLUME_ALREADY_EXISTS;
+        if (committed && !moved) return ErrorCode::VOLUME_NOT_FOUND;
+
+        Receipt record;
+        if (report) {
+            const auto check = CheckReport(*report, source, volume_size_);
+            if (check != ErrorCode::SUCCESS) return check;
+        }
+        if (first) {
+            if (!report || last_sequence_ == UINT64_MAX) return ErrorCode::INVALID_VOLUME_FORMAT;
+            // 卷管理器串行交付，前一卷写入意图后若发生错误，须先完成该卷的重投。
+            if (last_sequence_ != last_enqueued_) return ErrorCode::MANAGER_NOT_READY;
+            space_->ReadLock();
+            const bool occupied = space_->HasImage(id);
+            space_->ReadUnlock();
+            if (occupied) return ErrorCode::VOLUME_ALREADY_EXISTS;
+            record.task = {last_sequence_ + 1, id, report->image_size, report->file_count};
+        } else {
+            const auto ret = LoadReceipt(committed ? adopted : intent, id, record);
+            if (ret != ErrorCode::SUCCESS) return ret;
+            if (report && (report->file_count != record.task.file_count ||
+                           report->image_size != record.task.image_size))
+                return ErrorCode::VOLUME_ALREADY_EXISTS;
+        }
+
+        std::string path = source;
+        if (moved) {
+            const auto ret = space_->GetWriteBundlePath(id, path);
+            if (ret != ErrorCode::SUCCESS) return ret;
+        }
+        auto ret = CheckBundle(path, report, volume_size_, record, first);
+        if (ret != ErrorCode::SUCCESS) return ret;
+        const auto sequence = record.task.sequence;
+        if (!committed && sequence <= last_enqueued_) return ErrorCode::VOLUME_ALREADY_EXISTS;
+
+        if (first) {
+            // 空间已被不可淘汰的 WRITE 占满时，不先落一条启动时无法完成的意图。
+            ret = space_->CheckWriteBundleCapacity(source);
+            if (ret != ErrorCode::SUCCESS) return ret;
+            ret = WriteIntent(intent, record);
+            if (ret != ErrorCode::SUCCESS) return ret;
+        }
+        last_sequence_ = std::max(last_sequence_, sequence);
+        if (committed) {
+            // 已提交记录保证移动和两个父目录的同步已完成。若源目录再次出现须拒绝冲突。
+            if (::lstat(source.c_str(), &st) == 0) return ErrorCode::VOLUME_ALREADY_EXISTS;
+            if (errno != ENOENT) return ErrorCode::IO_ERROR;
+        } else {
+            if (!SyncDirectory(meta_dir_)) return ErrorCode::IO_ERROR;
+            // .preparing 可能停在 rename 之后。重入空间管理器补齐目录同步，核对移动的目录身份。
+            ret = space_->AdoptWriteBundle(id, source);
+            if (ret != ErrorCode::SUCCESS) return ret;
+            ret = space_->GetWriteBundlePath(id, path);
+            if (ret != ErrorCode::SUCCESS) return ret;
+            if (::lstat(path.c_str(), &st) != 0) return ErrorCode::IO_ERROR;
+            if (record.device != st.st_dev || record.inode != st.st_ino) return ErrorCode::VOLUME_ALREADY_EXISTS;
+            ret = RenameExclusive(intent, adopted);
+            if (ret != ErrorCode::SUCCESS) return ret;
+        }
+        // 已入队的卷（含已出队）重投时只核实交接记录及目录，不重复通知。
+        if (sequence > last_enqueued_ && !SyncDirectory(meta_dir_)) return ErrorCode::IO_ERROR;
+        task = std::move(record.task);
+        if (report && sequence > last_enqueued_) task.inode_ids = report->inode_ids;
+        return ErrorCode::SUCCESS;
+    }
+
+    // 与 VolumeManager 的串行交付一致，关闭与重建也不能穿过一次接管。
+    mutable std::mutex mutex_;
+    std::condition_variable available_;
+    std::condition_variable processed_;
+    space_manager::SpaceManager* space_ = nullptr;
+    std::string temp_dir_;
+    std::string meta_dir_;
+    uint64_t volume_size_ = 0;
+    uint64_t last_sequence_ = 0;  // 已分配的最大交接序号，含未完成的交接
+    uint64_t last_enqueued_ = 0;  // 已成功入队的最大序号，出队后仍用于去重
+    uint64_t last_processed_ = 0;
+    bool processing_ = false;
+    ErrorCode processing_error_ = ErrorCode::SUCCESS;
+    std::queue<PackedVolume> pending_;
+    std::string last_failure_;
+};
+
+// ============================================================================
 // 光盘打包领域结构：超级块 / 元数据区 / 镜像记录
 //
 // 光盘文件（vdisc）布局，三个区域均按 block_size_bytes 对齐：
 //   [超级块 DISC_SUPERBLOCK_SIZE]
 //   [元数据区 DiscMetaHeader + N × DiscImageEntry]
-//   [数据区 卷镜像 0][卷镜像 1]...
+//   [逻辑卷 0][64 字节 SHA-256][块填充][逻辑卷 1][64 字节 SHA-256][块填充]...
 //
 // 编码约定与 volume_manager/Serializer 一致：定长字段按本机字节序 memcpy，
 // 尾部保留区补零；字符串写入定长区，不足处补零（天然以 '\0' 结尾），超长截断。
 // ============================================================================
 
 // 光盘格式版本；字段布局或编码方式变化时必须递增。
-constexpr uint32_t DISC_FORMAT_VERSION = 1;
+constexpr uint32_t DISC_FORMAT_VERSION = 2;  // V2 按卷追加 SHA-256，逻辑卷长度不含卷尾。
 
 // 超级块魔数标识 "ZBDC"。
 constexpr uint32_t DISC_SUPERBLOCK_MAGIC = 0x5A424443u;
@@ -1586,6 +2155,7 @@ constexpr uint32_t DISC_IMAGE_RECORD_SIZE = 128;
 constexpr uint32_t DISC_CHECKSUM_SHA256 = 1;
 // SHA-256 十六进制串长度（不含结尾 '\0'）。
 constexpr uint32_t DISC_SHA256_HEX_LENGTH = 64;
+constexpr uint64_t DISC_VOLUME_TRAILER_BYTES = DISC_SHA256_HEX_LENGTH;  // 小写 ASCII，无结尾零
 
 // node_discs_meta 中每张光盘追加块的魔数标识 "ZBDI"。
 constexpr uint32_t DISC_INDEX_MAGIC = 0x5A424449u;
@@ -1612,8 +2182,7 @@ inline std::string ReadFixedString(const uint8_t* field, size_t capacity) {
 /**
  * @brief 元数据区头部：固定 DISC_META_HEADER_SIZE 字节，后跟 entry_count 条镜像记录
  *
- * meta/pending_disc_meta 文件与光盘内的元数据区使用同一编码，
- * 因此待打包文件的内容可直接作为光盘元数据区写入。
+ * 封盘时生成的 disc_<id>_meta 直接作为光盘元数据区的有效内容。
  */
 struct DiscMetaHeader {
     uint32_t magic_number{DISC_META_MAGIC};        // 魔数 "ZBDM"
@@ -1662,10 +2231,12 @@ struct DiscMetaHeader {
  */
 struct DiscImageEntry {
     uint64_t volume_id{0};           // 卷镜像 ID（与 volume_<id>.vimg 一致）
-    uint64_t image_size_bytes{0};    // vimg 实际字节数
+    uint64_t image_size_bytes{0};    // 逻辑镜像长度，独立于磁盘块占用、卷尾和填充
     uint64_t aligned_size_bytes{0};  // 按光盘数据块对齐后占用的字节数
     uint64_t offset_in_disc{0};      // vimg 在光盘文件中的起始偏移
-    std::string sha256_hex;          // vimg 的 SHA-256（64 字符小写十六进制）
+    std::string sha256_hex;          // 已刻录索引使用，V2 盘上记录此字段留空
+    uint32_t metadata_crc{0};         // 交接时核对的 volume.meta CRC，用于流式输出时复核
+    uint32_t plan_crc{0};             // 已核对的区间和源文件信息
 
     // 序列化为固定 DISC_IMAGE_RECORD_SIZE 字节（尾部保留区补零）。
     void Serialize(std::vector<uint8_t>& out) const {
@@ -1684,6 +2255,9 @@ struct DiscImageEntry {
         if (copy_len > 0) {
             std::memcpy(p, sha256_hex.data(), copy_len);
         }
+        p += DISC_SHA256_HEX_LENGTH;
+        std::memcpy(p, &metadata_crc, sizeof(metadata_crc));
+        std::memcpy(p + sizeof(metadata_crc), &plan_crc, sizeof(plan_crc));
     }
 
     // 反序列化；缓冲区长度不符时返回 false。
@@ -1701,8 +2275,256 @@ struct DiscImageEntry {
         std::memcpy(&out.offset_in_disc, p, sizeof(out.offset_in_disc));
         p += sizeof(out.offset_in_disc);
         out.sha256_hex = ReadFixedString(p, DISC_SHA256_HEX_LENGTH);
+        p += DISC_SHA256_HEX_LENGTH;
+        std::memcpy(&out.metadata_crc, p, sizeof(out.metadata_crc));
+        std::memcpy(&out.plan_crc, p + sizeof(out.metadata_crc), sizeof(out.plan_crc));
         return true;
     }
+};
+
+// 排盘只保留卷级信息，文件清单在首次上报完成后释放。
+struct ReadyVolume {
+    uint64_t sequence = 0;
+    DiscImageEntry image;
+};
+
+struct PackReportOutcome {
+    bool ok;
+    uint64_t updated_files;
+};
+
+// 单消费者顺序处理。回调线程只做 PackHandoff 交接，清单检查、上报和排盘都在锁外。
+class PackResultProcessor {
+    using ErrorCode = volumemanager::ErrorCode;
+    using Inodes = std::vector<uint64_t>;
+
+public:
+    using Reporter = std::function<PackReportOutcome(uint64_t, const Inodes&)>;
+    using Consumer = std::function<ErrorCode(ReadyVolume&&, const Inodes&)>;
+
+    PackResultProcessor(PackHandoff& handoff, space_manager::SpaceManager& space,
+                        const std::atomic<bool>& stop)
+        : handoff_(handoff), space_(space), stop_(stop) {}
+
+    // 发布目录已经原子改名，但还未创建 .preparing 时中断。只根据卷头、文件记录和
+    // manifest 恢复原交接信息，压缩源仅做 stat 检查。正常打包仍直接使用回调。
+    ErrorCode RestorePublished(const std::string& path, uint64_t id, volumemanager::PackReport& report) const {
+        volumemanager::VolumeBundleInfo info;
+        auto ret = volumemanager::InspectVolumeBundle(path, id, info);
+        if (ret != ErrorCode::SUCCESS) return ret;
+        uint64_t bytes = 0;
+        auto meta = PackHandoff::OpenRegular(path + "/volume.meta", bytes);
+        std::vector<uint8_t> header(volumemanager::VOLUME_METADATA_SIZE);
+        volumemanager::VolumeMetadata volume;
+        if (!meta || std::fread(header.data(), 1, header.size(), meta.get()) != header.size() ||
+            volumemanager::Serializer::DeserializeVolumeMetadata(header, volume) != ErrorCode::SUCCESS ||
+            volume.volume_size != handoff_.volume_size_ || !volume.file_count)
+            return ErrorCode::INVALID_VOLUME_FORMAT;
+        auto plan = PackHandoff::OpenRegular(path + "/manifest", bytes);
+        constexpr auto row = sizeof(std::array<uint64_t, 4>);
+        if (!plan || bytes < row || bytes % row) return ErrorCode::INVALID_VOLUME_FORMAT;
+        report = {};
+        report.result = ErrorCode::SUCCESS;
+        report.volume_id = id;
+        report.volume_path = path;
+        report.file_count = volume.file_count;
+        report.image_size = info.image_size;
+        report.user_data_size = volume.user_data_size;
+        const PackedVolume task{0, id, info.image_size, volume.file_count, info.metadata_crc};
+        ret = RestoreInodes(path, task, report.inode_ids);
+        if (ret != ErrorCode::SUCCESS) return ret;
+        report.handoff_crc = report.ComputeHandoffCrc(info.metadata_crc, bytes / row - 1);
+        return PackHandoff::CheckReport(report, path, handoff_.volume_size_);
+    }
+
+    void Run(const Reporter& report, const Consumer& consume) {
+        while (!stop_.load(std::memory_order_relaxed)) {
+            const auto task = handoff_.WaitPop();
+            if (!task) return;
+            std::string detail;
+            ErrorCode ret;
+            try {
+                ret = Process(*task, report, consume, detail);
+            } catch (const std::bad_alloc&) {
+                ret = ErrorCode::OUT_OF_MEMORY;
+            } catch (const std::exception& ex) {
+                detail += std::string(" what=") + ex.what();
+                ret = ErrorCode::IO_ERROR;
+            } catch (...) {
+                ret = ErrorCode::IO_ERROR;
+            }
+            handoff_.Finish(*task, ret, detail);
+            // 保留 .state 和 WRITE 目录。顺序消费不能跳过出错卷。
+            if (ret != ErrorCode::SUCCESS) return;
+        }
+    }
+
+private:
+    ErrorCode Process(const PackedVolume& task, const Reporter& report, const Consumer& consume,
+                      std::string& detail) {
+        detail = "stage=locate";
+        std::string path;
+        auto ret = space_.GetWriteBundlePath(task.volume_id, path);
+        if (ret != ErrorCode::SUCCESS) return ret;
+
+        ReadyVolume ready;
+        ready.sequence = task.sequence;
+        ready.image.volume_id = task.volume_id;
+        ready.image.image_size_bytes = task.image_size;
+        ready.image.metadata_crc = task.metadata_crc;
+        detail = "stage=index";
+        Inodes recovered;
+        if (!task.inode_ids) {
+            ret = RestoreInodes(path, task, recovered);
+            if (ret != ErrorCode::SUCCESS) return ret;
+        }
+        const auto& inodes = task.inode_ids ? *task.inode_ids : recovered;
+        if (inodes.size() > 1 && std::unordered_set<uint64_t>(inodes.begin(), inodes.end()).size() != inodes.size())
+            return ErrorCode::INVALID_VOLUME_FORMAT;
+
+        detail = "stage=inspect";
+        volumemanager::VolumeBundleInfo info;
+        ret = volumemanager::InspectVolumeBundle(path, task.volume_id, info);
+        if (ret != ErrorCode::SUCCESS) return ret;
+        if (info.image_size != task.image_size || info.metadata_crc != task.metadata_crc)
+            return ErrorCode::INVALID_VOLUME_FORMAT;
+        ready.image.plan_crc = info.plan_crc;
+
+        detail = "stage=report";
+        ret = ReportOnce(task, info.plan_crc, inodes, report, detail);
+        if (ret != ErrorCode::SUCCESS) return ret;
+        if (stop_.load(std::memory_order_relaxed)) return ErrorCode::MANAGER_NOT_READY;
+        detail = "stage=ready";
+        return consume(std::move(ready), inodes);
+    }
+
+    // 重启时 .state 只包含卷级定位信息，按回调相同的规则重建上报名单。
+    ErrorCode RestoreInodes(const std::string& path, const PackedVolume& task, Inodes& inodes) const {
+        using volumemanager::Serializer;
+        std::ifstream input(path + "/volume.meta", std::ios::binary);
+        std::vector<uint8_t> header(volumemanager::VOLUME_METADATA_SIZE);
+        if (!input.read(reinterpret_cast<char*>(header.data()), header.size())) return ErrorCode::IO_ERROR;
+        volumemanager::VolumeMetadata volume;
+        if (Serializer::DeserializeVolumeMetadata(header, volume) != ErrorCode::SUCCESS ||
+            !Serializer::ValidateVolumeMetadata(volume) || volume.volume_id != task.volume_id ||
+            volume.file_count != task.file_count || volume.metadata_offset != header.size() ||
+            volume.user_data_offset != header.size() + volume.metadata_size ||
+            volume.user_data_offset > task.image_size ||
+            volume.user_data_size != task.image_size - volume.user_data_offset)
+            return ErrorCode::INVALID_VOLUME_FORMAT;
+
+        const auto meta_bytes = volume.user_data_offset;
+        uint64_t cursor = header.size(), offset = meta_bytes;
+        for (uint32_t i = 0; i < task.file_count; ++i) {
+            if (stop_.load(std::memory_order_relaxed)) return ErrorCode::MANAGER_NOT_READY;
+            // 跳过二进制 global_metadata，不把它复制到队列或 RPC。
+            volumemanager::FileIndex file;
+            const auto ret = Serializer::ReadFileIndex(input, cursor, meta_bytes, file);
+            if (ret != ErrorCode::SUCCESS) return ret;
+            if (!file.inode_id || file.volume_id != task.volume_id ||
+                file.offset_in_volume != offset || file.compressed_size > task.image_size - offset ||
+                file.file_size > file.total_file_size)
+                return ErrorCode::INVALID_VOLUME_FORMAT;
+            offset += file.compressed_size;
+            if (file.IsFrontFragment()) {
+                if (task.file_count != 1) return ErrorCode::INVALID_VOLUME_FORMAT;
+                continue;
+            }
+            if (!file.volume_table.empty()) {
+                if (file.file_size == file.total_file_size || file.volume_table.size() < 2 ||
+                    file.volume_table.back() != task.volume_id)
+                    return ErrorCode::INVALID_VOLUME_FORMAT;
+            }
+            inodes.push_back(file.inode_id);  // 含空文件和单卷多帧文件
+        }
+        if (cursor != meta_bytes || offset != task.image_size) return ErrorCode::INVALID_VOLUME_FORMAT;
+        return ErrorCode::SUCCESS;
+    }
+
+    // 与交接记录分开保存，避免改写 .state。先同步 Reporting，再调用 MDS。
+    // 若服务端可能已提交部分 inode，重启也不得自动重发或推进到排盘。
+    enum Status : uint64_t { Local = 1, Reporting, Reported, Uncertain };
+    static constexpr uint64_t kResultV1 = 0x5a42524553550001ULL;
+    static constexpr uint64_t kResultV2 = 0x5a42524553550002ULL;
+    // V2 在上报时仅记录清单校验值。SHA-256 在实际刻录时计算并输出到卷尾。
+    static constexpr size_t kStatus = 7;
+    static constexpr size_t kUpdated = kStatus + 1;
+    using ResultBytes = std::array<uint64_t, kUpdated + 2>;
+
+    ErrorCode ReportOnce(const PackedVolume& task, uint32_t plan_crc, const Inodes& inodes,
+                         const Reporter& report, std::string& detail) const {
+        const auto path = handoff_.meta_dir_ + "/pack_" + std::to_string(task.volume_id) + ".result";
+        ResultBytes raw{kResultV2, task.sequence, task.volume_id, task.image_size,
+                        task.metadata_crc, inodes.size(), plan_crc};
+        const bool send = report && !inodes.empty();
+        struct stat st {};
+        const bool exists = ::lstat(path.c_str(), &st) == 0;
+        if (!exists && errno != ENOENT) return ErrorCode::IO_ERROR;
+        if (exists) {
+            uint64_t size = 0;
+            auto file = PackHandoff::OpenRegular(path, size);
+            if (!file) return ErrorCode::IO_ERROR;
+            ResultBytes saved{};
+            if (size == sizeof(saved)) {
+                if (std::fread(saved.data(), 1, sizeof(saved), file.get()) != sizeof(saved) ||
+                    saved.back() != PackHandoff::ReceiptChecksum(saved) ||
+                    !std::equal(raw.begin(), raw.begin() + kStatus, saved.begin()))
+                    return ErrorCode::INVALID_VOLUME_FORMAT;
+            } else {
+                // 已存在的第三阶段上报回执仍有效，不为升级重复上报或重读载荷。
+                std::array<uint64_t, 17> v1{};
+                if (size != sizeof(v1) || std::fread(v1.data(), 1, sizeof(v1), file.get()) != sizeof(v1) ||
+                    v1.front() != kResultV1 || v1.back() != PackHandoff::ReceiptChecksum(v1) ||
+                    !std::equal(raw.begin() + 1, raw.begin() + 6, v1.begin() + 1))
+                    return ErrorCode::INVALID_VOLUME_FORMAT;
+                saved[kStatus] = v1[14];
+                saved[kUpdated] = v1[15];
+            }
+            if (saved[kStatus] == Reported && saved[kUpdated] == inodes.size() && send)
+                return ErrorCode::SUCCESS;
+            if (saved[kStatus] == Reporting || saved[kStatus] == Uncertain) {
+                detail += " unconfirmed updated_files=" + std::to_string(saved[kUpdated]) +
+                          " expected=" + std::to_string(inodes.size());
+                return ErrorCode::PACK_FAILED;
+            }
+            if (saved[kStatus] == Local && !saved[kUpdated] && !send) return ErrorCode::SUCCESS;
+            // 本地卷号与 MDS 分配的卷号不能在重启时互换。
+            detail += " incompatible result or reporting mode";
+            return ErrorCode::INVALID_VOLUME_FORMAT;
+        }
+
+        auto persist = [&](Status status, uint64_t updated, bool replace) {
+            raw[kStatus] = status;
+            raw[kUpdated] = updated;
+            raw.back() = PackHandoff::ReceiptChecksum(raw);
+            auto ret = PackHandoff::WriteRecord(path, raw, replace);
+            if (ret == ErrorCode::SUCCESS && !PackHandoff::SyncDirectory(handoff_.meta_dir_))
+                ret = ErrorCode::IO_ERROR;
+            return ret;
+        };
+        if (stop_.load(std::memory_order_relaxed)) return ErrorCode::MANAGER_NOT_READY;
+        if (!send) return persist(Local, 0, false);
+        auto ret = persist(Reporting, 0, false);
+        if (ret != ErrorCode::SUCCESS) return ret;
+        if (stop_.load(std::memory_order_relaxed)) {
+            // 确知尚未发出 RPC，撤销本次独占创建的意图，重启后可安全重试。
+            if (::unlink(path.c_str()) != 0 || !PackHandoff::SyncDirectory(handoff_.meta_dir_))
+                return ErrorCode::IO_ERROR;
+            return ErrorCode::MANAGER_NOT_READY;
+        }
+        const auto reply = report(task.volume_id, inodes);
+        const bool confirmed = reply.ok && reply.updated_files == inodes.size();
+        if (!confirmed)
+            detail += " unconfirmed updated_files=" + std::to_string(reply.updated_files) +
+                      " expected=" + std::to_string(inodes.size());
+        ret = persist(confirmed ? Reported : Uncertain, reply.updated_files, true);
+        if (ret != ErrorCode::SUCCESS) return ret;
+        return confirmed ? ErrorCode::SUCCESS : ErrorCode::PACK_FAILED;
+    }
+
+    PackHandoff& handoff_;
+    space_manager::SpaceManager& space_;
+    const std::atomic<bool>& stop_;
 };
 
 /**
@@ -1752,7 +2574,7 @@ struct DiscIndexHeader {
         std::memcpy(&out.disc_id, p, sizeof(out.disc_id));
 
         return out.magic_number == DISC_INDEX_MAGIC &&
-               out.format_version == DISC_FORMAT_VERSION &&
+               (out.format_version == 1 || out.format_version == DISC_FORMAT_VERSION) &&
                out.record_size == DISC_IMAGE_RECORD_SIZE;
     }
 };
@@ -1788,6 +2610,7 @@ struct DiscSuperblock {
     uint64_t metadata_size{0};                      // 元数据区大小（字节）
     uint64_t data_offset{0};                        // 数据区起始偏移
     std::string path_prefix;                        // 镜像公共路径前缀
+    uint32_t metadata_crc{0};                       // V2 元数据区有效字节的 CRC，不含填充
 
     // 序列化为固定 DISC_SUPERBLOCK_SIZE 字节（含 path_prefix 定长区，其余补零）。
     void Serialize(std::vector<uint8_t>& out) const {
@@ -1822,6 +2645,9 @@ struct DiscSuperblock {
         if (copy_len > 0) {
             std::memcpy(p, path_prefix.data(), copy_len);
         }
+        std::memcpy(p + DISC_PATH_PREFIX_CAPACITY, &metadata_crc, sizeof(metadata_crc));
+        const uint32_t crc = ::crc32(0, out.data(), DISC_SUPERBLOCK_SIZE - sizeof(uint32_t));
+        std::memcpy(out.data() + DISC_SUPERBLOCK_SIZE - sizeof(crc), &crc, sizeof(crc));
     }
 
     // 反序列化；缓冲区过短或魔数 / 格式版本不符时返回 false。
@@ -1853,8 +2679,11 @@ struct DiscSuperblock {
         std::memcpy(&out.data_offset, p, sizeof(out.data_offset));
         p += sizeof(out.data_offset);
         out.path_prefix = ReadFixedString(p, DISC_PATH_PREFIX_CAPACITY);
-
-        return out.magic_number == DISC_SUPERBLOCK_MAGIC &&
+        std::memcpy(&out.metadata_crc, p + DISC_PATH_PREFIX_CAPACITY, sizeof(out.metadata_crc));
+        uint32_t crc = 0;
+        std::memcpy(&crc, in.data() + DISC_SUPERBLOCK_SIZE - sizeof(crc), sizeof(crc));
+        return crc == ::crc32(0, in.data(), DISC_SUPERBLOCK_SIZE - sizeof(crc)) &&
+               out.magic_number == DISC_SUPERBLOCK_MAGIC &&
                out.format_version == DISC_FORMAT_VERSION;
     }
 };
@@ -1871,7 +2700,7 @@ struct DiscSuperblock {
 //
 // 编码约定与 volume_manager/Serializer、DiscMetaHeader 一致：定长字段按本机字节序
 // memcpy，变长字符串用「u32 长度 + 字节」；解析侧全部带边界检查，截断 / 越界一律
-// 返回 false（不抛异常、不读越界），由调用方按「放弃该段」处理，不阻塞启动。
+// 返回 false。V2 在应用任何段之前先核验整个段区的 CRC32，仍兼容 V1。
 //
 // 段缺失即表示对应状态为空，因此新增段天然向后兼容；字段布局变化时递增
 // RUNTIME_STATE_FORMAT_VERSION。
@@ -1889,7 +2718,7 @@ enum class RuntimeStateLoadResult {
 // 快照文件魔数标识 "ZBRS"。
 constexpr uint32_t RUNTIME_STATE_MAGIC = 0x5A425253u;
 // 快照格式版本；字段布局或编码方式变化时必须递增。
-constexpr uint32_t RUNTIME_STATE_FORMAT_VERSION = 1;
+constexpr uint32_t RUNTIME_STATE_FORMAT_VERSION = 2;
 // 快照文件头固定大小（字节），须与 RuntimeStateMetaHeader::Serialize 的写入顺序一致。
 constexpr uint32_t RUNTIME_STATE_HEADER_SIZE = 4 + 4 + 4 + 4 + 8;
 // 单个 section 头固定大小（字节）：[tag u32][payload_len u64]。
@@ -1903,7 +2732,7 @@ enum class RuntimeStateSectionTag : uint32_t {
     kQueues = 4,           // zip / cd_read / cd_burn 三个任务队列的 FIFO 内容
     kArchiveQueue = 5,     // archive_task_queue_ + 归档下载断点
     kVolumeReadIndex = 6,  // volume_read_index_（volume_id → task_id 集合）
-    kPendingFiles = 7,     // volume_manager_ 的 pending_files_ / pending_size_
+    kPendingFiles = 7,     // 旧 WRITE 快照保留编号
     kImages = 8,           // space_manager_ 管理表全量快照（volume_id + category，按 LRU 由旧到新）
     kDiscUsage = 9,        // cd_manager 的已使用光盘数（总光盘数由启动配置决定，不落盘）
 };
@@ -1915,7 +2744,7 @@ struct RuntimeStateMetaHeader {
     uint32_t magic_number{RUNTIME_STATE_MAGIC};        // 魔数 "ZBRS"
     uint32_t format_version{RUNTIME_STATE_FORMAT_VERSION};  // 格式版本
     uint32_t section_count{0};                         // section 数量
-    uint32_t reserved{0};                              // 保留（补零）
+    uint32_t reserved{0};                              // V2 为全部 section 的 CRC32，V1 保留
     uint64_t created_at_ms{0};                         // 快照生成时刻（epoch 毫秒）
 
     // 序列化为固定 RUNTIME_STATE_HEADER_SIZE 字节。
@@ -1950,7 +2779,7 @@ struct RuntimeStateMetaHeader {
         std::memcpy(&out.created_at_ms, p, sizeof(out.created_at_ms));
 
         return out.magic_number == RUNTIME_STATE_MAGIC &&
-               out.format_version == RUNTIME_STATE_FORMAT_VERSION;
+               (out.format_version == 1 || out.format_version == RUNTIME_STATE_FORMAT_VERSION);
     }
 };
 
@@ -2145,7 +2974,7 @@ inline bool ParseWRTaskBlob(const uint8_t* data, size_t size, WR_task::WRTask& o
         return false;
     }
     if (type > static_cast<uint32_t>(WR_task::WRTaskType::ARCHIVE_FLUSH) ||
-        state > static_cast<uint32_t>(WR_task::WRTaskState::FAILED)) {
+        state > static_cast<uint32_t>(WR_task::WRTaskState::BURN_FINALIZING)) {
         return false;
     }
 
@@ -2196,13 +3025,16 @@ inline bool ParseWRTaskBlob(const uint8_t* data, size_t size, WR_task::WRTask& o
     return true;
 }
 
+// 文件数最高位保存批尾标记。单个快照 blob 长度为 u32，每项至少 32 字节，
+// 老快照的合法计数不会占用此位，并保持原有长度和截断检查。
+inline constexpr uint32_t kArchiveBatchEnd = 1u << 31;
 // 编码一批归档文件元数据（对应 SendArchiveMetadataRequest）：batch_id + files 全量字段。
 // target_node_id / target_disk_id 是恢复后重新下载文件的唯一定位依据，必须落盘。
 inline std::vector<uint8_t> SerializeArchiveRequestBlob(const SendArchiveMetadataRequest& request) {
     std::vector<uint8_t> out;
     out.reserve(64 + request.files.size() * 80);
     AppendU64(out, request.batch_id);
-    AppendU32(out, static_cast<uint32_t>(request.files.size()));
+    AppendU32(out, static_cast<uint32_t>(request.files.size()) | (request.end_of_batch ? kArchiveBatchEnd : 0));
     for (const ArchiveFileInfo& file : request.files) {
         AppendU64(out, file.inode_id);
         AppendU64(out, file.size);
@@ -2225,6 +3057,8 @@ inline bool ParseArchiveRequestBlob(const uint8_t* data,
         return false;
     }
 
+    const bool end_of_batch = (file_count & kArchiveBatchEnd) != 0;
+    file_count &= ~kArchiveBatchEnd;
     // 计数合理性校验：每个文件至少占 3 个 u64 定长字段（24 字节）+ 两个字符串
     // 长度前缀（8 字节）= 32 字节。截断数据误读出的巨大计数必须先被拒绝，
     // 否则 reserve 会抛 std::length_error / std::bad_alloc。
@@ -2234,6 +3068,7 @@ inline bool ParseArchiveRequestBlob(const uint8_t* data,
 
     SendArchiveMetadataRequest parsed;
     parsed.batch_id = batch_id;
+    parsed.end_of_batch = end_of_batch;
     parsed.files.reserve(file_count);
     for (uint32_t i = 0; i < file_count; ++i) {
         ArchiveFileInfo file;

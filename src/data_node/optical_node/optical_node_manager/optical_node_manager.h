@@ -5,6 +5,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
 #include <optional>
 #include <queue>
@@ -27,17 +28,16 @@ namespace zb::metrics { class NodeMetricsCollector; }
 namespace optical_node_manager {
 
 // 顶层读写管理：协调 volume_manager 缓存、cd_manager 异步光盘调度与后台工作线程。
-class OpticalNodeManager {
+class OpticalNodeManager : private volumemanager::IPackReporter {
 public:
     // #region 1. 构造 / 析构
 
     // volume_options 指定单卷容量、临时盘倍率、写缓存、分片参数和工作线程数。
     // root_dir / capacity_in_images / available_id_count 为启动所需的工作目录、
-    // image_dir 镜像数上限与可用 ID 池容量上限（volume_id / disk_id 两个池共用该上限）。
+    // image_dir 的标准卷容量倍数与可用 ID 池容量上限（volume_id / disk_id 两个池共用）。
     // disc_capacity_bytes / standard_images_per_disc / disc_block_size_bytes 为光盘有关参数
     // （单张光盘容量上限、标准镜像数基线、数据块对齐大小）。
-    // max_write_images 为下载侧背压阈值：image_dir 中允许同时存在的写镜像数上限，
-    // 超过即暂停下载原始文件（须大于单盘可容纳的镜像数，否则无法封盘）。
+    // max_write_images 乘单卷容量得到下载软水位，有刻录任务可释放空间时暂停新下载。
     // scheduler_addr 为 scheduler 服务地址，供归档线程查询全量节点视图（node_id→address）。
     // cd_manager_config 为光盘库/模拟参数（光驱数、机械臂数、总光盘数、刻录与读盘带宽、
     // 动作耗时、机械臂速度、货架几何等），由上层从节点配置逐项透传；InitializeDir 仅
@@ -56,7 +56,7 @@ public:
     // Configure before Run; empty address retains standalone local-ID mode.
     void ConfigureArchiveMds(const std::string& address, const std::string& node,
                              const std::string& node_address);
-    ~OpticalNodeManager();
+    ~OpticalNodeManager() override;
 
     OpticalNodeManager(const OpticalNodeManager&) = delete;
 
@@ -105,8 +105,8 @@ public:
 
     // 正常关机：停止后台工作线程并停掉 cd_manager，然后把运行期内存态
     // （task_map_ / 各任务队列 / ID 计数器与可用 ID 池 / 归档下载断点 /
-    //  未封盘文件集 / 镜像管理表）原子写入 log/runtime_state_snapshot，
-    // 供下次 Run() 恢复关机前未完成的任务。快照结束后释放卷管理器。
+    //  镜像管理表）原子写入 log/runtime_state_snapshot，
+    // 供下次 Run() 恢复关机前未完成的任务。生成快照前等卷管理器内部线程退出。
     //
     // 幂等：已 STOPPED 或从未 Run 过时直接返回 true。
     // kStartFailed 下只收尾不落盘——此时 runtime_state_snapshot 可能仍是上次未消费的
@@ -162,7 +162,6 @@ public:
 private:
     std::string archive_mds_address_, archive_node_id_, archive_node_address_;
     uint64_t AllocateArchiveId(bool image);
-    volumemanager::ErrorCode FlushArchiveTail();
 
     // #endregion
 
@@ -174,6 +173,8 @@ private:
 
     // #region 2. 生命周期（启动 / 关机）
 
+    // 重启时只从持久化状态恢复，关闭的队列与上次运行的任务不能继续使用。
+    void ResetForRestart();
     // 启动 cd_manager 与后台工作线程；任一失败回滚并返回 false。
     bool StartBackgroundWorkers();
 
@@ -195,7 +196,7 @@ private:
     // 从 meta/node_discs_meta 重建「镜像 → 光盘」定位索引 disc_image_index_：
     // 按「32B 块头 + N×128B 记录」顺序扫描追加块，恢复 volume_id → vdisc 偏移。
     // 文件不存在（首次启动）视为空索引；尾部截断 / 块头损坏时保留已解析部分，
-    // 只写 sidecar 原因，不阻塞启动。
+    // 启动前用成功回执核对残块，无法安全续写时阻止重放。
     void RebuildDiscImageIndex();
     // #endregion
 
@@ -208,43 +209,39 @@ private:
     // 失败返回 false，原因写在 last_sidecar_failure_reason_buf_，不影响关机流程。
     bool PersistRuntimeState();
 
-    // 读回 meta/pending_disc_meta，恢复 pending_disc_entries_（未封盘光盘的镜像集合）。
-    // 文件不存在（首次启动 / 关机时没有待封盘镜像）视为空集，不是错误。
-    // 其中每条镜像是否仍在磁盘上，由 ReconcileAndReplay 后续核对。
-    void LoadPendingDiscMeta();
+    // 尚未交接的卷、成功回执及仿真文件可能占有快照未记录的编号。
+    struct RecoveryIds {
+        std::unordered_set<uint64_t> volumes, discs;
+    };
+    bool DiscoverRecoveryFiles(RecoveryIds& reserved);
 
     // 读回 log/runtime_state_snapshot，恢复关机前的内存态：任务表 / 三个任务队列 /
-    // ID 计数器与可用 ID 池 / 归档队列与下载断点 / 卷读索引 / 未封盘文件集 / 镜像管理表。
-    // 成功后把快照改名为 .loaded，保证只重放一次。返回是否载入了快照。
+    // ID 计数器与可用 ID 池 / 归档队列与下载断点 / 卷读索引 / 镜像管理表。
+    // 这里只加载，所有盘片验证通过后再消费快照。
     //
     // 快照缺失（首次启动 / 上次异常退出）或某段损坏都不阻塞启动：
-    // 各段独立解析，坏段丢弃并记 sidecar，其余段照常恢复。
+    // V2 校验和或分段边界错误时整体舍弃快照，依靠盘上记录恢复。
     //
     // 无论有无快照都会执行 ID 计数与可用 ID 池的对齐：若快照缺失而计数器仍从 1 重来，
     // MoveFrom 的 rename 会直接覆盖 image/ 中已有的 volume_<id>.vimg，故对齐是必须的。
-    RuntimeStateLoadResult LoadRuntimeState();
+    RuntimeStateLoadResult LoadRuntimeState(RecoveryIds reserved);
+    bool ConsumeRuntimeSnapshot();
 
-    // 恢复后的一致性校验与幂等补齐，在 StartBackgroundWorkers() 之前单线程执行。
-    // 覆盖三类「磁盘残留但内存态已丢」的场景：
-    //   A. 封印后未刻完：meta/disc_<id>_meta 在、vdisc 不在，且没有活跃刻录任务
-    //      → 重新提交该盘刻录（写镜像都还在，回调会重新物化 vdisc）；
-    //   B. 物化完成但索引缺失：vdisc 在、node_discs_meta 未登记 → 补登记并同步内存索引，
-    //      顺带补一次写镜像释放（物化中途释放失败时留下的残项）；
-    //   C. 半截物化：disc_<id>.vdisc.tmp 残留 → 删除；
-    //      若该盘的部分卷镜像已被释放（物化中途进程消失），数据不可恢复 → 只记 sidecar。
-    void ReconcileAndReplay();
+    // 已封盘的卷由刻录回执管理，重启时从打包队列排除。
+    volumemanager::ErrorCode OpenPackHandoff(space_manager::SpaceManager& space);
+    // 启动前按封盘文件和刻录回执恢复任务，区分待刻录及待收尾的光盘。
+    bool ReconcileAndReplay();
 
     // 把一张光盘登记进「已刻录光盘」索引：幂等地追加 meta/node_discs_meta 并同步
     // 内存索引 disc_image_index_。若该盘的全部 volume_id 已按同一 disk_id 登记过
     //（回调被重放 / 崩溃后重跑），跳过追加只同步内存索引。
-    // 由 OnCDBurnComplete 与 ReconcileAndReplay 共用，保证两条路径的登记语义一致。
     bool IndexBurnedDisc(uint64_t disc_id,
                          const std::string& disk_id,
                          const std::vector<DiscImageEntry>& entries);
 
     // 把一张光盘的元数据块（DiscIndexHeader + 镜像记录）以追加方式写入
     // meta/node_discs_meta：记录该盘全部镜像的偏移 / 大小 / SHA-256，供读回时定位。
-    // 刻录完成后由 OnCDBurnComplete 调用。
+    // 由 BurnResultProcessor 持有索引锁调用。
     bool AppendToNodeDiscsMeta(uint64_t disc_id, const std::vector<DiscImageEntry>& entries);
     // #endregion
 
@@ -253,25 +250,16 @@ private:
     // 分配单调递增的 task_id。
     uint64_t GenerateTaskId();
 
-    // 本地递增生成一个可用 volume_id（对应 MDS 的 image_id）。
-    // MDS 的 AllocateAvailableImageId 尚未实现，暂由节点自行分配作为替代；
-    // 本地序号与 MDS 分配的 image_id 数值空间不做隔离，接入 MDS 后需整体替换。
+    // 仅由补号线程调用。集成模式向 MDS 申请 image_id，独立模式本地递增。
     uint64_t GenerateVolumeId();
 
-    // 本地递增生成一个 disk_id（对应 MDS 的 disc_id）。
-    // MDS 的 AllocateAvailableDiscId 尚未实现，且光盘库刻录细节未完善，
-    // 该值当前仅作为光盘级刻录任务（DISC_BURN）与超级块的占位标识，
-    // 不参与实际调度语义。任务中的 disk_id 字段取其十进制字符串形式。
+    // 盘号由 MDS 分配，独立模式本地递增。
     uint64_t GenerateDiskId();
 
-    // 取用 volume_id 前补齐 available_volume_ids：元素数少于 available_id_count_ 时，
-    // 循环本地生成（GenerateVolumeId），直到达到该数量。
-    // 仅 ZipTaskProcessor 调用，单线程访问队列，无需加锁。
+    // 后台预取卷号，池满时休眠，取号失败后等下一次请求再尝试。
     void EnsureAvailableVolumeIds();
 
-    // 取用 disk_id 前补齐 available_disk_ids：元素数少于 available_id_count_ 时，
-    // 循环本地生成（GenerateDiskId），直到达到该数量；与 volume_id 池共用同一容量上限。
-    // 仅 ZipTaskProcessor 调用（封印的唯一调用方），单线程访问队列，无需加锁。
+    // 盘号池由 pending_disc_mutex_ 保护，远端按需申请，本地批量预取。
     void EnsureAvailableDiskIds();
 
     // 更新任务状态；终态保护（FINISH/FAILED 不再回退中间态）。
@@ -316,13 +304,16 @@ private:
     // 消费 cd_read_task_queue_，把 CD_READ 任务提交给 cd_manager。
     void CDReadTaskProcessor();
 
-    // 消费 zip_task_queue_：READ 走缓存 / MountVolume / 异步等待；WRITE 走压缩封装。
+    // 消费 zip_task_queue_ 中的读任务及旧快照中尚未处理的批尾请求。
     void ZipTaskProcessor();
+
+    // 按交接序号检查卷清单、上报文件入口并持久化排盘结果。
+    void ProcessPackResults();
 
     // 消费 cd_burn_task_queue_，将刻录任务提交给 cd_manager。
     void CDBurnTaskProcessor();
 
-    // 并行从热节点下载到 raw，完整文件或完整帧直接交给卷管理器。
+    // 并行从热节点下载到 raw，接收结束后在归档线程内完成批尾封卷与封盘。
     void ArchiveTaskProcessor();
 
     // 清理线程主体：周期性扫描 task_map_，移除 FINISH 终态任务（含 inode 索引清理）。
@@ -344,49 +335,51 @@ private:
 
     // #region 9. 压缩 / 打包与封盘
 
-    // 封装触发后调用：扫描 temp_dir_ 剩余 temp_*.compressed，与待打包集合 diff，
-    // 从集合移除本次已打包的 inode_id，并把 volume_id → inode_ids 对应关系打印到控制台
-    // 集成模式同步上报 MDS，返回 false 表示上报失败。
-    bool ReportPackedInodes(const std::string& volume_id);
+    // 卷管理器在封卷前申请卷号，发布后以回调返回值确认卷目录的交接。
+    volumemanager::ErrorCode RequestVolumeId(uint64_t& volume_id) override;
+    volumemanager::ErrorCode OnPackFinished(const volumemanager::PackReport& report) override;
 
-    // 把已登记到 image_dir_ 的写镜像纳入待打包光盘：
-    //   1) 计算 vimg 实大小与 SHA-256，构造 DiscImageEntry；
-    //   2) 若加入后超出光盘容量，先把当前待打包集合封印为一张光盘
-    //      （见 SealPendingDiscAndSubmitBurn）；
-    //   3) 追加进 pending_disc_entries_，按光盘布局回填 aligned_size_bytes /
-    //      offset_in_disc，并原子重写 meta/pending_disc_meta。
-    // 仅 ZipTaskProcessor 调用（单线程）；失败返回对应错误码。
-    volumemanager::ErrorCode AccumulatePackedImage(const std::string& image_path,
-                                                   uint64_t volume_id);
+    // 上报完整文件和跨卷尾卷的 inode，保留 MDS 实际更新数供确认。
+    PackReportOutcome ReportPackedInodes(uint64_t volume_id, const std::vector<uint64_t>& inodes);
 
-    // 把 pending_disc_entries_ 按「元数据区头 + 定长记录」编码后写入
-    // meta/pending_disc_meta；先写 .tmp 再 rename，避免中断后留下半截元数据。
-    volumemanager::ErrorCode PersistPendingDiscMeta();
+    volumemanager::ErrorCode FlushArchiveTail();
+    bool ProcessArchiveFlush(uint64_t task_id);
 
-    // 把当前待打包集合封印为一张光盘：分配 disk_id、定稿该盘元数据（按布局回填
-    // 偏移）并改名为 meta/disc_<disk_id>_meta，随后提交光盘级刻录任务（DISC_BURN）；
-    // 成功后清空 pending_disc_entries_。
-    // 注意：光盘文件（vdisc）此时**不**生成——镜像数据在刻录完成回调
-    // OnCDBurnComplete 中逐个写入 vdisc 并逐个释放，见 WriteVdiscAndReleaseImages。
-    // 仅 ZipTaskProcessor 调用（单线程）。
+    // 顺序积累已上报卷。重启时由交接记录和上报回执重放，封盘时才固化布局。
+    volumemanager::ErrorCode AccumulatePackedImage(const ReadyVolume& ready);
     volumemanager::ErrorCode SealPendingDiscAndSubmitBurn();
+    // 调用方持有 pending_disc_mutex_，直到元数据定稿、任务入队和清空待封盘集合。
+    volumemanager::ErrorCode SealPendingDiscLocked();
+    volumemanager::ErrorCode CheckPendingDiscLocked();
+    uint64_t DiscDataCapacity(uint64_t count) const;
+    bool CanAppendToDiscLocked(uint64_t aligned_bytes) const;
+    void ClearPendingDiscLocked();
+    // 仅在已排盘卷无法再靠正常刻录释放空间时使用。blocked 指本次交接空间不足的卷目录。
+    volumemanager::ErrorCode SealUnderPressureLocked(const std::string& blocked = {});
+    uint64_t CreateDiscBurnTask(uint64_t disc_id, const std::vector<DiscImageEntry>& entries, uint64_t bytes);
     // #endregion
 
     // #region 10. 刻录与物化
 
-    // 把 WRTask 包装为 cd_manager 的 BurnRequest 并提交（含真实文件大小）。
+    // 请求按盘提供数据源。把输出回调交给光盘库后，节点不持有驱动或仿真文件句柄。
+    cd_manager_sim::BurnRequest MakeBurnRequest(const WR_task::WRTask& task);
     bool SubmitCDBurnTaskToCDManager(const WR_task::WRTask& task);
-
-    // cd_manager 刻录完成回调：释放对应写镜像。
     void OnCDBurnComplete(const cd_manager_sim::BurnCompleteEvent& event);
 
-    // 把 [超级块][元数据区][镜像数据区] 拼接为一个光盘文件，边写边释放：
-    // 每写入一个镜像后立即调用 RemoveWriteImage 删除 image_dir_ 内的 vimg 副本。
-    // 镜像按 entries 顺序从 image_dir_ 逐个读取；先写 .tmp 再 rename。
-    // 由 OnCDBurnComplete（刻录完成）调用。
-    bool WriteVdiscAndReleaseImages(const std::string& vdisc_path,
-                                    const std::vector<DiscImageEntry>& entries,
-                                    uint64_t disc_id);
+    // 流输出成功只提供摘要。光盘库确认成功后才持久化，并移交给单个后台线程。
+    struct BurnResult {
+        uint64_t task_id = 0;
+        uint64_t disc_id = 0;
+        std::vector<DiscImageEntry> entries;
+        bool persisted = false;
+        bool reported = false;
+    };
+    bool SaveBurnResult(const BurnResult& result) const;
+    bool LoadBurnResult(uint64_t id, BurnResult& result) const;
+    void QueueBurnResult(BurnResult result, unsigned delay_seconds = 0);
+    void BurnResultProcessor();
+    using BurnReporter = std::function<bool(const std::string&, const std::vector<DiscImageEntry>&)>;
+    bool FinalizeBurn(BurnResult& result, const BurnReporter& report);
 
     // 第二次上报（镜像 → 光盘）：把本盘包含的全部镜像上报给 MDS。
     // 集成模式同步上报 MDS；独立模式只输出日志
@@ -399,7 +392,10 @@ private:
 
     uint64_t RawCacheLimit() const;
     ArchiveBackpressureState GetArchiveBackpressureState() const;
+    bool ArchiveWriteThrottled(uint64_t write_bytes) const;
     bool WaitIfArchiveDownloadThrottled();
+    // blocked 为空时等待可继续下载的容量，否则等待足以接管指定目录的实际空间。
+    volumemanager::ErrorCode WaitForWriteSpace(const std::string& blocked);
     void NotifyArchiveCompressionProgress();
     bool ArchiveFailure(const char* reason, const std::string& detail = {});
 
@@ -427,7 +423,7 @@ private:
     std::unique_ptr<brpc::Channel> scheduler_channel_;
     // real_node 出站 channel 缓存（key = node_address）：仅归档线程访问，懒初始化。
     std::unordered_map<std::string, std::unique_ptr<brpc::Channel>> data_node_channels_;
-    // 等待提交 cd_manager 的刻录任务队列，仅承载 CD_BURN。
+    // 等待提交 cd_manager 的刻录任务队列。
     WR_task::WRTaskQueue* cd_burn_task_queue_;
     // 任务元数据索引（按 task_id）。
     WR_task::WRTaskMap* task_map_;
@@ -438,10 +434,16 @@ private:
     // 读会话表：read_handle -> 会话，并跟踪每个任务的读取引用数。
     ReadSessionTable read_sessions_;
 
-    // 可用 volume_id 的 FIFO 池；容量为 available_id_count_，取用时按需向 MDS 补齐。
+    // 启动前恢复、停机后快照。运行期间补号线程和打包回调共用这把锁。
     std::queue<uint64_t> available_volume_ids;
-    // 可用 disk_id 的 FIFO 池；容量同为 available_id_count_，取用/消费语义与 volume 池一致：
-    // 封印时窥视队首，元数据定稿成功后才 pop（见 SealPendingDiscAndSubmitBurn）。
+    std::mutex volume_id_mutex_;
+    std::condition_variable volume_id_cv_;
+    volumemanager::ErrorCode volume_id_status_{volumemanager::ErrorCode::MANAGER_NOT_READY};
+    uint64_t volume_id_rpc_id_{0};  // 在途补号 RPC 的 brpc::CallId，停机时用于取消
+    uint64_t disk_id_rpc_id_{0};  // 封盘申请盘号时的在途 RPC
+    uint64_t burn_report_rpc_id_{0};  // 刻录结果上报，由 volume_id_mutex_ 保护
+    uint64_t pack_report_rpc_id_{0};  // 首次上报使用独立句柄，同样由 volume_id_mutex_ 保护
+    // 光盘 ID 仍在封印时取队首，元数据定稿成功后才 pop。
     std::queue<uint64_t> available_disk_ids;
     // 两个可用 ID 池共用的容量上限（OPTICAL_ARCHIVE_AVAILABLE_ID_COUNT）。
     uint8_t available_id_count_{0};
@@ -456,13 +458,22 @@ private:
     // 卷镜像目录的容量管理 + LRU 淘汰；InitializeDir 阶段构造。
     std::unique_ptr<space_manager::SpaceManager> space_manager_;
 
+    // 回调使用的交接记录和有序通知。生命周期覆盖卷管理器内部的打包线程。
+    PackHandoff pack_handoff_;
+    // 单个打包令牌最多留下一个已发布但尚未交接的卷，由归档线程先于新下载重投。
+    std::optional<volumemanager::PackReport> published_pack_;
+    bool resume_archive_flush_{false};
+
     // 在启动节点线程前配置好 input/、temp/、read/，在线程退出后释放。
     std::unique_ptr<volumemanager::VolumeManager> volume_manager_;
 
-    // 后台工作线程：光盘库读 / 压缩 / 刻录 / 归档。
+    // 后台工作线程：卷号预取 / 打包结果 / 光盘库读 / 压缩 / 刻录 / 归档。
+    std::thread volume_id_thread_;
+    std::thread pack_result_thread_;
     std::thread cd_read_task_thread_;
     std::thread zip_task_thread_;
     std::thread cd_burn_task_thread_;
+    std::thread burn_result_thread_;
     std::thread archive_task_thread_;
     // 清理线程：周期性移除 task_map_ 中的 FINISH 终态任务。
     std::thread cleanup_thread_;
@@ -481,22 +492,35 @@ private:
     // 独立记录盘片索引是否完整重建；不可把“部分索引”作为完整空清单提供给 MDS。
     std::atomic<bool> telemetry_archive_index_ready_{false};
 
-    // 待打包 inode_id 集合：ZipTaskProcessor 在每次 AddFileToCollect 前登记本次 inode，
-    // 封装触发后扫描 temp_dir_ 剩余 temp_*.compressed，diff 出本次被打包的 inode_id 并移除。
-    // 仅 ZipTaskProcessor 单线程访问，仍加锁以满足线程安全要求。
-    std::unordered_set<uint64_t> pending_pack_inode_ids_;
-    std::mutex pending_pack_inode_ids_mutex_;
-
-    // 待打包光盘的镜像元数据：按登记顺序积攒，达到光盘容量后由
-    // SealPendingDiscAndSubmitBurn 封印为一张光盘。
-    // 仅 ZipTaskProcessor 单线程访问，仍加锁以满足线程安全要求。
-    std::vector<DiscImageEntry> pending_disc_entries_;
+    // pending_disc_mutex_ 保护当前盘的交接顺序、卷号索引和已对齐数据量。
+    // 盘元数据区可能随条目数增长，各卷绝对偏移只在封盘时确定。
+    struct PendingDiscEntry {
+        uint64_t volume_id;
+        uint64_t image_size_bytes;
+        uint32_t metadata_crc;
+        uint32_t plan_crc;
+    };
+    std::vector<PendingDiscEntry> pending_disc_entries_;
+    std::unordered_map<uint64_t, size_t> pending_disc_index_;
+    uint64_t pending_disc_data_bytes_{0};  // 包含卷尾与对齐填充，不含盘头和盘元数据
+    // 已封盘但未完成释放的卷，不能再次积累到新盘。
+    std::unordered_map<uint64_t, uint64_t> sealed_volume_sizes_;
+    friend struct DiscAssemblyTest;
     std::mutex pending_disc_mutex_;
 
+    // 首次处理和失败重试按到期时间取出，单盘上报故障不阻塞后续盘的刻录提交。
+    mutable std::mutex burn_result_mutex_;
+    std::condition_variable burn_result_cv_;
+    std::unordered_map<uint64_t, BurnResult> streamed_discs_;
+    std::multimap<std::chrono::steady_clock::time_point, BurnResult> burn_results_;
+    std::string burn_result_error_;
+
     // node_discs_meta 的内存索引：volume_id → 镜像在已刻录光盘中的位置。
-    // 读回时据此定位 vdisc 文件与复制区间；由 OnCDBurnComplete 在追加元数据后同步。
+    // 读回时据此定位 vdisc 文件与复制区间；由 BurnResultProcessor 在追加元数据后同步。
     std::unordered_map<uint64_t, DiscImageLocation> disc_image_index_;
     std::mutex disc_image_index_mutex_;
+    // 只有确实读到残块时，才允许用相符的成功回执补全索引尾部。
+    std::optional<size_t> disc_index_tail_;
 
     // InitializeDir 派生的七个子目录路径。
     std::string root_dir_;
@@ -508,8 +532,8 @@ private:
     std::string meta_dir_;
     std::string log_dir_;
 
-    // 构造函数给出的 image_dir 镜像数上限，InitializeDir 时下发给 space_manager_。
-    uint64_t capacity_in_images_{0};
+    // 启动时由标准卷容量换算的 image_dir 字节上限。
+    uint64_t capacity_bytes_{0};
 
     // 构造函数给出的光盘打包参数：单张光盘容量上限（字节）、单张光盘标准镜像数基线、
     // 光盘数据块对齐大小（字节）。standard_images_per_disc 仅作元数据区预留基线，
@@ -526,10 +550,10 @@ private:
     zb::metrics::NodeMetricsCollector* metrics_cache_hit_{nullptr};
     zb::metrics::NodeMetricsCollector* metrics_disc_{nullptr};
 
-    // 下载侧背压阈值：image_dir 中允许同时存在的写镜像数上限（含「已封印、等刻录释放」的）。
-    uint32_t max_write_images_{1};
+    // 下载软水位。未满容量且没有刻录任务可释放空间时，继续接收以便凑盘。
+    uint64_t max_write_bytes_{0};
 
-    // 下载线程按写镜像数节流，raw 空间由卷管理器独立控制。
+    // 下载线程按写镜像字节数节流，raw 空间由卷管理器独立控制。
     mutable std::mutex archive_backpressure_mutex_;
     std::condition_variable archive_backpressure_cv_;
     std::string archive_failure_;

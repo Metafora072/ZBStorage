@@ -74,6 +74,9 @@ struct FileRecord {
     uint32_t slice_start = 0;
     uint32_t slice_end = 0;          // 排他上界
     std::vector<uint64_t> volume_table; // 跨卷尾部按文件顺序保存全部卷号
+
+    // 完整文件和跨卷尾卷都是读入口，跨卷前卷只推进分片进度。
+    bool IsFrontFragment() const { return file_size < total_file_size && volume_table.empty(); }
 };
 
 struct FileMetadata : FileRecord {

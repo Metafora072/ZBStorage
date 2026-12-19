@@ -33,9 +33,7 @@ uint64_t NowMs() {
 }
 
 // 心跳设备清单所需的静态量（从节点配置取），避免把整个 cfg 传入 reporter。
-// 库存快照只给「镜像个数 / 盘片数」等计数，这里提供换算成字节所需的单卷镜像大小与单盘容量。
 struct HeartbeatInventoryConfig {
-    uint64_t volume_size_bytes{0};           // 单卷镜像大小（换算 cache 容量）
     uint64_t disc_capacity_bytes{0};         // 单盘容量
     uint64_t cache_read_bytes_per_sec{0};    // hdd-cache 读带宽
     uint64_t cache_write_bytes_per_sec{0};   // hdd-cache 写带宽
@@ -270,14 +268,6 @@ private:
             static_cast<uint32_t>(std::min<uint64_t>(inv.disc_used, disc_count));
         const uint32_t recording =
             static_cast<uint32_t>(std::min<uint64_t>(inv.disc_burning, disc_count - recorded));
-        const uint64_t staging_capacity = InventoryBytes(
-            inv.staging_capacity_images, inventory_config_.volume_size_bytes, &valid);
-        const uint64_t staging_used = InventoryBytes(
-            inv.staging_used_images, inventory_config_.volume_size_bytes, &valid);
-        const uint64_t read_reserved = InventoryBytes(
-            inv.staging_read_images, inventory_config_.volume_size_bytes, &valid);
-        const uint64_t write_reserved = InventoryBytes(
-            inv.staging_write_images, inventory_config_.volume_size_bytes, &valid);
 
         zb::rpc::ReportOpticalLibraryStatusRequest request;
         request.set_node_id(node_id_);
@@ -290,8 +280,13 @@ private:
         status->set_recording_disc_count(recording);
         status->set_recorded_disc_count(recorded);
         status->set_defective_disc_count(0);
-        status->set_staging_capacity_bytes(staging_capacity);
-        status->set_staging_used_bytes(staging_used);
+        status->set_staging_capacity_bytes(inv.staging_capacity_bytes);
+        // 协议要求占用不超过容量。恢复时若已超额，保留盘片库存并标记缓存统计无效。
+        if (inv.staging_valid) {
+            status->set_staging_used_bytes(inv.staging_used_bytes);
+            status->set_staging_read_reserved_bytes(inv.staging_read_bytes);
+            status->set_staging_write_reserved_bytes(inv.staging_write_bytes);
+        }
         status->set_pending_write_tasks(
             static_cast<uint32_t>(std::min<uint64_t>(inv.pending_write_tasks, 0xFFFFFFFFull)));
         status->set_pending_read_tasks(
@@ -304,12 +299,10 @@ private:
         status->set_background_valid(inv.background_valid &&
             inv.pending_write_tasks <= 0xFFFFFFFFull && inv.pending_read_tasks <= 0xFFFFFFFFull);
         status->set_physical_health_observed(false); // 当前没有 SMART/光驱/坏盘硬件探测源。
-        status->set_observation_source("cd_manager_sim; staging=image_reservations; health=software/model");
+        status->set_observation_source("cd_manager_sim; staging=allocated_blocks; health=software/model");
         status->set_collection_error(inv.collection_error + (valid ? "" : "inventory unverified; "));
         status->set_pending_archive_batches(inv.pending_archive_batches);
         status->set_background_tasks(inv.background_tasks);
-        status->set_staging_read_reserved_bytes(read_reserved);
-        status->set_staging_write_reserved_bytes(write_reserved);
         for (const auto& group : registration_.spec().device_groups())
             if (group.kind() == zb::rpc::MANAGED_DEVICE_DISC)
                 status->set_configured_disc_count(group.device_count());
@@ -383,11 +376,8 @@ private:
                 zb::rpc::DiskHeartbeat* cache = request.add_disks();
                 cache->set_disk_id("hdd-cache");
                 cache->set_device_kind(zb::rpc::MANAGED_DEVICE_HDD);
-                const uint64_t capacity_images = inv.staging_capacity_images;
-                const uint64_t used_images = std::min(inv.staging_used_images, capacity_images);
-                cache->set_capacity_bytes(InventoryBytes(capacity_images, inventory_config_.volume_size_bytes, &bytes_valid));
-                cache->set_free_bytes(
-                    InventoryBytes(capacity_images - used_images, inventory_config_.volume_size_bytes, &bytes_valid));
+                cache->set_capacity_bytes(inv.staging_capacity_bytes);
+                cache->set_free_bytes(inv.staging_valid ? inv.staging_capacity_bytes - inv.staging_used_bytes : 0);
                 cache->set_is_healthy(inv.cache_healthy);
                 cache->set_health_source(inv.cache_healthy ? "software" : "unknown");
                 cache->set_read_bandwidth_bytes_per_sec(inventory_config_.cache_read_bytes_per_sec);
@@ -519,11 +509,12 @@ zb::rpc::RegisterManagedNodeRequest BuildRegisterRequest(const zb::optical_node:
     spec->set_optical_load_latency_us(cfg.optical_load_latency_us);
     spec->set_optical_seek_latency_us(cfg.optical_seek_latency_us);
 
-    // hdd-cache：image_dir 总大小 = 镜像数上限 × 单卷镜像大小；单设备、不并发。
+    // hdd-cache 的静态容量与节点启动时使用同一换算规则。
     auto* cache = spec->add_device_groups();
     cache->set_name("hdd-cache");
     cache->set_kind(zb::rpc::MANAGED_DEVICE_HDD);
-    cache->set_device_capacity_bytes(cfg.capacity_in_images * cfg.volume_size_bytes);
+    cache->set_device_capacity_bytes(
+        optical_node_manager::ImageCapacityBytes(cfg.capacity_in_images, cfg.volume_size_bytes));
     cache->set_device_count(1);
     cache->set_max_concurrency(1);
     cache->set_per_device_bandwidth_bytes_per_sec(cfg.cache_read_bytes_per_sec);
@@ -566,7 +557,6 @@ zb::rpc::RegisterManagedNodeRequest BuildRegisterRequest(const zb::optical_node:
 // 从节点配置提取心跳设备清单所需的静态量。
 HeartbeatInventoryConfig BuildHeartbeatInventoryConfig(const zb::optical_node::OpticalNodeConfig& cfg) {
     HeartbeatInventoryConfig out;
-    out.volume_size_bytes = cfg.volume_size_bytes;
     out.disc_capacity_bytes = cfg.disc_capacity_bytes;
     out.cache_read_bytes_per_sec = cfg.cache_read_bytes_per_sec;
     out.cache_write_bytes_per_sec = cfg.cache_write_bytes_per_sec;
@@ -601,6 +591,11 @@ int main(int argc, char* argv[]) {
         zb::optical_node::OpticalNodeConfig::LoadFromFile(FLAGS_config, &config_error);
     if (!config_error.empty()) {
         std::cerr << "Failed to load config: " << config_error << std::endl;
+        return 1;
+    }
+    if (!optical_node_manager::ImageCapacityBytes(cfg.capacity_in_images, cfg.volume_size_bytes) ||
+        !optical_node_manager::ImageCapacityBytes(cfg.max_write_images, cfg.volume_size_bytes)) {
+        std::cerr << "Invalid image capacity or write limit (zero or byte conversion overflow)" << std::endl;
         return 1;
     }
 

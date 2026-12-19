@@ -144,11 +144,11 @@ python3 tests/optical_node/prepare_archive_corpus.py --selftest
 │   └── real-1/disk0/obj-<inode>-<index>.dat   # 每个文件 4 个 256KiB 分片
 ├── archive/                      # 光节点工作目录
 │   ├── input/  temp/             # 归档中间文件（最终应为空）
-│   ├── image/                    # 卷镜像平铺（容量 14）：volume_<id>.vimg ≈9.7MiB
+│   ├── image/                    # 写卷目录 volume_<id>.bundle 与读缓存 volume_<id>.vimg
 │   ├── disc_sim/                 # 光盘库模拟区（已物化光盘本体）：disc_<id>.vdisc ≈97MiB
 │   ├── read/                     # 数据面读产物（读完应被清理）
-│   ├── meta/                     # pending_disc_meta（未封盘集合）、node_discs_meta（已刻录索引，持久）；
-│   │                             # disc_<disk_id>_meta 为**临时**中间态，刻录 + 索引完成后即被删除
+│   ├── meta/                     # pack_<id>.state 和 .result 用于重放未封盘卷，node_discs_meta 为已刻录索引
+│   │                             # 封盘时生成 disc_<disk_id>_header 和 _meta，刻录上报及卷释放完成后清理
 │   └── log/                      # 任务日志 + 关机快照 runtime_state_snapshot(.loaded)
 └── reporting/                    # 节点上报测试点（C1）子进程：optical_node.conf、server.log、archive/（成功默认清理）
 ```

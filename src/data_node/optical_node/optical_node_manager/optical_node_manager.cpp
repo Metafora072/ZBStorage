@@ -8,6 +8,7 @@
 #include <fstream>
 #include <iostream>
 #include <memory>
+#include <new>
 #include <queue>
 #include <string>
 #include <system_error>
@@ -18,9 +19,8 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <optical_node_manager_classes.h>
-#include <space_manager/sha256.h>
+#include <utils/sha256.h>
 #include <volume_manager/serializer.h>
-#include <openssl/sha.h>
 #include <zlib.h>
 
 #include <brpc/channel.h>
@@ -33,13 +33,31 @@ namespace optical_node_manager {
 
 namespace {
 template<class Request, class Reply, class Method>
-bool CallArchiveMds(const std::string& address, const Request& request, Reply* reply, Method method) {
+bool CallArchiveMds(const std::string& address, const Request& request, Reply* reply, Method method,
+                    const std::function<void(brpc::CallId)>& wait_for_call = {}) {
     brpc::Channel channel; brpc::ChannelOptions options;
     options.timeout_ms = 60000; options.connect_timeout_ms = 2000; options.max_retry = 0;
     if (channel.Init(address.c_str(), &options) != 0) return false;
     zb::rpc::MdsService_Stub stub(&channel); brpc::Controller controller;
-    (stub.*method)(&controller, &request, reply, nullptr);
+    if (wait_for_call) {
+        (stub.*method)(&controller, &request, reply, brpc::DoNothing());
+        wait_for_call(controller.call_id());
+    } else {
+        (stub.*method)(&controller, &request, reply, nullptr);
+    }
     return !controller.Failed() && reply->has_status() && reply->status().code() == zb::rpc::MDS_OK;
+}
+
+// 每个后台线程持有独立的 RPC 槽位。注册和停机共用一把锁，取消和等待均在锁外。
+void WaitArchiveRpc(brpc::CallId id, std::mutex& mutex, const std::atomic<bool>& stop, uint64_t& slot) {
+    std::unique_lock<std::mutex> lock(mutex);
+    const bool stopping = stop.load(std::memory_order_relaxed);
+    if (!stopping) slot = id.value;
+    lock.unlock();
+    if (stopping) brpc::StartCancel(id);
+    brpc::Join(id);
+    lock.lock();
+    slot = 0;
 }
 }
 void OpticalNodeManager::ConfigureArchiveMds(const std::string& address, const std::string& node,
@@ -52,13 +70,21 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
         zb::rpc::AllocateAvailableImageIdRequest r; zb::rpc::AllocateAvailableImageIdReply out;
         r.set_node_id(archive_node_id_); r.set_node_address(archive_node_address_);
         r.set_allocate_ts_ms(WR_task::NowMs());
-        if (!CallArchiveMds(archive_mds_address_, r, &out, &zb::rpc::MdsService_Stub::AllocateAvailableImageId)) return 0;
+        auto wait_for_id = [this](brpc::CallId id) {
+            WaitArchiveRpc(id, volume_id_mutex_, stop_requested_, volume_id_rpc_id_);
+        };
+        if (!CallArchiveMds(archive_mds_address_, r, &out,
+                            &zb::rpc::MdsService_Stub::AllocateAvailableImageId, wait_for_id)) return 0;
         key = out.image_id();
     } else {
         zb::rpc::AllocateAvailableDiscIdRequest r; zb::rpc::AllocateAvailableDiscIdReply out;
         r.set_node_id(archive_node_id_); r.set_node_address(archive_node_address_);
         r.set_allocate_ts_ms(WR_task::NowMs());
-        if (!CallArchiveMds(archive_mds_address_, r, &out, &zb::rpc::MdsService_Stub::AllocateAvailableDiscId)) return 0;
+        auto wait_for_id = [this](brpc::CallId id) {
+            WaitArchiveRpc(id, volume_id_mutex_, stop_requested_, disk_id_rpc_id_);
+        };
+        if (!CallArchiveMds(archive_mds_address_, r, &out,
+                            &zb::rpc::MdsService_Stub::AllocateAvailableDiscId, wait_for_id)) return 0;
         key = out.disc_id();
     }
     const std::string prefix = image ? "img-" : "disc-";
@@ -101,72 +127,15 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
         return !path.empty() && ::stat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode);
     }
 
-    // 收集 meta/ 下已封印光盘的 disc_id（文件名形如 disc_<id>_meta）。
-    // 封印时 pending_disc_meta 被改名成该文件，而它进入 node_discs_meta 要等刻录完成，
-    // 因此「有 disc_<id>_meta 但没有索引记录」是合法中间态，恢复时需要据此补齐。
-    static void CollectSealedDiscIds(const std::string& meta_dir,
-                                     std::unordered_set<uint64_t>* out_ids);
-
-    // 顺序写入 count 个零字节（光盘各区域与镜像的对齐填充）。
-    static bool WriteZeros(int fd, uint64_t count) {
-        static const char kZeros[4096] = {0};
-        while (count > 0) {
-            const size_t chunk =
-                (count < sizeof(kZeros)) ? static_cast<size_t>(count) : sizeof(kZeros);
-            if (!WriteAll(fd, kZeros, chunk)) {
-                return false;
-            }
-            count -= chunk;
-        }
-        return true;
-    }
-
-    // 把 src_path 的全部内容顺序写入 fd，并补零到 padded_size 字节。
-    // 源文件实际大小与 expected_size 不一致（写入期间被改动）时返回 false。
-    static bool CopyFileAndPadToFd(int fd,
-                                   const std::string& src_path,
-                                   uint64_t expected_size,
-                                   uint64_t padded_size) {
-        const int src_fd = ::open(src_path.c_str(), O_RDONLY);
-        if (src_fd < 0) {
-            return false;
-        }
-        std::vector<char> buffer(1u << 20);
-        uint64_t copied = 0;
-        bool ok = true;
-        for (;;) {
-            const ssize_t n = ::read(src_fd, buffer.data(), buffer.size());
-            if (n < 0) {
-                if (errno == EINTR) {
-                    continue;
-                }
-                ok = false;
-                break;
-            }
-            if (n == 0) {
-                break;
-            }
-            if (!WriteAll(fd, buffer.data(), static_cast<size_t>(n))) {
-                ok = false;
-                break;
-            }
-            copied += static_cast<uint64_t>(n);
-        }
-        ::close(src_fd);
-        if (!ok || copied != expected_size || padded_size < expected_size) {
-            return false;
-        }
-        return WriteZeros(fd, padded_size - expected_size);
-    }
-
     // 读取元数据区编码的镜像清单：DiscMetaHeader + entry_count 条定长记录。
     // 文件不可读、大小与头部声明不一致、任一条记录不合法时返回 false 并清空输出。
     static bool ReadDiscMetaFile(const std::string& path,
-                                 std::vector<DiscImageEntry>& out_entries) {
+                                 std::vector<DiscImageEntry>& out_entries,
+                                 std::vector<uint8_t>* raw = nullptr) {
         out_entries.clear();
 
         struct stat st {};
-        if (::stat(path.c_str(), &st) != 0 || st.st_size <= 0) {
+        if (::lstat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) {
             return false;
         }
         std::vector<uint8_t> buffer(static_cast<size_t>(st.st_size));
@@ -215,6 +184,7 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
             }
             out_entries.push_back(entry);
         }
+        if (raw) *raw = std::move(buffer);
         return true;
     }
 
@@ -241,33 +211,29 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
         }
     }
 
-    // 收集 meta/ 下已封印光盘的 disc_id（文件名形如 disc_<id>_meta）。
+    // 从 disc_<id>_meta 和 disc_<id>_burned 收集待刻录、待收尾光盘。
     // 定义在这里而非文件头部：它依赖 ParseUint64Decimal。
-    static void CollectSealedDiscIds(const std::string& meta_dir,
+    static bool CollectSealedDiscIds(const std::string& meta_dir,
                                      std::unordered_set<uint64_t>* out_ids) {
-        if (out_ids == nullptr || meta_dir.empty()) {
-            return;
-        }
-        std::unique_ptr<DIR, decltype(&closedir)> dir(opendir(meta_dir.c_str()), closedir);
-        if (!dir) {
-            return;
-        }
-        const std::string prefix = "disc_";
-        const std::string suffix = "_meta";
-        struct dirent* entry = nullptr;
-        while ((entry = readdir(dir.get())) != nullptr) {
+        if (!out_ids || meta_dir.empty()) return false;
+        const auto close_dir = [](DIR* dir) { ::closedir(dir); };
+        std::unique_ptr<DIR, decltype(close_dir)> dir(opendir(meta_dir.c_str()), close_dir);
+        if (!dir) return false;
+        for (;;) {
+            errno = 0;
+            const auto* entry = ::readdir(dir.get());
+            if (!entry) return errno == 0;
             const std::string name(entry->d_name);
-            if (name.size() <= prefix.size() + suffix.size() ||
-                name.compare(0, prefix.size(), prefix) != 0 ||
-                name.compare(name.size() - suffix.size(), suffix.size(), suffix) != 0) {
-                continue;
-            }
-            uint64_t disc_id = 0;
-            if (ParseUint64Decimal(
-                    name.substr(prefix.size(), name.size() - prefix.size() - suffix.size()),
-                    disc_id)) {
-                out_ids->insert(disc_id);
-            }
+            const auto end = name.rfind('_');
+            if (name.compare(0, 5, "disc_") || end <= 5 ||
+                (name.substr(end) != "_meta" && name.substr(end) != "_burned")) continue;
+            uint64_t id = 0;
+            if (name[5] == '0' || !ParseUint64Decimal(name.substr(5, end - 5), id) || id == UINT64_MAX)
+                return false;
+            struct stat st {};
+            if (::fstatat(::dirfd(dir.get()), entry->d_name, &st, AT_SYMLINK_NOFOLLOW) ||
+                !S_ISREG(st.st_mode)) return false;
+            out_ids->insert(id);
         }
     }
 
@@ -353,19 +319,107 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
         return AlignUp(DiscMetaAreaSize(reserved), block_size_bytes);
     }
 
-    // 按 [超级块][元数据区][数据区] 布局回填每条记录的 aligned_size_bytes /
-    // offset_in_disc，并返回整张光盘占用的总字节数。三个区域与每个镜像均按数据块对齐。
-    static uint64_t FillDiscLayout(std::vector<DiscImageEntry>& entries,
-                                   uint32_t standard_images_per_disc,
-                                   uint64_t block_size_bytes) {
-        uint64_t cursor = AlignUp(DISC_SUPERBLOCK_SIZE, block_size_bytes) +
-                          MetadataAreaBytes(entries.size(), standard_images_per_disc, block_size_bytes);
-        for (DiscImageEntry& entry : entries) {
-            entry.aligned_size_bytes = AlignUp(entry.image_size_bytes, block_size_bytes);
-            entry.offset_in_disc = cursor;
-            cursor += entry.aligned_size_bytes;
+    // 只计算单卷在数据区的占用。加卷尾或对齐溢出时返回 0。
+    static uint64_t AlignedVolumeBytes(uint64_t size, uint64_t block_size) {
+        if (!size || !block_size || block_size > UINT32_MAX || size > UINT64_MAX - DISC_VOLUME_TRAILER_BYTES)
+            return 0;
+        const auto bytes = size + DISC_VOLUME_TRAILER_BYTES;
+        const auto aligned = AlignUp(bytes, block_size);
+        return aligned < bytes ? 0 : aligned;
+    }
+
+    // 元数据区按最终条目数预留，积累时只需要知道还能容纳多少数据。
+    uint64_t OpticalNodeManager::DiscDataCapacity(uint64_t count) const {
+        if (!count || count > UINT32_MAX || !disc_block_size_bytes_ || disc_block_size_bytes_ > UINT32_MAX)
+            return 0;
+        const auto start = AlignUp(DISC_SUPERBLOCK_SIZE, disc_block_size_bytes_) +
+                           MetadataAreaBytes(count, standard_images_per_disc_, disc_block_size_bytes_);
+        return start < disc_capacity_bytes_ ? disc_capacity_bytes_ - start : 0;
+    }
+
+    bool OpticalNodeManager::CanAppendToDiscLocked(uint64_t aligned_bytes) const {
+        const auto capacity = DiscDataCapacity(pending_disc_entries_.size() + 1);
+        return aligned_bytes && pending_disc_data_bytes_ <= capacity &&
+               aligned_bytes <= capacity - pending_disc_data_bytes_;
+    }
+
+    static bool SyncDiscDirectory(const std::string& dir) {
+        const int fd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (fd < 0) return false;
+        const bool ok = ::fsync(fd) == 0;
+        return ::close(fd) == 0 && ok;
+    }
+
+    static bool WriteDiscFile(const std::string& path, const std::vector<uint8_t>& bytes,
+                              unsigned rename_flags = 0) {
+        const auto tmp = path + ".tmp";
+        const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0644);
+        if (fd < 0) return false;
+        const bool written = WriteAll(fd, reinterpret_cast<const char*>(bytes.data()), bytes.size()) &&
+                             ::fsync(fd) == 0;
+        if (::close(fd) != 0 || !written ||
+            ::renameat2(AT_FDCWD, tmp.c_str(), AT_FDCWD, path.c_str(), rename_flags)) {
+            ::unlink(tmp.c_str());
+            return false;
         }
-        return cursor;
+        return true;
+    }
+
+    static std::vector<uint8_t> SerializeDiscMeta(const std::vector<DiscImageEntry>& entries) {
+        DiscMetaHeader header;
+        header.entry_count = static_cast<uint32_t>(entries.size());
+        std::vector<uint8_t> bytes, record;
+        bytes.reserve(DiscMetaAreaSize(entries.size()));
+        header.Serialize(bytes);
+        for (const auto& entry : entries) {
+            entry.Serialize(record);
+            bytes.insert(bytes.end(), record.begin(), record.end());
+        }
+        return bytes;
+    }
+
+    // 冻结后的布局只依赖盘头与盘元数据，重启后配置变更也不能重新计算该盘的偏移。
+    struct SealedDisc {
+        DiscSuperblock header;
+        std::vector<uint8_t> header_bytes, meta_bytes;
+        std::vector<DiscImageEntry> entries;
+        uint64_t size = 0;
+    };
+
+    static bool ReadSealedDisc(const std::string& dir, uint64_t id, SealedDisc& disc) {
+        const auto stem = dir + "disc_" + std::to_string(id);
+        auto& h = disc.header;
+        disc.header_bytes.resize(DISC_SUPERBLOCK_SIZE);
+        struct stat st {};
+        if (::lstat((stem + "_header").c_str(), &st) || !S_ISREG(st.st_mode)) return false;
+        std::ifstream in(stem + "_header", std::ios::binary);
+        if (!in.read(reinterpret_cast<char*>(disc.header_bytes.data()), disc.header_bytes.size()) ||
+            in.peek() != std::char_traits<char>::eof() ||
+            !DiscSuperblock::Parse(disc.header_bytes, h) || !id || h.disc_id != id ||
+            !h.image_count || h.image_count > UINT32_MAX || !h.block_size_bytes ||
+            h.checksum_algo != DISC_CHECKSUM_SHA256 ||
+            h.metadata_offset != AlignUp(DISC_SUPERBLOCK_SIZE, h.block_size_bytes) ||
+            h.metadata_size % h.block_size_bytes || h.metadata_size < DiscMetaAreaSize(h.image_count) ||
+            h.data_offset > h.capacity_bytes || h.data_offset < h.metadata_offset ||
+            h.data_offset - h.metadata_offset != h.metadata_size ||
+            !ReadDiscMetaFile(stem + "_meta", disc.entries, &disc.meta_bytes) ||
+            h.image_count != disc.entries.size() ||
+            ::crc32_z(0, disc.meta_bytes.data(), disc.meta_bytes.size()) != h.metadata_crc) return false;
+
+        std::unordered_set<uint64_t> ids;
+        uint64_t pos = h.data_offset;
+        for (const auto& e : disc.entries) {
+            if (!e.volume_id || !ids.insert(e.volume_id).second || !e.sha256_hex.empty() ||
+                e.offset_in_disc != pos || e.aligned_size_bytes > h.capacity_bytes - pos ||
+                e.aligned_size_bytes % h.block_size_bytes || !e.image_size_bytes ||
+                e.image_size_bytes > e.aligned_size_bytes) return false;
+            const auto tail = e.aligned_size_bytes - e.image_size_bytes;
+            if (tail < DISC_VOLUME_TRAILER_BYTES || tail - DISC_VOLUME_TRAILER_BYTES >= h.block_size_bytes)
+                return false;
+            pos += e.aligned_size_bytes;
+        }
+        disc.size = pos;
+        return true;
     }
 
     // 把 epoch 毫秒时间戳格式化为本地时间字符串；localtime_r / strftime 失败时返回空串。
@@ -483,13 +537,14 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
           available_volume_ids(),
           available_disk_ids() {
         root_dir_ = root_dir;
-        capacity_in_images_ = capacity_in_images;
+        capacity_bytes_ = ImageCapacityBytes(capacity_in_images, volume_options_.volume_size);
         available_id_count_ = available_id_count;
         disc_capacity_bytes_ = disc_capacity_bytes;
         standard_images_per_disc_ = standard_images_per_disc;
         disc_block_size_bytes_ = disc_block_size_bytes;
         cd_manager_config_ = std::move(cd_manager_config);
-        max_write_images_ = max_write_images < 1 ? 1 : max_write_images;
+        max_write_bytes_ = ImageCapacityBytes(std::max<uint32_t>(1, max_write_images),
+                                              volume_options_.volume_size);
     }
 
     OpticalNodeManager::~OpticalNodeManager() {
@@ -551,11 +606,17 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
             std::lock_guard<std::mutex> lock(archive_backpressure_mutex_);
             if (!archive_failure_.empty()) detail += " last_archive_error=(" + archive_failure_ + ")";
         }
+        {
+            std::lock_guard<std::mutex> lock(burn_result_mutex_);
+            if (!burn_result_error_.empty()) detail += " last_burn_error=(" + burn_result_error_ + ")";
+        }
+        const auto pack_failure = pack_handoff_.LastFailure();
+        if (!pack_failure.empty()) detail += " last_pack_error=(" + pack_failure + ")";
         const ArchiveBackpressureState backpressure = GetArchiveBackpressureState();
         detail += " backpressure=(throttled=";
         detail += backpressure.throttled ? "true" : "false";
-        detail += " write_images=" + std::to_string(backpressure.write_images) + "/" +
-                  std::to_string(backpressure.write_image_limit);
+        detail += " write_bytes=" + std::to_string(backpressure.write_bytes) + "/" +
+                  std::to_string(backpressure.write_byte_limit);
         detail += " input_pending=" + std::to_string(backpressure.input_pending_bytes) + "/" +
                   std::to_string(backpressure.input_pending_limit);
         detail += ")";
@@ -586,27 +647,30 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
                                   inv.disc_count <= inv.slot_count;
         }
         if (!inv.inventory_valid) inv.collection_error += "disc model inventory unavailable or inconsistent; ";
-        // 暂存区：image_dir 的容量/占用（单位为镜像数）。
-        // 容量以 SpaceManager 运行态为唯一真源；尚未就绪时回退到构造配置，保证对外上报的容量始终有效。
-        inv.staging_capacity_images = capacity_in_images_;
+        // 尚未就绪时仅提供配置容量。就绪后从同一次快照获取容量及实际已分配的字节数。
+        inv.staging_capacity_bytes = capacity_bytes_;
         if (space_manager_ != nullptr) {
             space_manager::ImageDirStats stats{};
             if (space_manager_->GetStats(stats) == volumemanager::ErrorCode::SUCCESS) {
-                inv.staging_capacity_images = stats.capacity_images;
+                inv.staging_capacity_bytes = stats.capacity_bytes;
+                inv.staging_used_bytes = stats.used_bytes;
                 inv.staging_used_images = stats.used_images;
-                inv.staging_write_images = stats.write_images;
-                inv.staging_read_images = stats.read_images;
-                inv.staging_valid = stats.used_images <= stats.capacity_images &&
-                                    stats.read_images <= stats.used_images &&
-                                    stats.write_images == stats.used_images - stats.read_images;
+                inv.staging_write_bytes = stats.write_bytes;
+                inv.staging_read_bytes = stats.read_bytes;
+                inv.staging_valid = stats.capacity_bytes && stats.used_bytes <= stats.capacity_bytes &&
+                                    stats.read_bytes <= stats.used_bytes &&
+                                    stats.write_bytes == stats.used_bytes - stats.read_bytes;
                 inv.cache_healthy = inv.staging_valid;
             }
         }
-        if (!inv.staging_valid) inv.collection_error += "staging reservation statistics unavailable; ";
+        if (!inv.staging_valid) inv.collection_error += "staging allocation statistics unavailable or over quota; ";
         // 后台任务：按类型统计非终态读/写任务（刻录任务数已由 cd_manager 提供）。
         if (task_map_ != nullptr) {
             inv.background_valid = archive_task_queue_ != nullptr && cd_manager_ != nullptr;
             inv.pending_archive_batches = telemetry_archive_batches_.load();
+            const auto packed = pack_handoff_.PendingCount(/*include_processing=*/true);
+            inv.background_tasks += packed;
+            inv.pending_write_tasks += packed;
             for (const WR_task::WRTask& task : task_map_->SnapshotAll()) {
                 if (task.isTaskTerminal()) {
                     continue;
@@ -620,6 +684,7 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
                     case WR_task::WRTaskType::WRITE:
                     case WR_task::WRTaskType::CD_BURN:
                     case WR_task::WRTaskType::DISC_BURN:
+                    case WR_task::WRTaskType::ARCHIVE_FLUSH:
                         ++inv.pending_write_tasks;
                         break;
                     default:
@@ -640,6 +705,28 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
 // #endregion
 
 // #region 2. 生命周期（启动 / 关机）
+
+    // StopBackgroundWorkers 已关闭队列并收回消费者。重试启动不能把上次
+    // 未完成的恢复结果再叠加到快照上，也不能沿用已关闭的队列。
+    void OpticalNodeManager::ResetForRestart() {
+        volume_manager_.reset();
+        cd_read_task_queue_->Reset();
+        zip_task_queue_->Reset();
+        cd_burn_task_queue_->Reset();
+        archive_task_queue_->Reset();
+        task_map_->Clear();
+        volume_read_index_.Clear();
+        available_volume_ids = {};
+        available_disk_ids = {};
+        pending_archive_request_.reset();
+        pending_archive_file_index_ = 0;
+        published_pack_.reset();
+        resume_archive_flush_ = false;
+        archive_failure_.clear();
+        burn_result_error_.clear();
+        last_sidecar_failure_reason_buf_.clear();
+        stop_requested_.store(false);
+    }
 
     bool OpticalNodeManager::Run() {
         // 状态机守卫：RUNNING 幂等成功；INITIALIZING / STOPPING 重入拒绝。
@@ -664,6 +751,8 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
         }
         SetStatus(manager_status::kInitializing, "Run() entered");
         telemetry_metadata_ready_.store(false);
+        if (current_status == manager_status::kStopped || current_status == manager_status::kStartFailed)
+            ResetForRestart();
 
         if (!InitializeDir()) {
             // InitializeDir 已写子阶段到 last_failure_reason_buf_，这里拼顶层 phase。
@@ -680,16 +769,30 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
         RebuildDiscImageIndex();
 
         // 重启恢复：读回关机快照（任务表 / 队列 / ID 计数器与可用 ID 池 / 归档断点 /
-        // 未封盘文件集 / 镜像管理表），让关机前未完成的任务继续推进。
+        // 镜像管理表），让关机前未完成的任务继续推进。
         // 必须在 StartBackgroundWorkers() 之前完成——否则线程启动时队列为空、
         // task_map_ 缺项会被消费者当作未知任务跳过。
-        // 两步都不阻塞启动（快照缺失 / 损坏时退化为无快照，原因记入 sidecar）。
-        LoadPendingDiscMeta();
-        const RuntimeStateLoadResult load_result = LoadRuntimeState();
-        telemetry_metadata_ready_.store(load_result != RuntimeStateLoadResult::kLoadFailed);
-        // 恢复后的一致性校验与幂等补齐：补提未刻完的光盘、补登记已落地光盘的索引、
-        // 清理半截物化产物。必须在起线程之前（单线程、且镜像管理表已就绪）。
-        ReconcileAndReplay();
+        // 快照缺失或损坏仍可由磁盘记录恢复。归属冲突则保留现场，拒绝启动。
+        // 封盘前的集合没有独立快照。按交接序号重放 .state，由 .result 确认上报进度。
+        {
+            std::lock_guard<std::mutex> lock(pending_disc_mutex_);
+            ClearPendingDiscLocked();
+            sealed_volume_sizes_.clear();
+        }
+        RecoveryIds reserved;
+        if (!DiscoverRecoveryFiles(reserved)) {
+            SetStatus(manager_status::kStartFailed, last_sidecar_failure_reason_buf_);
+            StopBackgroundWorkers();
+            return false;
+        }
+        const RuntimeStateLoadResult load_result = LoadRuntimeState(std::move(reserved));
+        // 所有磁盘归属校验成功后才消费快照，失败时下次启动仍可恢复下载断点。
+        if (!ReconcileAndReplay() ||
+            (load_result == RuntimeStateLoadResult::kLoaded && !ConsumeRuntimeSnapshot())) {
+            SetStatus(manager_status::kStartFailed, last_sidecar_failure_reason_buf_);
+            StopBackgroundWorkers();
+            return false;
+        }
         // 清理 read/ 中无任务认领的孤儿读产物（单线程重建阶段，与恢复结果一致）。
         CleanupOrphanReadArtifacts();
 
@@ -700,10 +803,14 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
             // StartBackgroundWorkers 已写完整结构化 KV，直接转发给 SetStatus。
             SetStatus(manager_status::kStartFailed, last_failure_reason_buf_);
             StopBackgroundWorkers();
-            std::lock_guard<std::mutex> lock(archive_backpressure_mutex_);
             volume_manager_.reset();
+            if (load_result == RuntimeStateLoadResult::kLoaded &&
+                (::rename((log_dir_ + "runtime_state_snapshot.loaded").c_str(),
+                          (log_dir_ + "runtime_state_snapshot").c_str()) || !SyncDiscDirectory(log_dir_)))
+                last_sidecar_failure_reason_buf_ = "restore runtime snapshot after worker startup failed";
             return false;
         }
+        telemetry_metadata_ready_.store(load_result != RuntimeStateLoadResult::kLoadFailed);
         // 保留 LoadRuntimeState 的结果：区分「无快照的正常退化」与「有快照但加载失败」。
         // 后者只落在单槽 sidecar 里，运行期很快会被其它失败覆盖，因此在状态原因里显式带出。
         switch (load_result) {
@@ -749,11 +856,14 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
         // 线程已 join，无并发访问：清空读会话表，避免下次 Run() 残留旧 read_handle。
         read_sessions_.CloseAll();
 
-        const bool persisted = PersistRuntimeState();
+        // 内部打包线程也可能停在发布目录与交接回调之间，先等其完全退出。
+        std::unique_ptr<volumemanager::VolumeManager> stopping_manager;
         {
             std::lock_guard<std::mutex> lock(archive_backpressure_mutex_);
-            volume_manager_.reset();
+            stopping_manager = std::move(volume_manager_);
         }
+        stopping_manager.reset();
+        const bool persisted = PersistRuntimeState();
         SetStatus(manager_status::kStopped,
                   persisted ? "Shutdown completed, runtime state persisted"
                             : "Shutdown completed, runtime state NOT persisted (see sidecar)");
@@ -793,6 +903,29 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
             return false;
         }
 
+        // 快照和计数器已恢复，先启动补号线程，再允许归档和封卷任务取号。
+        if (!volume_id_thread_.joinable()) {
+            try {
+                std::lock_guard<std::mutex> lock(volume_id_mutex_);
+                volume_id_thread_ = std::thread(&OpticalNodeManager::EnsureAvailableVolumeIds, this);
+                volume_id_status_ = volumemanager::ErrorCode::SUCCESS;
+            } catch (const std::system_error& e) {
+                last_failure_reason_buf_ = FormatFailureDetail(start_failure_phase::kStartWorkers,
+                    "StartBackgroundWorkers.thread=volume_id", std::string("what=") + e.what());
+                return false;
+            }
+        }
+
+        if (!pack_result_thread_.joinable()) {
+            try {
+                pack_result_thread_ = std::thread(&OpticalNodeManager::ProcessPackResults, this);
+            } catch (const std::system_error& e) {
+                last_failure_reason_buf_ = FormatFailureDetail(start_failure_phase::kStartWorkers,
+                    "StartBackgroundWorkers.thread=pack_result", std::string("what=") + e.what());
+                return false;
+            }
+        }
+
         if (!cd_read_task_thread_.joinable()) {
             try {
                 cd_read_task_thread_ = std::thread(&OpticalNodeManager::CDReadTaskProcessor, this);
@@ -813,18 +946,9 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
             }
         }
 
-        if (!archive_task_thread_.joinable()) {
-            try {
-                archive_task_thread_ = std::thread(&OpticalNodeManager::ArchiveTaskProcessor, this);
-            } catch (const std::system_error& e) {
-                last_failure_reason_buf_ = FormatFailureDetail(start_failure_phase::kStartWorkers, start_failure_phase::kThreadArchive,
-                    std::string("what=") + e.what());
-                return false;
-            }
-        }
-
         if (!cd_burn_task_thread_.joinable()) {
             try {
+                burn_result_thread_ = std::thread(&OpticalNodeManager::BurnResultProcessor, this);
                 cd_burn_task_thread_ = std::thread(&OpticalNodeManager::CDBurnTaskProcessor, this);
             } catch (const std::system_error& e) {
                 last_failure_reason_buf_ = FormatFailureDetail(start_failure_phase::kStartWorkers, start_failure_phase::kThreadBurn,
@@ -843,12 +967,46 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
             }
         }
 
+        // 最后启动归档线程，保证重放交接时刻录和释放线程都能推进。
+        if (!archive_task_thread_.joinable()) {
+            try {
+                archive_task_thread_ = std::thread(&OpticalNodeManager::ArchiveTaskProcessor, this);
+            } catch (const std::system_error& e) {
+                last_failure_reason_buf_ = FormatFailureDetail(start_failure_phase::kStartWorkers, start_failure_phase::kThreadArchive,
+                    std::string("what=") + e.what());
+                return false;
+            }
+        }
+
         last_failure_reason_buf_.clear();
         return true;
     }
 
     void OpticalNodeManager::StopBackgroundWorkers() {
-        stop_requested_.store(true, std::memory_order_relaxed);
+        brpc::CallId pending_id_call{};
+        brpc::CallId pending_report_call{};
+        brpc::CallId pending_disk_call{}, pending_burn_call{};
+        {
+            std::lock_guard<std::mutex> lock(volume_id_mutex_);
+            stop_requested_.store(true, std::memory_order_relaxed);
+            volume_id_status_ = volumemanager::ErrorCode::MANAGER_NOT_READY;
+            pending_id_call.value = volume_id_rpc_id_;
+            pending_report_call.value = pack_report_rpc_id_;
+            pending_disk_call.value = disk_id_rpc_id_;
+            pending_burn_call.value = burn_report_rpc_id_;
+        }
+        // 打包回调也可能在等待卷号，必须先唤醒它再 join 节点线程。
+        volume_id_cv_.notify_all();
+        if (pending_id_call.value) brpc::StartCancel(pending_id_call);
+        if (pending_report_call.value) brpc::StartCancel(pending_report_call);
+        if (pending_disk_call.value) brpc::StartCancel(pending_disk_call);
+        if (pending_burn_call.value) brpc::StartCancel(pending_burn_call);
+        {
+            std::lock_guard<std::mutex> lock(burn_result_mutex_);
+            burn_result_cv_.notify_all();
+        }
+        // 在 join 之前同时唤醒等卷的处理线程和等待打包结果的批尾线程。
+        pack_handoff_.Close();
 
         const std::string current_status = GetStatus();
         // 启动失败已通过 SetStatus(kStartFailed, 详细原因) 发布；收尾时保持该状态与原因，
@@ -858,7 +1016,7 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
             SetStatus(manager_status::kStopping, "StopBackgroundWorkers entered");
         }
 
-        // 归档线程还会提交批尾 ARCHIVE_FLUSH，先停止下载，再关闭 zip_task_queue_。
+        // 先停止下载和批尾交接，关机快照保留未处理的请求。
         if (archive_task_queue_ != nullptr) {
             archive_task_queue_->Close();
         }
@@ -890,6 +1048,14 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
             zip_task_thread_.join();
         }
 
+        if (pack_result_thread_.joinable()) {
+            pack_result_thread_.join();
+        }
+
+        if (volume_id_thread_.joinable()) {
+            volume_id_thread_.join();
+        }
+
         if (cd_burn_task_queue_ != nullptr) {
             cd_burn_task_queue_->Close();
         }
@@ -907,6 +1073,17 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
             cd_manager_->Stop();
         }
 
+        if (burn_result_thread_.joinable()) burn_result_thread_.join();
+        streamed_discs_.clear();
+        // 停机与成功回调可能并发。未能首次落盘的结果在最后一次快照前再试一次。
+        for (const auto& item : burn_results_) {
+            if (!item.second.persisted && !SaveBurnResult(item.second)) {
+                std::lock_guard<std::mutex> lock(burn_result_mutex_);
+                burn_result_error_ = "disk_id=" + std::to_string(item.second.disc_id) + " step=shutdown_persist";
+            }
+        }
+        burn_results_.clear();
+
         if (!keep_start_failure) {
             SetStatus(manager_status::kStopped, "StopBackgroundWorkers completed");
         }
@@ -916,6 +1093,14 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
 // #region 3. 初始化与目录
 
     bool OpticalNodeManager::InitializeDir() {
+        if (!disc_capacity_bytes_ || !disc_block_size_bytes_ || disc_block_size_bytes_ > UINT32_MAX) {
+            last_failure_reason_buf_ = "invalid_disc_capacity_or_block_size";
+            return false;
+        }
+        if (!capacity_bytes_ || !max_write_bytes_) {
+            last_failure_reason_buf_ = "image_capacity_or_write_limit_zero_or_overflow";
+            return false;
+        }
         if (root_dir_.empty()) {
             last_failure_reason_buf_ = "root_dir_empty";
             return false;
@@ -997,11 +1182,11 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
                     + std::to_string(static_cast<int>(rebuild_ret));
                 return false;
             }
-            const auto cap_ret = space_manager->SetCapacityInImages(capacity_in_images_);
+            const auto cap_ret = space_manager->SetCapacityInBytes(capacity_bytes_);
             if (cap_ret != volumemanager::ErrorCode::SUCCESS) {
                 last_failure_reason_buf_ = std::string("SpaceManager_SetCapacity_failed code=")
                     + std::to_string(static_cast<int>(cap_ret))
-                    + " capacity=" + std::to_string(capacity_in_images_);
+                    + " capacity_bytes=" + std::to_string(capacity_bytes_);
                 return false;
             }
 
@@ -1021,6 +1206,15 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
                 !check_dir("SetReadDir", read_dir_, volume_manager->SetReadDir(read_dir_))) {
                 return false;
             }
+            // 此时 SpaceManager 已重建。先补齐移动中断的卷，供后续 ID 池去重。
+            stage = "PackHandoff_init";
+            const auto handoff = OpenPackHandoff(*space_manager);
+            if (handoff != volumemanager::ErrorCode::SUCCESS) {
+                last_failure_reason_buf_ = std::string(stage) + "_failed code=" +
+                    std::to_string(static_cast<int>(handoff)) + " " + pack_handoff_.LastFailure();
+                return false;
+            }
+            volume_manager->SetPackReporter(this);
 
             cd_manager_ = std::move(cd_manager);
             std::lock_guard<std::mutex> lock(archive_backpressure_mutex_);
@@ -1052,15 +1246,17 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
         {
             std::lock_guard<std::mutex> lock(disc_image_index_mutex_);
             disc_image_index_.clear();
+            disc_index_tail_.reset();
         }
 
         const std::string path = meta_dir_ + "node_discs_meta";
         struct stat st {};
-        if (::stat(path.c_str(), &st) != 0) {
+        if (::lstat(path.c_str(), &st) != 0) {
             // 首次启动尚无该文件：空索引即为正确状态。
             telemetry_archive_index_ready_.store(errno == ENOENT);
             return;
         }
+        if (!S_ISREG(st.st_mode)) return;
         if (st.st_size <= 0) {
             telemetry_archive_index_ready_.store(st.st_size == 0);
             return;
@@ -1102,12 +1298,14 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
         }
 
         std::unordered_map<uint64_t, DiscImageLocation> rebuilt;
+        std::unordered_set<uint64_t> discs;
         size_t cursor = 0;
         size_t parsed_blocks = 0;
         bool complete = true;
         while (cursor < buffer.size()) {
             DiscIndexHeader header;
-            if (!DiscIndexHeader::Parse(buffer.data() + cursor, buffer.size() - cursor, header)) {
+            if (!DiscIndexHeader::Parse(buffer.data() + cursor, buffer.size() - cursor, header) ||
+                !header.disc_id || !header.entry_count || !discs.insert(header.disc_id).second) {
                 complete = false;
                 break;
             }
@@ -1121,33 +1319,35 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
             }
 
             const std::string disk_id = std::to_string(header.disc_id);
-            bool block_ok = true;
+            // 整盘验证成功才发布。不能让残块中的第一条记录覆盖更早的有效索引。
+            std::unordered_map<uint64_t, DiscImageLocation> block;
+            uint64_t next_offset = 0;
             for (uint32_t i = 0; i < header.entry_count; ++i) {
                 DiscImageEntry entry;
                 const size_t record_offset =
                     cursor + DISC_INDEX_HEADER_SIZE + static_cast<size_t>(i) * DISC_IMAGE_RECORD_SIZE;
-                if (!DiscImageEntry::Parse(buffer.data() + record_offset, DISC_IMAGE_RECORD_SIZE,
-                                           entry)) {
-                    block_ok = false;
-                    break;
-                }
-                DiscImageLocation location;
-                location.disk_id = disk_id;
-                location.offset_in_disc = entry.offset_in_disc;
-                location.image_size_bytes = entry.image_size_bytes;
-                location.sha256_hex = entry.sha256_hex;
-                rebuilt[entry.volume_id] = std::move(location);
+                if (!DiscImageEntry::Parse(buffer.data() + record_offset, DISC_IMAGE_RECORD_SIZE, entry) ||
+                    !entry.volume_id || !entry.image_size_bytes || entry.image_size_bytes > entry.aligned_size_bytes ||
+                    !entry.offset_in_disc || (i && entry.offset_in_disc != next_offset) ||
+                    entry.offset_in_disc > UINT64_MAX - entry.aligned_size_bytes ||
+                    (!entry.sha256_hex.empty() && (entry.sha256_hex.size() != DISC_SHA256_HEX_LENGTH ||
+                     entry.sha256_hex.find_first_not_of("0123456789abcdef") != std::string::npos)) ||
+                    rebuilt.count(entry.volume_id) || block.count(entry.volume_id)) break;
+                next_offset = entry.offset_in_disc + entry.aligned_size_bytes;
+                block.emplace(entry.volume_id, DiscImageLocation{disk_id, entry.offset_in_disc,
+                              entry.image_size_bytes, std::move(entry.sha256_hex)});
             }
-            if (!block_ok) {
+            if (block.size() != header.entry_count) {
                 complete = false;
                 break;
             }
+            rebuilt.merge(block);
             cursor += block_bytes;
             ++parsed_blocks;
         }
 
         if (!complete) {
-            // 不阻塞启动：已解析的块仍可正常读回，未恢复的镜像读回时会明确失败。
+            // 保留有效前缀。启动时必须找到可逐字节补全残块的成功回执。
             last_sidecar_failure_reason_buf_ = FormatFailureDetail(
                 start_failure_phase::kRebuildDiscImageIndex, "node_discs_meta_truncated",
                 "path=" + path +
@@ -1158,6 +1358,7 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
 
         std::lock_guard<std::mutex> lock(disc_image_index_mutex_);
         disc_image_index_ = std::move(rebuilt);
+        if (!complete) disc_index_tail_ = cursor;
         telemetry_archive_index_ready_.store(complete);
     }
 // #endregion
@@ -1168,7 +1369,8 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
         std::vector<WR_task::WRTask> result;
         if (task_map_) for (const auto& task : task_map_->SnapshotAll()) {
             if (task.type == WR_task::WRTaskType::WRITE || task.type == WR_task::WRTaskType::CD_BURN ||
-                task.type == WR_task::WRTaskType::DISC_BURN) result.push_back(task);
+                task.type == WR_task::WRTaskType::DISC_BURN || task.type == WR_task::WRTaskType::ARCHIVE_FLUSH)
+                result.push_back(task);
         }
         std::sort(result.begin(), result.end(), [](const auto& a, const auto& b) { return a.task_id < b.task_id; });
         return result;
@@ -1283,50 +1485,59 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
     bool OpticalNodeManager::HashArchivedFile(const ArchivedImage& image,
         const volumemanager::FileMetadata& file, std::string* sha, std::string* error) {
         const auto fail = [&](const char* msg) { if (error) *error = msg; return false; };
+        if (!sha) return fail("missing archived payload digest output");
+        sha->clear();
         if (file.volume_id != image.volume_id || file.offset_in_volume > image.location.image_size_bytes ||
             file.compressed_size > image.location.image_size_bytes - file.offset_in_volume)
             return fail("archived payload range invalid");
+        Sha256 hash;
+        if (!hash.IsValid()) return fail("archived payload digest initialization failed");
         const int fd = ::open((disc_sim_dir_ + "disc_" + image.location.disk_id + ".vdisc").c_str(), O_RDONLY | O_NOFOLLOW);
         if (fd < 0) return fail("cannot open archived payload");
-        SHA256_CTX hash; SHA256_Init(&hash);
         z_stream stream{};
         bool ok = !file.is_compressed || inflateInit(&stream) == Z_OK;
         const bool initialized = file.is_compressed && ok;
         uint64_t consumed = 0, produced = 0; int code = Z_OK;
         unsigned char input[65536], output[65536];
-        while (ok && consumed < file.compressed_size) {
+        while (ok && hash.IsValid() && consumed < file.compressed_size) {
             const size_t count = std::min<uint64_t>(sizeof(input), file.compressed_size - consumed);
             const auto n = ::pread(fd, input, count, image.location.offset_in_disc + file.offset_in_volume + consumed);
             if (n < 0 && errno == EINTR) continue;
             if (n <= 0) { ok = false; break; }
             consumed += n;
-            if (!file.is_compressed) { SHA256_Update(&hash, input, n); produced += n; continue; }
+            if (!file.is_compressed) {
+                hash.Update(input, static_cast<size_t>(n));
+                produced += n;
+                continue;
+            }
             stream.next_in = input; stream.avail_in = n;
             do {
                 stream.next_out = output; stream.avail_out = sizeof(output);
                 code = inflate(&stream, Z_NO_FLUSH);
                 const size_t size = sizeof(output) - stream.avail_out;
                 if (size > file.file_size - std::min(produced, file.file_size)) { ok = false; break; }
-                SHA256_Update(&hash, output, size); produced += size;
+                hash.Update(output, size);
+                if (!hash.IsValid()) break;
+                produced += size;
                 if (code == Z_STREAM_END) { ok = stream.avail_in == 0 && consumed == file.compressed_size; break; }
                 if (code != Z_OK || (size == 0 && stream.avail_in != 0 && stream.avail_out != 0)) { ok = false; break; }
             } while (stream.avail_in || stream.avail_out == 0);
         }
         if (initialized) inflateEnd(&stream);
         ::close(fd);
+        if (!hash.IsValid()) return fail("archived payload digest update failed");
         if (!ok || produced != file.file_size || (file.is_compressed && file.file_size && code != Z_STREAM_END))
             return fail("archived payload decompression/length validation failed");
-        unsigned char result[SHA256_DIGEST_LENGTH]; SHA256_Final(result, &hash);
-        static constexpr char hex[] = "0123456789abcdef"; sha->clear();
-        for (auto c : result) { *sha += hex[c >> 4]; *sha += hex[c & 15]; }
+        *sha = hash.FinalHex();
+        if (sha->empty()) return fail("archived payload digest finalization failed");
         return true;
     }
 
     // 把运行期内存态写入 log/runtime_state_snapshot：
     //   [RuntimeStateMetaHeader][kCounters][kAvailableIds][kTasks][kQueues]
-    //   [kArchiveQueue][kVolumeReadIndex][kPendingFiles][kImages][kDiscUsage]
+    //   [kArchiveQueue][kVolumeReadIndex][kImages][kDiscUsage]
     // 不落盘的状态（重启后由任务 + 磁盘产物重放恢复）：
-    //   pending_pack_inode_ids_（单步临时集合）、cd_manager 活跃任务与总光盘数。
+    //   待排盘卷（由交接记录和上报结果恢复）、cd_manager 活跃任务与总光盘数。
     bool OpticalNodeManager::PersistRuntimeState() {
         if (log_dir_.empty()) {
             last_sidecar_failure_reason_buf_ = FormatFailureDetail(
@@ -1462,31 +1673,7 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
             append_section(RuntimeStateSectionTag::kVolumeReadIndex, payload);
         }
 
-        // ⑦ 未封盘文件集：volume_manager_ 的 pending_files_ / pending_size_。
-        //    这些字段（file_name / file_size / last_modified 等）无法从
-        //    temp/*.compressed 反推，因此必须走快照而不是扫目录重建。
-        {
-            std::vector<uint8_t> payload;
-            AppendU64(payload, volume_manager_->pending_size_);
-            AppendU32(payload, static_cast<uint32_t>(volume_manager_->pending_files_.size()));
-            for (const volumemanager::FileMetadata& meta : volume_manager_->pending_files_) {
-                std::vector<uint8_t> record;
-                const volumemanager::ErrorCode ret =
-                    volumemanager::Serializer::SerializeFileMetadata(meta, record);
-                if (ret != volumemanager::ErrorCode::SUCCESS) {
-                    last_sidecar_failure_reason_buf_ = FormatFailureDetail(
-                        start_failure_phase::kPersistRuntimeState, "SerializeFileMetadata_failed",
-                        std::string("code=") + volumemanager::GetErrorMessage(ret) +
-                        " code_int=" + std::to_string(static_cast<int>(ret)) +
-                        " inode_id=" + std::to_string(meta.inode_id));
-                    return false;
-                }
-                AppendU32(payload, static_cast<uint32_t>(record.size()));
-                payload.insert(payload.end(), record.begin(), record.end());
-            }
-            append_section(RuntimeStateSectionTag::kPendingFiles, payload);
-        }
-
+        // 段 7 保留给旧快照。新卷由 VolumeManager 管理，已交接的卷由 pack_*.state 恢复。
         // ⑧ 镜像管理表全量快照：volume_id + category，按 LRU 由旧到新。
         //    重启时与 image/ 的实际文件合并重建（category 与 LRU 都无法从文件名反推）。
         {
@@ -1515,6 +1702,7 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
 
         RuntimeStateMetaHeader header;
         header.section_count = section_count;
+        header.reserved = ::crc32_z(0, body.data(), body.size());
         header.created_at_ms = WR_task::NowMs();
         std::vector<uint8_t> file;
         header.Serialize(file);
@@ -1560,51 +1748,37 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
                 "from=" + tmp_path + " to=" + final_path + " errno=" + std::to_string(errno));
             return false;
         }
-        return true;
-    }
-
-    // 读回 meta/pending_disc_meta，恢复未封盘光盘的镜像集。文件不存在视为空集。
-    void OpticalNodeManager::LoadPendingDiscMeta() {
-        {
-            std::lock_guard<std::mutex> lock(pending_disc_mutex_);
-            pending_disc_entries_.clear();
-        }
-
-        const std::string path = meta_dir_ + "pending_disc_meta";
-        struct stat st {};
-        if (meta_dir_.empty() || ::stat(path.c_str(), &st) != 0 || st.st_size <= 0) {
-            // 首次启动 / 关机时没有待封盘镜像：空集即正确状态。
-            return;
-        }
-
-        std::vector<DiscImageEntry> entries;
-        if (!ReadDiscMetaFile(path, entries)) {
+        if (!SyncDiscDirectory(log_dir_)) {
             last_sidecar_failure_reason_buf_ = FormatFailureDetail(
-                start_failure_phase::kLoadPendingDiscMeta, "ReadDiscMetaFile_failed",
-                "path=" + path);
-            return;
+                start_failure_phase::kPersistRuntimeState, "directory_sync_failed", "path=" + log_dir_);
+            return false;
         }
-
-        std::lock_guard<std::mutex> lock(pending_disc_mutex_);
-        pending_disc_entries_ = std::move(entries);
+        return true;
     }
 
     // 读回 log/runtime_state_snapshot 并恢复内存态。
     //
-    // 分两步：① 先把快照文件切成 section（段缺失 = 该项为空，段损坏只丢该段）；
+    // 分两步：① 先校验快照 CRC 和分段边界；
     //         ② 再按固定顺序应用各段 —— 应用顺序与文件中的书写顺序无关，
-    //            例如 kImages 必须在 kPendingFiles / 计数对齐之前生效。
-    RuntimeStateLoadResult OpticalNodeManager::LoadRuntimeState() {
+    //            例如 kImages 必须在 计数对齐之前生效。
+    RuntimeStateLoadResult OpticalNodeManager::LoadRuntimeState(RecoveryIds reserved) {
         // 快照文件存在但读 / 解析失败时置为 kLoadFailed；文件根本不存在则保持 kNoSnapshot。
         RuntimeStateLoadResult load_result = RuntimeStateLoadResult::kNoSnapshot;
+        // 各 section 只借用快照字节，恢复计数器和 ID 池等内容时缓冲区必须仍然有效。
+        std::vector<uint8_t> buffer;
         std::unordered_map<uint32_t, RuntimeStateReader> sections;
 
         // ① 读文件并切段。不存在 / 损坏都不阻塞启动，退化为「无快照」。
         if (!log_dir_.empty()) {
             const std::string path = log_dir_ + "runtime_state_snapshot";
             struct stat st {};
-            if (::stat(path.c_str(), &st) == 0 && st.st_size > 0) {
-                std::vector<uint8_t> buffer(static_cast<size_t>(st.st_size));
+            const bool exists = ::lstat(path.c_str(), &st) == 0;
+            if ((!exists && errno != ENOENT) || (exists && (!S_ISREG(st.st_mode) || st.st_size <= 0))) {
+                load_result = RuntimeStateLoadResult::kLoadFailed;
+                last_sidecar_failure_reason_buf_ = FormatFailureDetail(
+                    start_failure_phase::kLoadRuntimeState, "invalid_snapshot", "path=" + path);
+            } else if (exists) {
+                buffer.resize(static_cast<size_t>(st.st_size));
                 const int fd = ::open(path.c_str(), O_RDONLY);
                 size_t read_total = 0;
                 bool read_ok = (fd >= 0);
@@ -1638,6 +1812,12 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
                     load_result = RuntimeStateLoadResult::kLoadFailed;
                     last_sidecar_failure_reason_buf_ = FormatFailureDetail(
                         start_failure_phase::kLoadRuntimeState, "bad_header", "path=" + path);
+                } else if (header.format_version >= 2 &&
+                           header.reserved != ::crc32_z(0, buffer.data() + RUNTIME_STATE_HEADER_SIZE,
+                                                         buffer.size() - RUNTIME_STATE_HEADER_SIZE)) {
+                    load_result = RuntimeStateLoadResult::kLoadFailed;
+                    last_sidecar_failure_reason_buf_ = FormatFailureDetail(
+                        start_failure_phase::kLoadRuntimeState, "snapshot_crc_mismatch", "path=" + path);
                 } else {
                     RuntimeStateReader reader(buffer.data() + RUNTIME_STATE_HEADER_SIZE,
                                               buffer.size() - RUNTIME_STATE_HEADER_SIZE);
@@ -1647,15 +1827,14 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
                         uint64_t payload_len = 0;
                         RuntimeStateReader payload;
                         if (!reader.ReadU32(&tag) || !reader.ReadU64(&payload_len) ||
-                            !reader.SubReader(payload_len, &payload)) {
-                            // 尾部被截断：保留已切出的段，停止继续扫描（丢弃残缺的这段）。
-                            last_sidecar_failure_reason_buf_ = FormatFailureDetail(
-                                start_failure_phase::kLoadRuntimeState, "section_truncated",
-                                "path=" + path + " index=" + std::to_string(i) +
-                                " declared_size=" + std::to_string(buffer.size()));
-                            break;
-                        }
-                        sections[tag] = payload;
+                            !reader.SubReader(payload_len, &payload) ||
+                            !sections.emplace(tag, payload).second) break;
+                    }
+                    if (reader.remaining() || sections.size() != header.section_count || sections.empty()) {
+                        sections.clear();
+                        load_result = RuntimeStateLoadResult::kLoadFailed;
+                        last_sidecar_failure_reason_buf_ = FormatFailureDetail(
+                            start_failure_phase::kLoadRuntimeState, "invalid_sections", "path=" + path);
                     }
                 }
             }
@@ -1677,6 +1856,7 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
                 next_volume_id_.store(volume_id == 0 ? 1 : volume_id, std::memory_order_relaxed);
                 next_disk_id_.store(disk_id == 0 ? 1 : disk_id, std::memory_order_relaxed);
             } else {
+                load_result = RuntimeStateLoadResult::kLoadFailed;
                 last_sidecar_failure_reason_buf_ = FormatFailureDetail(
                     start_failure_phase::kLoadRuntimeState, "counters_truncated");
             }
@@ -1685,6 +1865,7 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
         // ③ 可用 ID 池：先原样恢复，去重过滤在步骤 ⑨ 统一做（那时才知道哪些 ID 已落盘）。
         if (auto it = find_section(RuntimeStateSectionTag::kAvailableIds); it != sections.end()) {
             RuntimeStateReader& payload = it->second;
+            std::queue<uint64_t> volumes, disks;
             uint32_t volume_count = 0;
             bool ok = payload.ReadU32(&volume_count) &&
                       volume_count <= payload.remaining() / sizeof(uint64_t);
@@ -1694,7 +1875,7 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
                     ok = false;
                     break;
                 }
-                available_volume_ids.push(id);
+                volumes.push(id);
             }
             uint32_t disk_count = 0;
             ok = ok && payload.ReadU32(&disk_count) &&
@@ -1705,9 +1886,13 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
                     ok = false;
                     break;
                 }
-                available_disk_ids.push(id);
+                disks.push(id);
             }
-            if (!ok) {
+            if (ok && !payload.remaining()) {
+                available_volume_ids = std::move(volumes);
+                available_disk_ids = std::move(disks);
+            } else {
+                load_result = RuntimeStateLoadResult::kLoadFailed;
                 last_sidecar_failure_reason_buf_ = FormatFailureDetail(
                     start_failure_phase::kLoadRuntimeState, "available_ids_truncated");
             }
@@ -1719,6 +1904,7 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
             RuntimeStateReader& payload = it->second;
             uint32_t count = 0;
             if (!payload.ReadU32(&count)) {
+                load_result = RuntimeStateLoadResult::kLoadFailed;
                 last_sidecar_failure_reason_buf_ = FormatFailureDetail(
                     start_failure_phase::kLoadRuntimeState, "tasks_truncated");
             } else {
@@ -1729,6 +1915,7 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
                     if (!payload.ReadU32(&blob_len) || !payload.SubReader(blob_len, &blob) ||
                         !ParseWRTaskBlob(blob.remaining_data(), blob.remaining(), task)) {
                         // 只保留此前已成功解析的部分：坏记录之后的内容不可信。
+                        load_result = RuntimeStateLoadResult::kLoadFailed;
                         last_sidecar_failure_reason_buf_ = FormatFailureDetail(
                             start_failure_phase::kLoadRuntimeState, "tasks_record_corrupted",
                             "index=" + std::to_string(i) + " of=" + std::to_string(count));
@@ -1756,8 +1943,10 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
                 case WR_task::WRTaskType::CD_READ:
                     cd_read_task_queue_->Push(short_task);
                     break;
-                case WR_task::WRTaskType::CD_BURN:
                 case WR_task::WRTaskType::DISC_BURN:
+                    // 由 ReconcileAndReplay 按刻录回执分流，不能直接重提给光驱。
+                    break;
+                case WR_task::WRTaskType::CD_BURN:
                     cd_burn_task_queue_->Push(short_task);
                     break;
                 default:
@@ -1843,6 +2032,7 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
                 }
             }
             if (!ok) {
+                load_result = RuntimeStateLoadResult::kLoadFailed;
                 last_sidecar_failure_reason_buf_ = FormatFailureDetail(
                     start_failure_phase::kLoadRuntimeState, "queues_truncated");
             }
@@ -1874,7 +2064,7 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
             std::optional<SendArchiveMetadataRequest> pending;
             uint64_t pending_index = 0;
             if (ok) {
-                ok = payload.ReadU8(&has_pending);
+                ok = payload.ReadU8(&has_pending) && has_pending <= 1;
                 if (ok && has_pending != 0) {
                     uint32_t blob_len = 0;
                     RuntimeStateReader blob;
@@ -1888,10 +2078,12 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
                 }
             }
             if (ok) {
-                ok = payload.ReadU64(&pending_index);
+                ok = payload.ReadU64(&pending_index) && !payload.remaining() &&
+                     pending_index <= (pending ? pending->files.size() : 0);
             }
 
             if (!ok) {
+                load_result = RuntimeStateLoadResult::kLoadFailed;
                 last_sidecar_failure_reason_buf_ = FormatFailureDetail(
                     start_failure_phase::kLoadRuntimeState, "archive_queue_truncated");
             } else {
@@ -1938,6 +2130,7 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
                 index.emplace_back(std::move(volume_id), std::move(task_ids));
             }
             if (!ok) {
+                load_result = RuntimeStateLoadResult::kLoadFailed;
                 last_sidecar_failure_reason_buf_ = FormatFailureDetail(
                     start_failure_phase::kLoadRuntimeState, "volume_read_index_truncated");
             } else {
@@ -1955,49 +2148,7 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
             }
         }
 
-        // ⑧ 未封盘文件集：pending_files_ 的字段（file_name / file_size / last_modified 等）
-        //    无法从 temp/*.compressed 反推，因此只能从快照恢复。
-        if (auto it = find_section(RuntimeStateSectionTag::kPendingFiles); it != sections.end()) {
-            RuntimeStateReader& payload = it->second;
-            uint64_t pending_size = 0;
-            uint32_t count = 0;
-            bool ok = payload.ReadU64(&pending_size) && payload.ReadU32(&count) &&
-                      count <= payload.remaining() / sizeof(uint32_t);
-            std::vector<volumemanager::FileMetadata> metas;
-            if (ok) {
-                metas.reserve(count);
-                for (uint32_t i = 0; i < count; ++i) {
-                    uint32_t record_len = 0;
-                    RuntimeStateReader record;
-                    if (!payload.ReadU32(&record_len)) {
-                        ok = false;
-                        break;
-                    }
-                    if (!payload.SubReader(record_len, &record)) {
-                        ok = false;
-                        break;
-                    }
-                    // DeserializeFileMetadata 只接受 vector，按切出的子段拷一份。
-                    std::vector<uint8_t> record_bytes(record.remaining_data(),
-                                                      record.remaining_data() + record.remaining());
-                    volumemanager::FileMetadata meta;
-                    if (volumemanager::Serializer::DeserializeFileMetadata(record_bytes, meta) !=
-                        volumemanager::ErrorCode::SUCCESS) {
-                        ok = false;
-                        break;
-                    }
-                    metas.push_back(std::move(meta));
-                }
-            }
-            if (!ok) {
-                last_sidecar_failure_reason_buf_ = FormatFailureDetail(
-                    start_failure_phase::kLoadRuntimeState, "pending_files_truncated");
-            } else {
-                volume_manager_->pending_files_ = std::move(metas);
-                volume_manager_->pending_size_ = pending_size;
-            }
-        }
-
+        // 不向新版卷管理器注入旧 WRITE 的未封卷文件集。
         // ⑨ 镜像管理表：与 image/ 的实际文件合并重建（快照提供 category 与 LRU 顺序，
         //    目录提供存在性）。InitializeDir 已按「空快照」重建过一次，这里用真快照覆盖。
         if (auto it = find_section(RuntimeStateSectionTag::kImages); it != sections.end()) {
@@ -2023,6 +2174,7 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
                 }
             }
             if (!ok) {
+                load_result = RuntimeStateLoadResult::kLoadFailed;
                 last_sidecar_failure_reason_buf_ = FormatFailureDetail(
                     start_failure_phase::kLoadRuntimeState, "images_truncated");
             } else if (space_manager_ != nullptr) {
@@ -2030,14 +2182,14 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
                 const volumemanager::ErrorCode ret =
                     space_manager_->RebuildManagementTable(images, &report);
                 if (ret != volumemanager::ErrorCode::SUCCESS) {
+                    load_result = RuntimeStateLoadResult::kLoadFailed;
                     last_sidecar_failure_reason_buf_ = FormatFailureDetail(
                         start_failure_phase::kLoadRuntimeState, "images_rebuild_failed",
                         std::string("code=") + volumemanager::GetErrorMessage(ret) +
                         " code_int=" + std::to_string(static_cast<int>(ret)));
                 } else {
-                    // RebuildManagementTable 会复位 capacity_set_，必须重新设置容量，
-                    // 否则后续 MoveFrom 因「容量未设置」直接失败。
-                    (void)space_manager_->SetCapacityInImages(capacity_in_images_);
+                    // 重建会复位容量，恢复同一启动配置下的字节上限。
+                    (void)space_manager_->SetCapacityInBytes(capacity_bytes_);
                     if (!report.snapshot_only.empty() || !report.disk_only.empty()) {
                         // 两侧差集交由 ReconcileAndReplay 处理，此处只留排障信号。
                         last_sidecar_failure_reason_buf_ = FormatFailureDetail(
@@ -2054,6 +2206,7 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
         if (auto it = find_section(RuntimeStateSectionTag::kDiscUsage); it != sections.end()) {
             uint64_t used_disc_count = 0;
             if (!it->second.ReadU64(&used_disc_count)) {
+                load_result = RuntimeStateLoadResult::kLoadFailed;
                 last_sidecar_failure_reason_buf_ = FormatFailureDetail(
                     start_failure_phase::kLoadRuntimeState, "disc_usage_truncated");
             } else if (cd_manager_ != nullptr) {
@@ -2065,21 +2218,17 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
         //    即使快照缺失也要做：计数器若从 1 重来，MoveFrom 的 rename 会覆盖 image/
         //    中的 volume_<id>.vimg（文件被替换），disc_<id>_meta / vdisc 同理。
         {
-            // 已占用的 volume_id：image/ 中的镜像 + 未封盘集合 + 已刻录光盘索引。
-            std::unordered_set<uint64_t> used_volume_ids;
+            // 未封盘卷已由 SpaceManager 接管，和已刻录索引、发布中的卷一起保留编号。
+            auto& used_volume_ids = reserved.volumes;
             if (space_manager_ != nullptr) {
                 for (const space_manager::ImageSnapshotEntry& image :
                      space_manager_->SnapshotImageEntries()) {
                     used_volume_ids.insert(image.volume_id);
                 }
             }
-            for (const DiscImageEntry& entry : pending_disc_entries_) {
-                used_volume_ids.insert(entry.volume_id);
-            }
             // 已占用的 disk_id：meta/disc_<id>_meta 文件名 + 已刻录光盘索引中的 disk_id。
-            std::unordered_set<uint64_t> used_disk_ids;
+            auto& used_disk_ids = reserved.discs;
             {
-                CollectSealedDiscIds(meta_dir_, &used_disk_ids);
                 std::lock_guard<std::mutex> lock(disc_image_index_mutex_);
                 for (const auto& kv : disc_image_index_) {
                     used_volume_ids.insert(kv.first);
@@ -2101,7 +2250,7 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
                     task.type == WR_task::WRTaskType::CD_BURN) {
                     uint64_t disc_id = 0;
                     if (ParseUint64Decimal(task.disk_id, disc_id)) {
-                        next_disk = std::max(next_disk, disc_id + 1);
+                        used_disk_ids.insert(disc_id);
                     }
                 }
             }
@@ -2113,239 +2262,366 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
                 next_disk = std::max(next_disk, disk_id + 1);
             }
             next_task_id_.store(next_task == 0 ? 1 : next_task, std::memory_order_relaxed);
-            next_volume_id_.store(next_volume == 0 ? 1 : next_volume, std::memory_order_relaxed);
             next_disk_id_.store(next_disk == 0 ? 1 : next_disk, std::memory_order_relaxed);
 
-            // 池内元素是「已窥视、未必已消费」的 ID：凡已落盘的 ID 一律丢弃，
-            // 否则下次取用会指向已存在的文件名（MoveFrom 报 VOLUME_ALREADY_EXISTS、
-            // 封印会覆盖 disc_<id>_meta）。
+            // 保持预取顺序，排除零值、已占用和重复卷号。后台补号不能再次生成池内卷号。
             std::queue<uint64_t> filtered_volumes;
             while (!available_volume_ids.empty()) {
                 const uint64_t id = available_volume_ids.front();
                 available_volume_ids.pop();
-                if (used_volume_ids.count(id) == 0 && id != 0) {
+                if (id != volumemanager::INVALID_VOLUME_ID && used_volume_ids.insert(id).second) {
                     filtered_volumes.push(id);
+                    next_volume = std::max(next_volume, id + 1);
                 }
             }
             available_volume_ids = std::move(filtered_volumes);
+            next_volume_id_.store(next_volume, std::memory_order_relaxed);
             std::queue<uint64_t> filtered_disks;
             while (!available_disk_ids.empty()) {
                 const uint64_t id = available_disk_ids.front();
                 available_disk_ids.pop();
-                if (used_disk_ids.count(id) == 0 && id != 0) {
+                if (id && used_disk_ids.insert(id).second) {
                     filtered_disks.push(id);
+                    next_disk = std::max(next_disk, id + 1);
                 }
             }
             available_disk_ids = std::move(filtered_disks);
+            next_disk_id_.store(next_disk, std::memory_order_relaxed);
         }
 
-        // ⑪ 消费一次：改名避免下次启动重复重放已完成的工作。
-        //    仅在成功载入快照后改名；载入失败时保留原文件供排查。
-        if (load_result == RuntimeStateLoadResult::kLoaded && !log_dir_.empty()) {
-            const std::string from = log_dir_ + "runtime_state_snapshot";
-            const std::string to = log_dir_ + "runtime_state_snapshot.loaded";
-            if (::rename(from.c_str(), to.c_str()) != 0) {
-                last_sidecar_failure_reason_buf_ = FormatFailureDetail(
-                    start_failure_phase::kLoadRuntimeState, "consume_rename_failed",
-                    "from=" + from + " to=" + to + " errno=" + std::to_string(errno));
-            }
-        }
         return load_result;
     }
 
-    // 恢复后的一致性校验与幂等补齐（StartBackgroundWorkers 之前，单线程）。
-    void OpticalNodeManager::ReconcileAndReplay() {
-        if (meta_dir_.empty() || disc_sim_dir_.empty()) {
-            return;
-        }
-
-        std::unordered_set<uint64_t> sealed_ids;
-        CollectSealedDiscIds(meta_dir_, &sealed_ids);
-        if (sealed_ids.empty()) {
-            return;
-        }
-
-        // 已有活跃刻录任务的 disk_id：这些盘会被恢复出的任务重新驱动（CDBurnTaskProcessor
-        // 重新提交 → 刻录完成回调重新物化），无需在这里补提。
-        std::unordered_set<std::string> live_burn_disk_ids;
-        for (const WR_task::WRTask& task : task_map_->SnapshotAll()) {
-            if (task.type == WR_task::WRTaskType::DISC_BURN && !task.isTaskTerminal()) {
-                live_burn_disk_ids.insert(task.disk_id);
-            }
-        }
-
-        // 按 disc_id 升序处理，保证每次启动的处理顺序与日志可复现。
-        std::vector<uint64_t> ordered_ids(sealed_ids.begin(), sealed_ids.end());
-        std::sort(ordered_ids.begin(), ordered_ids.end());
-
-        for (uint64_t disc_id : ordered_ids) {
-            const std::string disk_id = std::to_string(disc_id);
-            std::vector<DiscImageEntry> entries;
-            if (!ReadDiscMetaFile(meta_dir_ + "disc_" + disk_id + "_meta", entries)) {
-                last_sidecar_failure_reason_buf_ = FormatFailureDetail(
-                    start_failure_phase::kReconcileAndReplay, "ReadDiscMetaFile_failed",
-                    "disk_id=" + disk_id);
-                continue;
-            }
-
-            const std::string vdisc_path = disc_sim_dir_ + "disc_" + disk_id + ".vdisc";
-            // C. 半截物化产物：不可用（未 rename），直接删除，等重跑时重建。
-            //    已完成的 vdisc 是 rename 后的结果，不受影响。
-            const std::string tmp_path = vdisc_path + ".tmp";
-            if (::unlink(tmp_path.c_str()) != 0 && errno != ENOENT) {
-                last_sidecar_failure_reason_buf_ = FormatFailureDetail(
-                    start_failure_phase::kReconcileAndReplay, "stale_tmp_unlink_failed",
-                    "path=" + tmp_path + " errno=" + std::to_string(errno));
-            }
-
-            // B. 盘已落地：补登记索引（幂等）并补一次写镜像释放。
-            //    WriteVdiscAndReleaseImages 是「先释放后 rename」，所以 vdisc 存在时
-            //    释放本应都已完成；这里重试一次是为了兜住当年 RemoveWriteImage 失败的残项，
-            //    已释放的会返回 VOLUME_NOT_FOUND，属幂等正常情况。
-            if (IsRegularFile(vdisc_path)) {
-                // B1. 盘已物化：补登记索引（幂等）。
-                if (!IndexBurnedDisc(disc_id, disk_id, entries)) {
-                    continue;
-                }
-                // B2. 索引登记成功 → 该盘已完成，删除封印定稿元数据。
-                //     删除后 meta/disc_<id>_meta 的存在性恰好等价于
-                //     「已封印但尚未完成刻录 + 索引」，残留一眼可见。
-                if (::unlink((meta_dir_ + "disc_" + disk_id + "_meta").c_str()) != 0 &&
-                    errno != ENOENT) {
-                    last_sidecar_failure_reason_buf_ = FormatFailureDetail(
-                        start_failure_phase::kReconcileAndReplay, "disc_meta_unlink_failed",
-                        "disk_id=" + disk_id + " errno=" + std::to_string(errno));
-                    continue;
-                }
-                if (space_manager_ != nullptr) {
-                    for (const DiscImageEntry& entry : entries) {
-                        (void)space_manager_->RemoveWriteImage(entry.volume_id);
-                    }
-                }
-                continue;
-            }
-
-            // A. 盘未落地：有活跃任务就交给任务重演，否则重新提交刻录。
-            if (live_burn_disk_ids.count(disk_id) != 0) {
-                continue;
-            }
-
-            // 物化需要全部卷镜像都在 image/ 内。缺任一说明上次物化中途已释放过该镜像
-            //（且 vdisc 未 rename），数据不可恢复：不重提（避免生成带空洞的光盘），
-            // 保留现场并记 sidecar 供人工介入。
-            std::vector<std::string> missing_volume_ids;
-            for (const DiscImageEntry& entry : entries) {
-                if (!IsRegularFile(VolumeImagePath(std::to_string(entry.volume_id)))) {
-                    missing_volume_ids.push_back(std::to_string(entry.volume_id));
-                }
-            }
-            if (!missing_volume_ids.empty()) {
-                std::string joined;
-                for (size_t i = 0; i < missing_volume_ids.size(); ++i) {
-                    if (i > 0) {
-                        joined += ',';
-                    }
-                    joined += missing_volume_ids[i];
-                }
-                last_sidecar_failure_reason_buf_ = FormatFailureDetail(
-                    start_failure_phase::kReconcileAndReplay, "disc_unrecoverable",
-                    "disk_id=" + disk_id +
-                    " missing_images=" + std::to_string(missing_volume_ids.size()) +
-                    " volume_ids=" + joined);
-                continue;
-            }
-
-            // 重新提交该盘刻录：镜像数据都在，刻录完成回调会重新物化 vdisc。
-            // 注意不能复用 SealPendingDiscAndSubmitBurn —— 那会重新分配 disk_id 并改写
-            // pending_disc_meta，而本盘元数据已定稿为 disc_<disk_id>_meta。
-            const uint64_t expected_bytes =
-                FillDiscLayout(entries, standard_images_per_disc_, disc_block_size_bytes_);
-            std::vector<std::string> volume_ids;
-            volume_ids.reserve(entries.size());
-            for (const DiscImageEntry& entry : entries) {
-                volume_ids.push_back(std::to_string(entry.volume_id));
-            }
-            const uint64_t task_id = GenerateTaskId();
-            WR_task::WRTask task(task_id, WR_task::WRTaskType::DISC_BURN);
-            task.SetDiscBurnTask(disk_id, vdisc_path, volume_ids, expected_bytes);
-            task_map_->Insert(task);
-            cd_burn_task_queue_->Push(WR_task::WRTaskShort(task_id, WR_task::WRTaskType::DISC_BURN));
-        }
-    }
-
-    // 把一张光盘登记进「已刻录光盘」索引（幂等）。
-    // 先落盘再更新内存索引，保证索引不会指向文件中不存在的光盘。
-    bool OpticalNodeManager::IndexBurnedDisc(uint64_t disc_id,
-                                             const std::string& disk_id,
-                                             const std::vector<DiscImageEntry>& entries) {
-        if (entries.empty()) {
-            return true;
-        }
-
-        // 幂等判断：全部 volume_id 都已按同一 disk_id 登记 ⇒ 上次已完成追加
-        //（回调被重放 / 崩溃后重跑），跳过追加，避免 node_discs_meta 出现重复块。
-        bool already_indexed = true;
-        {
-            std::lock_guard<std::mutex> lock(disc_image_index_mutex_);
-            for (const DiscImageEntry& entry : entries) {
-                auto it = disc_image_index_.find(entry.volume_id);
-                if (it == disc_image_index_.end() || it->second.disk_id != disk_id) {
-                    already_indexed = false;
-                    break;
-                }
-            }
-        }
-
-        if (!already_indexed && !AppendToNodeDiscsMeta(disc_id, entries)) {
+    bool OpticalNodeManager::ConsumeRuntimeSnapshot() {
+        const auto from = log_dir_ + "runtime_state_snapshot";
+        const auto to = from + ".loaded";
+        if (::rename(from.c_str(), to.c_str()) != 0) {
             last_sidecar_failure_reason_buf_ = FormatFailureDetail(
-                start_failure_phase::kOnCDBurnComplete, "AppendToNodeDiscsMeta_failed",
-                "disk_id=" + disk_id +
-                " path=" + meta_dir_ + "node_discs_meta" +
-                " entries=" + std::to_string(entries.size()));
+                start_failure_phase::kLoadRuntimeState, "consume_rename_failed", "path=" + from);
             return false;
         }
+        if (SyncDiscDirectory(log_dir_)) return true;
+        ::rename(to.c_str(), from.c_str());
+        last_sidecar_failure_reason_buf_ = FormatFailureDetail(
+            start_failure_phase::kLoadRuntimeState, "consume_sync_failed", "path=" + log_dir_);
+        return false;
+    }
 
-        {
-            std::lock_guard<std::mutex> lock(disc_image_index_mutex_);
-            for (const DiscImageEntry& entry : entries) {
-                DiscImageLocation location;
-                location.disk_id = disk_id;
-                location.offset_in_disc = entry.offset_in_disc;
-                location.image_size_bytes = entry.image_size_bytes;
-                location.sha256_hex = entry.sha256_hex;
-                disc_image_index_[entry.volume_id] = std::move(location);
+    static std::vector<uint8_t> SerializeDiscIndex(uint64_t disc_id,
+                                                    const std::vector<DiscImageEntry>& entries) {
+        DiscIndexHeader header;
+        header.entry_count = static_cast<uint32_t>(entries.size());
+        header.disc_id = disc_id;
+        std::vector<uint8_t> block, record;
+        block.reserve(DISC_INDEX_HEADER_SIZE + entries.size() * DISC_IMAGE_RECORD_SIZE);
+        header.Serialize(block);
+        for (const auto& entry : entries) {
+            entry.Serialize(record);
+            block.insert(block.end(), record.begin(), record.end());
+        }
+        return block;
+    }
+
+    static bool MatchesIndexPrefix(int fd, off_t end, off_t offset, const std::vector<uint8_t>& block) {
+        if (end <= offset || static_cast<uint64_t>(end - offset) >= block.size()) return false;
+        std::vector<uint8_t> tail(static_cast<size_t>(end - offset));
+        return ::pread(fd, tail.data(), tail.size(), offset) == static_cast<ssize_t>(tail.size()) &&
+               std::equal(tail.begin(), tail.end(), block.begin());
+    }
+
+    static const std::vector<uint8_t> kArchiveFlushMarker{'Z', 'B', 'A', 'F', 1};
+
+    // 校验卷头和区间清单，压缩帧只检查文件属性。已确认上报的盘可能处于释放中，
+    // 此时允许卷文件不全，由交接记录核对剩余目录的身份。
+    static bool MatchesWriteBundle(const space_manager::SpaceManager& space, const DiscImageEntry& entry) {
+        std::string path;
+        volumemanager::VolumeBundleInfo info;
+        return space.GetWriteBundlePath(entry.volume_id, path) == volumemanager::ErrorCode::SUCCESS &&
+               volumemanager::InspectVolumeBundle(path, entry.volume_id, info) == volumemanager::ErrorCode::SUCCESS &&
+               info.image_size == entry.image_size_bytes && info.metadata_crc == entry.metadata_crc &&
+               info.plan_crc == entry.plan_crc;
+    }
+
+    bool OpticalNodeManager::DiscoverRecoveryFiles(RecoveryIds& reserved) {
+        auto fail = [&](const std::string& reason) {
+            last_sidecar_failure_reason_buf_ = FormatFailureDetail(start_failure_phase::kReconcileAndReplay, reason);
+            return false;
+        };
+        const auto marker = meta_dir_ + "archive_flush";
+        struct stat st {};
+        if (::lstat(marker.c_str(), &st) == 0) {
+            if (!S_ISREG(st.st_mode) || st.st_size != static_cast<off_t>(kArchiveFlushMarker.size()))
+                return fail("invalid_archive_flush");
+            std::vector<uint8_t> bytes(kArchiveFlushMarker.size());
+            std::ifstream input(marker, std::ios::binary);
+            if (!input.read(reinterpret_cast<char*>(bytes.data()), bytes.size()) || bytes != kArchiveFlushMarker)
+                return fail("invalid_archive_flush");
+            resume_archive_flush_ = true;
+        } else if (errno != ENOENT) return fail("archive_flush_stat_failed");
+
+        if (!CollectSealedDiscIds(meta_dir_, &reserved.discs)) return fail("sealed_disc_scan_failed");
+        bool index_recoverable = ArchiveIndexReady();
+        for (const auto id : reserved.discs) {
+            BurnResult result;
+            if (!LoadBurnResult(id, result)) return fail("invalid_burn_result disk_id=" + std::to_string(id));
+            // 已经释放的卷也可能仅剩回执，补写索引之前不能再分配这些卷号。
+            for (const auto& entry : result.entries) reserved.volumes.insert(entry.volume_id);
+            if (!index_recoverable && disc_index_tail_ && result.persisted &&
+                !disc_image_index_.count(result.entries.front().volume_id)) {
+                const int fd = ::open((meta_dir_ + "node_discs_meta").c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+                if (fd < 0) return fail("index_open_failed");
+                index_recoverable = MatchesIndexPrefix(fd, ::lseek(fd, 0, SEEK_END), *disc_index_tail_,
+                                                      SerializeDiscIndex(id, result.entries));
+                ::close(fd);
             }
         }
+        if (!index_recoverable) return fail("unrecoverable_disc_index");
+
+        const auto queued = pack_handoff_.RestoredVolumeIds();
+        for (const auto id : queued) {
+            if (disc_image_index_.count(id) || reserved.volumes.count(id))
+                return fail("already_burned volume_id=" + std::to_string(id));
+        }
+
+        try {
+            // 只有已原子发布的数字目录可重放，不推断 .building 或散落压缩帧的顺序。
+            for (const auto& file : std::filesystem::directory_iterator(temp_dir_)) {
+                const auto name = file.path().filename().string();
+                if (name.find_first_not_of("0123456789") != std::string::npos) continue;
+                uint64_t id = 0;
+                if (!ParseUint64Decimal(name, id) || !id || id == UINT64_MAX || name.front() == '0' ||
+                    !std::filesystem::is_directory(file.symlink_status()) || published_pack_ ||
+                    disc_image_index_.count(id) || !reserved.volumes.insert(id).second)
+                    return fail("invalid_published_volume name=" + name);
+                space_manager_->ReadLock();
+                const bool occupied = space_manager_->HasImage(id);
+                space_manager_->ReadUnlock();
+                if (occupied) return fail("published_volume_conflict volume_id=" + name);
+                PackResultProcessor processor(pack_handoff_, *space_manager_, stop_requested_);
+                volumemanager::PackReport report{};
+                if (processor.RestorePublished(file.path().string(), id, report) != volumemanager::ErrorCode::SUCCESS)
+                    return fail("published_volume_corrupt volume_id=" + name);
+                published_pack_ = std::move(report);
+            }
+            // 仿真文件可能在预测完成时刻之前就绪。只保护盘号，不能据此确认成功。
+            for (const auto& file : std::filesystem::directory_iterator(disc_sim_dir_)) {
+                const auto stem = file.path().stem().string();
+                if (file.path().extension() != ".vdisc" || stem.compare(0, 5, "disc_")) continue;
+                uint64_t id = 0;
+                if (ParseUint64Decimal(stem.substr(5), id) && id) reserved.discs.insert(id);
+            }
+        } catch (const std::exception& e) {
+            return fail(std::string("recovery_scan_failed what=") + e.what());
+        }
+        return true;
+    }
+
+    // 启动时先区分封盘卷与尚未排盘的交接。封盘后由刻录结果负责释放，
+    // 特别是重启时 .state 可能还在，而对应目录已经被部分或全部删除。
+    volumemanager::ErrorCode OpticalNodeManager::OpenPackHandoff(space_manager::SpaceManager& space) {
+        std::unordered_set<uint64_t> ids, sealed;
+        if (!CollectSealedDiscIds(meta_dir_, &ids)) return volumemanager::ErrorCode::IO_ERROR;
+        for (uint64_t id : ids) {
+            std::vector<DiscImageEntry> entries;
+            const auto path = meta_dir_ + "disc_" + std::to_string(id) + "_meta";
+            struct stat st {};
+            if (::lstat(path.c_str(), &st) && errno == ENOENT) continue;  // 仅剩清理回执
+            if (!ReadDiscMetaFile(path, entries)) return volumemanager::ErrorCode::INVALID_VOLUME_FORMAT;
+            BurnResult result;
+            if (!LoadBurnResult(id, result)) return volumemanager::ErrorCode::INVALID_VOLUME_FORMAT;
+            for (const auto& e : entries) {
+                if (!sealed.insert(e.volume_id).second || (!result.reported && !MatchesWriteBundle(space, e)))
+                    return volumemanager::ErrorCode::INVALID_VOLUME_FORMAT;
+            }
+        }
+        return pack_handoff_.Open(space, temp_dir_, meta_dir_, volume_options_.volume_size, sealed);
+    }
+
+    static bool MatchesBurnTask(const WR_task::WRTask& task, const std::vector<DiscImageEntry>& entries) {
+        if (entries.empty() || task.volume_ids.size() != entries.size() ||
+            task.expected_image_size_bytes != entries.back().offset_in_disc + entries.back().aligned_size_bytes)
+            return false;
+        for (size_t i = 0; i < entries.size(); ++i)
+            if (task.volume_ids[i] != std::to_string(entries[i].volume_id)) return false;
+        return true;
+    }
+
+    static bool MatchesLocation(const DiscImageLocation& loc, const std::string& disk_id,
+                                const DiscImageEntry& entry) {
+        return loc.disk_id == disk_id && loc.offset_in_disc == entry.offset_in_disc &&
+               loc.image_size_bytes == entry.image_size_bytes;
+    }
+
+    // 有成功回执的盘只重放索引、上报和释放。仿真文件可能早于预测时刻出现，
+    // 文件存在本身不能确认刻录成功。快照中已经出队的在途任务也需要恢复。
+    bool OpticalNodeManager::ReconcileAndReplay() {
+        if (meta_dir_.empty() || disc_sim_dir_.empty()) return true;
+        std::unordered_set<uint64_t> ids;
+        if (!CollectSealedDiscIds(meta_dir_, &ids)) {
+            last_sidecar_failure_reason_buf_ = "sealed disc scan failed";
+            return false;
+        }
+        std::unordered_map<std::string, WR_task::WRTask> live;
+        for (const auto& task : task_map_->SnapshotAll()) {
+            if (task.type == WR_task::WRTaskType::DISC_BURN && !task.isTaskTerminal() &&
+                !live.emplace(task.disk_id, task).second) {
+                last_sidecar_failure_reason_buf_ = "duplicate burn task disk_id=" + task.disk_id;
+                return false;
+            }
+        }
+
+        std::unordered_map<std::string, size_t> indexed_discs;
+        for (const auto& location : disc_image_index_) ++indexed_discs[location.second.disk_id];
+        uint64_t confirmed_count = indexed_discs.size();
+        std::vector<BurnResult> finalizing;
+        std::vector<uint64_t> ordered(ids.begin(), ids.end());
+        std::sort(ordered.begin(), ordered.end());
+        for (uint64_t id : ordered) {
+            const auto disk_id = std::to_string(id);
+            auto fail = [&](const std::string& reason) {
+                last_sidecar_failure_reason_buf_ = FormatFailureDetail(
+                    start_failure_phase::kReconcileAndReplay, reason, "disk_id=" + disk_id);
+                return false;
+            };
+            BurnResult result;
+            if (!LoadBurnResult(id, result)) return fail("invalid_burn_result");
+            SealedDisc disc;
+            const auto path = meta_dir_ + "disc_" + disk_id + "_meta";
+            struct stat st {};
+            const bool has_meta = ::lstat(path.c_str(), &st) == 0;
+            if (has_meta) {
+                if (!ReadSealedDisc(meta_dir_, id, disc)) return fail("invalid_sealed_disc");
+                if (result.persisted) {
+                    auto layout = result.entries;
+                    for (auto& e : layout) e.sha256_hex.clear();
+                    if (SerializeDiscMeta(layout) != disc.meta_bytes) return fail("burn_layout_mismatch");
+                } else {
+                    result.entries = std::move(disc.entries);
+                }
+            } else if (errno != ENOENT || !result.reported) {
+                return fail("missing_sealed_disc");
+            }
+
+            size_t indexed = 0;
+            for (auto& entry : result.entries) {
+                if (!sealed_volume_sizes_.emplace(entry.volume_id, entry.image_size_bytes).second)
+                    return fail("duplicate_disc_membership");
+                const bool exists = space_manager_->HasWriteBundle(entry.volume_id);
+                if ((!exists && !result.reported) || (exists && !has_meta)) return fail("invalid_write_bundle");
+                const auto it = disc_image_index_.find(entry.volume_id);
+                if (it == disc_image_index_.end()) continue;
+                if (!MatchesLocation(it->second, disk_id, entry) ||
+                    (result.persisted && it->second.sha256_hex != entry.sha256_hex))
+                    return fail("conflicting_disc_index");
+                entry.sha256_hex = it->second.sha256_hex;
+                ++indexed;
+            }
+            if (indexed_discs[disk_id] != indexed || (indexed && indexed != result.entries.size()))
+                return fail("conflicting_disc_membership");
+
+            // 第七阶段已登记索引的盘没有独立回执。保留原摘要，补齐幂等上报和释放。
+            const bool confirmed = result.persisted || indexed;
+            if (confirmed && !indexed) ++confirmed_count;
+            auto it = live.find(disk_id);
+            if (it != live.end()) {
+                if (!MatchesBurnTask(it->second, result.entries) ||
+                    (!confirmed && it->second.state == WR_task::WRTaskState::BURN_FINALIZING))
+                    return fail("burn_task_mismatch");
+                result.task_id = it->second.task_id;
+                it->second.file_path = disc_sim_dir_ + "disc_" + disk_id + ".vdisc";
+                task_map_->Update(it->second);
+                live.erase(it);
+            } else {
+                const auto& last = result.entries.back();
+                result.task_id = CreateDiscBurnTask(id, result.entries, last.offset_in_disc + last.aligned_size_bytes);
+            }
+            if (confirmed) {
+                MarkTaskState(result.task_id, WR_task::WRTaskState::BURN_FINALIZING);
+                finalizing.push_back(std::move(result));
+            } else {
+                MarkTaskState(result.task_id, WR_task::WRTaskState::START);
+                cd_burn_task_queue_->Push(WR_task::WRTaskShort(result.task_id, WR_task::WRTaskType::DISC_BURN));
+            }
+        }
+        // 最后一次目录同步失败时，快照可能还记着收尾任务，但所有临时文件已删除。
+        // 仅当整盘索引和释放状态均可验证时才允许结束任务。
+        for (const auto& item : live) {
+            const auto& task = item.second;
+            std::unordered_set<uint64_t> seen;
+            const bool finished = task.state == WR_task::WRTaskState::BURN_FINALIZING &&
+                indexed_discs[task.disk_id] == task.volume_ids.size() && !task.volume_ids.empty() &&
+                std::all_of(task.volume_ids.begin(), task.volume_ids.end(),
+                    [&](const auto& value) {
+                        uint64_t volume_id = 0;
+                        if (!ParseUint64Decimal(value, volume_id) || !seen.insert(volume_id).second ||
+                            space_manager_->HasWriteBundle(volume_id))
+                            return false;
+                        const auto location = disc_image_index_.find(volume_id);
+                        return location != disc_image_index_.end() && location->second.disk_id == task.disk_id;
+                    });
+            if (!finished) {
+                last_sidecar_failure_reason_buf_ = "missing sealed disc disk_id=" + task.disk_id;
+                return false;
+            }
+            MarkTaskState(task.task_id, WR_task::WRTaskState::FINISH);
+        }
+        // 快照可能缺失或早于成功回执。按盘号去重，避免一盘多卷或回执与索引重复计数。
+        if (cd_manager_) cd_manager_->SetUsedDiscCount(std::max(cd_manager_->UsedDiscCount(), confirmed_count));
+        for (auto& result : finalizing) QueueBurnResult(std::move(result));
+        return true;
+    }
+
+    // 已有条目必须整盘一致，不能以同卷号覆盖其他盘，也不能追加半张盘。
+    bool OpticalNodeManager::IndexBurnedDisc(uint64_t disc_id, const std::string& disk_id,
+                                             const std::vector<DiscImageEntry>& entries) {
+        if (entries.empty()) return false;
+        std::lock_guard<std::mutex> lock(disc_image_index_mutex_);
+        size_t indexed = 0;
+        for (const auto& entry : entries) {
+            const auto it = disc_image_index_.find(entry.volume_id);
+            if (it == disc_image_index_.end()) continue;
+            if (!MatchesLocation(it->second, disk_id, entry) || it->second.sha256_hex != entry.sha256_hex)
+                return false;
+            ++indexed;
+        }
+        if (indexed) return indexed == entries.size();
+        if (!AppendToNodeDiscsMeta(disc_id, entries)) return false;
+        for (const auto& e : entries)
+            disc_image_index_[e.volume_id] = {disk_id, e.offset_in_disc, e.image_size_bytes, e.sha256_hex};
         return true;
     }
 
     bool OpticalNodeManager::AppendToNodeDiscsMeta(uint64_t disc_id,
                                                    const std::vector<DiscImageEntry>& entries) {
-        DiscIndexHeader index_header;
-        index_header.entry_count = static_cast<uint32_t>(entries.size());
-        index_header.disc_id = disc_id;
-
-        std::vector<uint8_t> block;
-        index_header.Serialize(block);
-        for (const DiscImageEntry& entry : entries) {
-            std::vector<uint8_t> record;
-            entry.Serialize(record);
-            block.insert(block.end(), record.begin(), record.end());
+        const auto block = SerializeDiscIndex(disc_id, entries);
+        const auto path = meta_dir_ + "node_discs_meta";
+        if (!telemetry_archive_index_ready_.load() && !disc_index_tail_) return false;
+        const int fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW, 0644);
+        if (fd < 0) return false;
+        const auto start = ::lseek(fd, 0, SEEK_END);
+        size_t prefix = 0;
+        if (disc_index_tail_) {
+            // 进程可能中断在追加中间。只续写与本盘回执逐字节相符的残块，绝不越过损坏块追加。
+            const auto offset = static_cast<off_t>(*disc_index_tail_);
+            if (!MatchesIndexPrefix(fd, start, offset, block)) {
+                ::close(fd);
+                return false;
+            }
+            prefix = static_cast<size_t>(start - offset);
         }
-
-        const std::string path = meta_dir_ + "node_discs_meta";
-        // O_APPEND：多张光盘按刻录完成顺序追加，不覆盖既有内容。
-        const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_APPEND, 0644);
-        if (fd < 0) {
-            return false;
+        const bool ok = start >= 0 &&
+            WriteAll(fd, reinterpret_cast<const char*>(block.data() + prefix), block.size() - prefix) &&
+            ::fsync(fd) == 0 && SyncDiscDirectory(meta_dir_);
+        // 单写者在锁内回滚失败的追加，避免重试时把完整块追加到残块之后。
+        if (!ok && start >= 0 && (::ftruncate(fd, start) || ::fsync(fd))) {
+            disc_index_tail_.reset();
+            telemetry_archive_index_ready_.store(false);
         }
-        bool ok = WriteAll(fd, reinterpret_cast<const char*>(block.data()), block.size());
         if (ok) {
-            ok = (::fsync(fd) == 0);
+            disc_index_tail_.reset();
+            telemetry_archive_index_ready_.store(true);
         }
-        if (::close(fd) != 0) {
-            ok = false;
-        }
+        ::close(fd);
         return ok;
     }
 // #endregion
@@ -2374,15 +2650,15 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
             return volumemanager::ErrorCode::INVALID_PARAMETER;
         }
 
-        // 队列已关闭（Stop 进行中）：Push 会被静默丢弃，直接拒绝而不是假装成功。
-        if (archive_task_queue_->IsClosed()) {
+        // 先记账再发布，避免消费者抢先完成。关闭和发布共用队列锁。
+        telemetry_archive_batches_.fetch_add(1);
+        if (!archive_task_queue_->Push(request)) {
+            telemetry_archive_batches_.fetch_sub(1);
             last_failure_reason_buf_ = FormatFailureDetail(start_failure_phase::kSendArchiveMetadata, "queue_closed",
                 "batch_id=" + std::to_string(request.batch_id));
             return volumemanager::ErrorCode::MANAGER_NOT_READY;
         }
 
-        telemetry_archive_batches_.fetch_add(1);
-        archive_task_queue_->Push(request);
         last_failure_reason_buf_.clear();
         return volumemanager::ErrorCode::SUCCESS;
     }
@@ -2731,23 +3007,49 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
         return next_disk_id_.fetch_add(1, std::memory_order_relaxed);
     }
 
-    // 取用 volume_id 前补齐 available_volume_ids 到 available_id_count_ 个。
-    // 仅 ZipTaskProcessor 调用，单线程访问队列，无需加锁。
+    // 单生产者逐个发布卷号。即使后续 MDS 请求较慢，已入池的卷号也可立即取用。
     void OpticalNodeManager::EnsureAvailableVolumeIds() {
-        while (available_volume_ids.size() <
-               static_cast<size_t>(available_id_count_)) {
-            const auto id = GenerateVolumeId();
-            if (!id) break;
-            available_volume_ids.push(id);
+        using volumemanager::ErrorCode;
+        const size_t capacity = std::max<size_t>(1, available_id_count_);
+        std::unique_lock<std::mutex> lock(volume_id_mutex_);
+        for (;;) {
+            volume_id_cv_.wait(lock, [&] {
+                return volume_id_status_ == ErrorCode::MANAGER_NOT_READY ||
+                       (volume_id_status_ == ErrorCode::SUCCESS && available_volume_ids.size() < capacity);
+            });
+            if (volume_id_status_ == ErrorCode::MANAGER_NOT_READY) return;
+
+            lock.unlock();
+            uint64_t id = volumemanager::INVALID_VOLUME_ID;
+            ErrorCode failure = ErrorCode::IO_ERROR;
+            try {
+                id = GenerateVolumeId();
+            } catch (const std::bad_alloc&) {
+                failure = ErrorCode::OUT_OF_MEMORY;
+            } catch (const std::exception&) {
+                // 与 MDS 返回无效卷号一样，通知等待者本次分配失败。
+            }
+            lock.lock();
+            if (volume_id_status_ == ErrorCode::MANAGER_NOT_READY) return;
+            if (id == volumemanager::INVALID_VOLUME_ID) {
+                volume_id_status_ = failure;
+            } else {
+                try {
+                    available_volume_ids.push(id);
+                } catch (const std::bad_alloc&) {
+                    volume_id_status_ = ErrorCode::OUT_OF_MEMORY;
+                }
+            }
+            volume_id_cv_.notify_all();
         }
     }
 
-    // 取用 disk_id 前补齐 available_disk_ids 到 available_id_count_ 个
-    // （与 volume 池共用同一容量上限）。
-    // 仅 ZipTaskProcessor 调用（封印的唯一调用方），单线程访问队列，无需加锁。
+    // 本地盘号按池预取，MDS 盘号按需申请。
+    // 运行期间由 pending_disc_mutex_ 串行化。
     void OpticalNodeManager::EnsureAvailableDiskIds() {
-        while (available_disk_ids.size() <
-               static_cast<size_t>(available_id_count_)) {
+        // 远端按需取一个盘号，避免封盘锁内串行发出整池 RPC。
+        const size_t target = archive_mds_address_.empty() ? std::max<size_t>(1, available_id_count_) : 1;
+        while (available_disk_ids.size() < target && !stop_requested_.load()) {
             const auto id = GenerateDiskId();
             if (!id) break;
             available_disk_ids.push(id);
@@ -2823,6 +3125,9 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
             detail_buf.append(" detail=").append(detail);
         }
         last_failure_reason_buf_ = std::move(detail_buf);
+        // 失败不会释放目录，等待方仍需醒来确认是否还有其他刻录可以推进。
+        if (updated && updated->type == WR_task::WRTaskType::DISC_BURN)
+            NotifyArchiveCompressionProgress();
         return true;
     }
 
@@ -2964,11 +3269,8 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
             }
 
             if (full_task->type == WR_task::WRTaskType::ARCHIVE_FLUSH) {
-                const auto result = FlushArchiveTail();
-                if (result == volumemanager::ErrorCode::SUCCESS)
-                    MarkTaskState(task.task_id, WR_task::WRTaskState::FINISH);
-                else MarkTaskFailed(task.task_id, result, "archive tail flush/report failed");
-                NotifyArchiveCompressionProgress();
+                // 兼容旧快照里尚未消费的任务，新批尾由归档线程按顺序处理。
+                ProcessArchiveFlush(task.task_id);
                 continue;
             }
             if (full_task->type == WR_task::WRTaskType::READ) {
@@ -2985,6 +3287,11 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
                     continue;
                 }
                 const uint64_t inode_id_num = full_task->inode_id_num;
+                uint64_t volume_id = 0;
+                if (!ParseUint64Decimal(full_task->volume_id, volume_id) || !volume_id) {
+                    MarkTaskFailed(task.task_id, volumemanager::ErrorCode::INVALID_VOLUME_ID);
+                    continue;
+                }
 
                 // 搭便车预查询：volume_read_index_ 中已挂起的同卷读任务，
                 // 当前任务登记后置 WAITING，等待批量唤醒。
@@ -3007,7 +3314,7 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
                 }
 
                 std::string output_path;
-                volumemanager::ErrorCode ret = volume_manager_->ReadFile(inode_id_num, output_path);
+                volumemanager::ErrorCode ret = volume_manager_->ReadFile(volume_id, inode_id_num, output_path);
 
                 if (ret == volumemanager::ErrorCode::SUCCESS) {
                     TouchVolume(full_task->volume_id);
@@ -3020,7 +3327,7 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
 
                 // INODE_NOT_FOUND / VOLUME_NOT_FOUND：尝试 MountVolume。
                 if (ret == volumemanager::ErrorCode::INODE_NOT_FOUND || ret == volumemanager::ErrorCode::VOLUME_NOT_FOUND) {
-                    volumemanager::ErrorCode mount_ret = volume_manager_->MountVolume(full_task->volume_id);
+                    volumemanager::ErrorCode mount_ret = volume_manager_->MountVolume(VolumeImagePath(full_task->volume_id));
                     if (mount_ret == volumemanager::ErrorCode::FILE_NOT_FOUND) {
                         // 卷尚未就绪 → 转异步等待；超限后强制 FAILED 防重试风暴。
                         if (ShouldGiveUpRetry(full_task->task_id)) {
@@ -3043,7 +3350,7 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
                         continue;
                     } else if (mount_ret == volumemanager::ErrorCode::SUCCESS) {
                         output_path.clear();
-                        ret = volume_manager_->ReadFile(inode_id_num, output_path);
+                        ret = volume_manager_->ReadFile(volume_id, inode_id_num, output_path);
                         if (ret == volumemanager::ErrorCode::SUCCESS) {
                             TouchVolume(full_task->volume_id);
                             full_task->file_path = std::move(output_path);
@@ -3133,11 +3440,12 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
                 if (full_task->isTaskTerminal()) {
                     continue;
                 }
-                if (full_task->volume_id.empty()) {
+                uint64_t volume_id = 0;
+                if (!ParseUint64Decimal(full_task->volume_id, volume_id) || !volume_id) {
                     MarkTaskFailed(full_task->task_id,
                                    volumemanager::ErrorCode::READ_FAILED,
                                    FormatFailureDetail(start_failure_phase::kZipTaskProcessor,
-                                              "batch_volume_id_empty"));
+                                              "batch_volume_id_invalid"));
                     continue;
                 }
 
@@ -3151,7 +3459,7 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
                 }
 
                 const volumemanager::ErrorCode mount_ret =
-                    volume_manager_->MountVolume(full_task->volume_id);
+                    volume_manager_->MountVolume(VolumeImagePath(full_task->volume_id));
                 if (mount_ret == volumemanager::ErrorCode::FILE_NOT_FOUND) {
                     // 镜像被 LRU 换出：派发 CD_READ 重新加载；本 batch 一次性 FINISH。
                     // 加载完成后 OnCDReadComplete 会再派发一批 batch 唤醒仍挂起的读任务。
@@ -3199,7 +3507,7 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
                     }
                     std::string output_path;
                     const volumemanager::ErrorCode sub_ret =
-                        volume_manager_->ReadFile(sub->inode_id_num, output_path);
+                        volume_manager_->ReadFile(volume_id, sub->inode_id_num, output_path);
                     if (sub_ret == volumemanager::ErrorCode::SUCCESS) {
                         sub->file_path = std::move(output_path);
                         task_map_->Update(std::move(*sub));
@@ -3221,175 +3529,10 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
                 // batch 任务自身一次性 FINISH。
                 MarkTaskState(full_task->task_id, WR_task::WRTaskState::FINISH);
                 continue;
-            } else if (full_task->type == WR_task::WRTaskType::WRITE) {
-                // 写任务处理：压缩 → 删原始 → 扫描是否触发封装 → 转移 + 构造 CD_BURN 任务。
-                if (full_task->isTaskTerminal()) {
-                    continue;
-                }
-                if (full_task->inode_id_num == WR_task::WRTask::INVALID_INODE_ID) {
-                    MarkTaskFailed(full_task->task_id,
-                                   volumemanager::ErrorCode::WRITE_FAILED,
-                                   FormatFailureDetail(start_failure_phase::kZipTaskProcessor,
-                                              "inode_id_invalid",
-                                              "inode_id=" + full_task->inode_id));
-                    continue;
-                }
-                const uint64_t inode_id_num = full_task->inode_id_num;
-
-                // 取用前先补齐可用 ID 队列（不足时向 MDS 申请）；随后由队首分配，空时退回 0。
-                EnsureAvailableVolumeIds();
-                uint64_t volume_id_num = 0;
-                if (!available_volume_ids.empty()) {
-                    volume_id_num = available_volume_ids.front();
-                }
-
-                if (!volume_id_num) {
-                    MarkTaskFailed(task.task_id, volumemanager::ErrorCode::IO_ERROR, "MDS image ID allocation failed");
-                    NotifyArchiveCompressionProgress();
-                    continue;
-                }
-                // 1. 压缩原始文件；失败保留原文件供排查。
-                //    压缩前先把本次 inode 登记到待打包集合，供封装触发后 diff 出本次被打包的文件。
-                {
-                    std::lock_guard<std::mutex> lock(pending_pack_inode_ids_mutex_);
-                    pending_pack_inode_ids_.insert(inode_id_num);
-                }
-                volumemanager::ErrorCode add_ret = volume_manager_->AddFileToCollect(full_task->file_path, inode_id_num, volume_id_num);
-                if (add_ret != volumemanager::ErrorCode::SUCCESS) {
-                    // 压缩失败：未生成 temp_*.compressed，本次 inode 不会被打包，从待打包集合移除。
-                    std::lock_guard<std::mutex> lock(pending_pack_inode_ids_mutex_);
-                    pending_pack_inode_ids_.erase(inode_id_num);
-                    const std::string keep_detail = std::string("original_file_kept path=") +
-                        (full_task->file_path.empty() ? std::string("<empty>") : full_task->file_path) +
-                        " add_ret=" + std::to_string(static_cast<int>(add_ret));
-                    MarkTaskFailed(full_task->task_id,
-                                   volumemanager::ErrorCode::COMPRESS_FAILED,
-                                   FormatFailureDetail(start_failure_phase::kZipTaskProcessor,
-                                              "AddFileToCollect_failed",
-                                              keep_detail));
-                    continue;
-                }
-
-                // 2. 压缩成功 → 删原始文件。
-                const std::string original_file_path = input_file_dir_ + full_task->file_path;
-                ::unlink(original_file_path.c_str());
-
-                // 背压反馈：一次压缩完成意味着流水线前进一步（原始文件已消化、写镜像占用可能下降），
-                // 唤醒可能正在等待的归档下载线程。
-                NotifyArchiveCompressionProgress();
-
-                // 4. 扫描 temp_dir_ 判断是否已触发封装。
-                std::string packed_volume_path;
-                {
-                    std::unique_ptr<DIR, decltype(&closedir)> dir(opendir(temp_dir_.c_str()), closedir);
-                    if (dir) {
-                        struct dirent* entry;
-                        while ((entry = readdir(dir.get())) != nullptr) {
-                            std::string filename(entry->d_name);
-                            if (filename.size() > 5 && filename.substr(filename.size() - 5) == ".vimg") {
-                                packed_volume_path = temp_dir_ + filename;
-                                break;
-                            }
-                        }
-                    }
-                }
-
-                // 5. 未触发封装 → 等待下一个任务。
-                if (packed_volume_path.empty()) {
-                    MarkTaskState(task.task_id, WR_task::WRTaskState::FINISH);
-                    continue;
-                }
-
-                // 触发封装：从 available_volume_ids 移除队首。
-                if (!available_volume_ids.empty()) {
-                    available_volume_ids.pop();
-                }
-
-                // 5.5 从 temp_dir_ 剩余 temp_*.compressed 反推本次被打包的 inode_id，
-                //     并打印镜像 → inode 对应关系（MDS 上报未完善前的控制台替代）。
-                {
-                    // 从 "volume_<id>.vimg" 文件名解析 volume_id。
-                    const std::string basename = packed_volume_path.substr(temp_dir_.size());
-                    std::string volume_id_str;
-                    if (basename.size() > 6 && basename.rfind("volume_", 0) == 0 &&
-                        basename.size() >= 6 + 5) {
-                        volume_id_str = basename.substr(7, basename.size() - 7 - 5);  // 去掉 "volume_" 与 ".vimg"
-                    }
-                    if (!ReportPackedInodes(volume_id_str)) {
-                        MarkTaskFailed(task.task_id, volumemanager::ErrorCode::IO_ERROR, "MDS packed-image report failed");
-                        continue;
-                    }
-                }
-
-                // 6. 镜像从 temp_dir_ 转移到 image_dir_/（扇平布局）并登记管理表。
-                //    失败统一 PACK_FAILED 暴露；各失败细节走 detail。
-                if (space_manager_ == nullptr) {
-                    const std::string detail = FormatFailureDetail(start_failure_phase::kZipTaskProcessor, "space_manager_null",
-                        "ret=" +
-                        std::to_string(static_cast<int>(volumemanager::ErrorCode::PACK_FAILED)) +
-                        " code=" +
-                        volumemanager::GetErrorMessage(volumemanager::ErrorCode::PACK_FAILED) +
-                        " output_path=" +
-                        packed_volume_path);
-                    MarkTaskFailed(full_task->task_id, volumemanager::ErrorCode::PACK_FAILED, detail);
-                    continue;
-                }
-                uint64_t packed_volume_id = 0;
-                std::string packed_basename;
-                const volumemanager::ErrorCode parse_ret =
-                    space_manager_->ParseVolumeFile(packed_volume_path, packed_volume_id, packed_basename);
-                if (parse_ret != volumemanager::ErrorCode::SUCCESS) {
-                    const std::string detail = FormatFailureDetail(start_failure_phase::kZipTaskProcessor, "ParseVolumeFile_failed",
-                        "ret=" +
-                        std::to_string(static_cast<int>(parse_ret)) +
-                        " code=" +
-                        volumemanager::GetErrorMessage(parse_ret) +
-                        " code_int=" +
-                        std::to_string(static_cast<int>(parse_ret)) +
-                        " output_path=" +
-                        packed_volume_path);
-                    MarkTaskFailed(full_task->task_id, volumemanager::ErrorCode::PACK_FAILED, detail);
-                    continue;
-                }
-                const volumemanager::ErrorCode move_ret =
-                    space_manager_->MoveFrom(packed_volume_path,
-                                                 space_manager::ImageCategory::WRITE);
-                if (move_ret != volumemanager::ErrorCode::SUCCESS) {
-                    const std::string detail = FormatFailureDetail(start_failure_phase::kZipTaskProcessor, "MoveFrom_failed",
-                        "ret=" +
-                        std::to_string(static_cast<int>(move_ret)) +
-                        " code=" +
-                        volumemanager::GetErrorMessage(move_ret) +
-                        " code_int=" +
-                        std::to_string(static_cast<int>(move_ret)) +
-                        " volume_id=" +
-                        std::to_string(packed_volume_id) +
-                        " src=" +
-                        packed_volume_path);
-                    MarkTaskFailed(full_task->task_id, volumemanager::ErrorCode::PACK_FAILED, detail);
-                    continue;
-                }
-
-                // 7. 把 image_dir_/ 下的写镜像纳入待打包光盘：计算 SHA-256、按容量判定是否
-                //    触发封印、追加待打包集合并原子重写 meta/pending_disc_meta。
-                const std::string final_volume_path = image_dir_ + packed_basename;
-                const volumemanager::ErrorCode accumulate_ret =
-                    AccumulatePackedImage(final_volume_path, packed_volume_id);
-                if (accumulate_ret != volumemanager::ErrorCode::SUCCESS) {
-                    MarkTaskFailed(full_task->task_id,
-                                   volumemanager::ErrorCode::PACK_FAILED,
-                                   FormatFailureDetail(start_failure_phase::kZipTaskProcessor,
-                                              "AccumulatePackedImage_failed",
-                                              "ret=" + std::to_string(static_cast<int>(accumulate_ret)) +
-                                              " code=" + volumemanager::GetErrorMessage(accumulate_ret) +
-                                              " volume_id=" + std::to_string(packed_volume_id) +
-                                              " image_path=" + final_volume_path));
-                    continue;
-                }
-
-                MarkTaskState(task.task_id, WR_task::WRTaskState::FINISH);
-                // 8. 第二次上报（镜像 → 光盘）在刻录完成回调 OnCDBurnComplete 中发出，
-                //    本处不实现。
+            } else if (full_task->type == WR_task::WRTaskType::WRITE && !full_task->isTaskTerminal()) {
+                // 旧快照中残留的 WRITE 不再进入卷管理器。
+                MarkTaskFailed(full_task->task_id, volumemanager::ErrorCode::WRITE_FAILED,
+                               "legacy WRITE unsupported");
             }
         } while (!stop_requested_.load(std::memory_order_relaxed));
     }
@@ -3402,7 +3545,10 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
             }
             WR_task::WRTaskShort task = *opt_task;
 
-            if (!MarkTaskState(task.task_id, WR_task::WRTaskState::CD_BURNING)) {
+            const auto queued = task_map_->Get(task.task_id);
+            if (!queued || queued->state == WR_task::WRTaskState::BURN_FINALIZING ||
+                queued->state == WR_task::WRTaskState::CD_BURNING ||
+                !MarkTaskState(task.task_id, WR_task::WRTaskState::CD_BURNING)) {
                 continue;
             }
 
@@ -3442,6 +3588,32 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
 
     // 按批次调度网络下载，完整文件或帧独立移交给卷管理器。
     void OpticalNodeManager::ArchiveTaskProcessor() {
+        // 先接管中断在发布与回调之间的卷。此时已有刻录任务可以并行释放空间。
+        if (published_pack_) {
+            const auto ret = OnPackFinished(*published_pack_);
+            if (ret != volumemanager::ErrorCode::SUCCESS) {
+                if (!stop_requested_.load()) {
+                    ArchiveFailure("recover_published_pack", "volume_id=" + std::to_string(published_pack_->volume_id) +
+                                   " code=" + volumemanager::GetErrorMessage(ret));
+                    archive_task_queue_->Close();
+                }
+                return;
+            }
+            published_pack_.reset();
+        }
+        auto flush = [this] {
+            const auto id = GenerateTaskId();
+            task_map_->Insert(WR_task::WRTask(id, WR_task::WRTaskType::ARCHIVE_FLUSH));
+            if (ProcessArchiveFlush(id)) return true;
+            // 保留当前批次和批尾标记，防止下一批越过失败的封盘边界。
+            archive_task_queue_->Close();
+            return false;
+        };
+        // 正常关机时当前批次的下载断点也会指向同一个批尾，只执行一次。
+        if (resume_archive_flush_ &&
+            !(pending_archive_request_ && pending_archive_request_->end_of_batch &&
+              pending_archive_file_index_ == pending_archive_request_->files.size()) && !flush()) return;
+        resume_archive_flush_ = false;
         while (!stop_requested_.load(std::memory_order_relaxed)) {
             if (!pending_archive_request_) {
                 pending_archive_request_ = archive_task_queue_->Pop();
@@ -3458,15 +3630,15 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
                 continue;
             }
 
-            // 所有并发接收都已提交或取消后，才允许批尾标记入队。
-            if (pending_archive_file_index_ < batch.files.size() && !DownloadArchiveBatch(addresses))
+            if (pending_archive_file_index_ < batch.files.size() && !DownloadArchiveBatch(addresses)) {
+                // 断点保留到关机快照。永久空间错误时拒绝向已退出的消费者继续投递。
+                if (!stop_requested_.load()) archive_task_queue_->Close();
                 return;
-
-            if (batch.end_of_batch) {
-                const auto id = GenerateTaskId();
-                task_map_->Insert(WR_task::WRTask(id, WR_task::WRTaskType::ARCHIVE_FLUSH));
-                zip_task_queue_->Push(WR_task::WRTaskShort(id, WR_task::WRTaskType::ARCHIVE_FLUSH));
             }
+
+            // 新卷管理器直接接收 raw。若将批尾排入另一个线程，下一批可能先进入 ForceSeal 范围。
+            // 在此完成封卷、上报排盘和提交尾盘，光驱刻录仍由后台异步推进。
+            if (batch.end_of_batch && (stop_requested_.load() || !flush())) break;
             pending_archive_request_.reset();
             pending_archive_file_index_ = 0;
             telemetry_archive_batches_.fetch_sub(1);
@@ -3610,7 +3782,7 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
                     disc_op.SetBytes(location.image_size_bytes);
                     // 3. 校验提取内容与元数据记录的 SHA-256 一致（镜像级完整性校验）。
                     std::string extracted_sha256;
-                    if (!space_manager::Sha256FileHex(extracted_path, &extracted_sha256) ||
+                    if (!Sha256FileHex(extracted_path, &extracted_sha256) ||
                         extracted_sha256 != location.sha256_hex) {
                         (void)::unlink(extracted_path.c_str());
                         last_sidecar_failure_reason_buf_ = FormatFailureDetail(start_failure_phase::kOnCDReadComplete, "sha256_mismatch",
@@ -3665,461 +3837,534 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
 
 // #region 9. 压缩 / 打包与封盘
 
-    bool OpticalNodeManager::ReportPackedInodes(const std::string& volume_id) {
-        // 扫描 temp_dir_ 剩余 temp_<inode_id>.compressed，收集仍未打包的 inode_id。
-        std::unordered_set<uint64_t> remaining_inodes;
-        {
-            std::unique_ptr<DIR, decltype(&closedir)> dir(opendir(temp_dir_.c_str()), closedir);
-            if (dir) {
-                struct dirent* entry;
-                while ((entry = readdir(dir.get())) != nullptr) {
-                    const std::string filename(entry->d_name);
-                    // 形如 "temp_<inode_id>.compressed"。
-                    const std::string prefix = "temp_";
-                    const std::string suffix = ".compressed";
-                    if (filename.size() > prefix.size() + suffix.size() &&
-                        filename.rfind(prefix, 0) == 0 &&
-                        filename.compare(filename.size() - suffix.size(), suffix.size(), suffix) == 0) {
-                        const std::string id_str =
-                            filename.substr(prefix.size(), filename.size() - prefix.size() - suffix.size());
-                        try {
-                            size_t consumed = 0;
-                            const unsigned long long v = std::stoull(id_str, &consumed);
-                            if (consumed == id_str.size()) {
-                                remaining_inodes.insert(static_cast<uint64_t>(v));
-                            }
-                        } catch (const std::exception&) {
-                            // 非数字 inode 文件名，忽略。
-                        }
-                    }
-                }
-            }
+    volumemanager::ErrorCode OpticalNodeManager::RequestVolumeId(uint64_t& volume_id) {
+        using volumemanager::ErrorCode;
+        volume_id = volumemanager::INVALID_VOLUME_ID;
+        std::unique_lock<std::mutex> lock(volume_id_mutex_);
+        if (volume_id_status_ == ErrorCode::MANAGER_NOT_READY) return volume_id_status_;
+
+        // 上次补号失败后只在新请求到达时重试，避免 MDS 不可用时空转。
+        if (volume_id_status_ != ErrorCode::SUCCESS) {
+            volume_id_status_ = ErrorCode::SUCCESS;
+            volume_id_cv_.notify_all();
+        }
+        volume_id_cv_.wait(lock, [this] {
+            return !available_volume_ids.empty() || volume_id_status_ != ErrorCode::SUCCESS;
+        });
+        if (volume_id_status_ == ErrorCode::MANAGER_NOT_READY || available_volume_ids.empty()) {
+            return volume_id_status_;
         }
 
-        // 待打包集合中、但 temp_dir_ 已无对应 temp_*.compressed 的 inode = 本次被打包。
-        std::vector<uint64_t> packed_inodes;
-        {
-            std::lock_guard<std::mutex> lock(pending_pack_inode_ids_mutex_);
-            for (auto it = pending_pack_inode_ids_.begin(); it != pending_pack_inode_ids_.end();) {
-                if (remaining_inodes.find(*it) == remaining_inodes.end()) {
-                    packed_inodes.push_back(*it);
-                    it = pending_pack_inode_ids_.erase(it);
-                } else {
-                    ++it;
-                }
+        // 交给卷管理器后立即消费。建卷或交付失败时由卷管理器复用已绑定的卷号。
+        volume_id = available_volume_ids.front();
+        available_volume_ids.pop();
+        lock.unlock();
+        volume_id_cv_.notify_one();
+        return ErrorCode::SUCCESS;
+    }
+
+    volumemanager::ErrorCode OpticalNodeManager::OnPackFinished(const volumemanager::PackReport& report) {
+        using volumemanager::ErrorCode;
+        for (;;) {
+            const auto result = pack_handoff_.Accept(report);
+            if (result != ErrorCode::VOLUME_FULL_NO_READABLE || report.result != ErrorCode::SUCCESS)
+                return result;
+
+            // 卷管理器串行交付，在该回调返回前保留同一目录、卷号与报告。
+            // 等到实际可接管再重试，避免把临时背压作为打包失败传给 ForceSeal 和跨卷文件。
+            const auto ready = WaitForWriteSpace(report.volume_path);
+            if (ready != ErrorCode::SUCCESS) {
+                if (!stop_requested_.load())
+                    ArchiveFailure("write_bundle_blocked", "volume_id=" + std::to_string(report.volume_id) +
+                                   " code=" + volumemanager::GetErrorMessage(ready));
+                return ready;
             }
         }
+    }
 
+    void OpticalNodeManager::ProcessPackResults() {
+        PackResultProcessor processor(pack_handoff_, *space_manager_, stop_requested_);
+        PackResultProcessor::Reporter report;
         if (!archive_mds_address_.empty()) {
-            zb::rpc::ReportFilesPackedToImageRequest r; zb::rpc::SimpleArchiveReportReply out;
-            r.set_node_id(archive_node_id_); r.set_image_id("img-" + volume_id);
-            for (auto id : packed_inodes) r.add_inode_ids(id);
-            if (!CallArchiveMds(archive_mds_address_, r, &out, &zb::rpc::MdsService_Stub::ReportFilesPackedToImage)) return false;
+            report = [this](uint64_t volume_id, const std::vector<uint64_t>& inodes) {
+                return ReportPackedInodes(volume_id, inodes);
+            };
         }
-        // 同时保留镜像 → inode 控制台记录，供独立测试和排查使用。
-        std::cout << "[ReportFilesPackedToImage] image_id=" << volume_id
-                  << " count=" << packed_inodes.size()
-                  << " inode_ids=";
-        for (size_t i = 0; i < packed_inodes.size(); ++i) {
-            if (i > 0) {
-                std::cout << ',';
+        processor.Run(report, [this](ReadyVolume&& ready, const std::vector<uint64_t>& inodes) {
+            if (!inodes.empty()) {
+                std::cout << "[ReportFilesPackedToImage] image_id=" << ready.image.volume_id
+                          << " count=" << inodes.size() << " inode_ids=";
+                for (size_t i = 0; i < inodes.size(); ++i) {
+                    if (i) std::cout << ',';
+                    std::cout << inodes[i];
+                }
+                std::cout << std::endl;
             }
-            std::cout << packed_inodes[i];
+            return AccumulatePackedImage(ready);
+        });
+    }
+
+    PackReportOutcome OpticalNodeManager::ReportPackedInodes(
+            uint64_t volume_id, const std::vector<uint64_t>& inodes) {
+        zb::rpc::ReportFilesPackedToImageRequest request;
+        zb::rpc::SimpleArchiveReportReply reply;
+        request.set_node_id(archive_node_id_);
+        request.set_image_id("img-" + std::to_string(volume_id));
+        for (const auto inode : inodes) request.add_inode_ids(inode);
+        auto wait_for_report = [this](brpc::CallId id) {
+            WaitArchiveRpc(id, volume_id_mutex_, stop_requested_, pack_report_rpc_id_);
+        };
+        const bool ok = CallArchiveMds(archive_mds_address_, request, &reply,
+                                      &zb::rpc::MdsService_Stub::ReportFilesPackedToImage,
+                                      wait_for_report);
+        return {ok, reply.updated_files()};
+    }
+
+    bool OpticalNodeManager::ProcessArchiveFlush(uint64_t task_id) {
+        const auto result = FlushArchiveTail();
+        if (result == volumemanager::ErrorCode::SUCCESS) {
+            MarkTaskState(task_id, WR_task::WRTaskState::FINISH);
+        } else {
+            MarkTaskFailed(task_id, result, "archive tail flush/report failed");
+            if (!stop_requested_.load())
+                ArchiveFailure("flush_failed", "task_id=" + std::to_string(task_id) +
+                               " code=" + volumemanager::GetErrorMessage(result));
         }
-        std::cout << std::endl;
-        return true;
+        return result == volumemanager::ErrorCode::SUCCESS;
     }
 
     volumemanager::ErrorCode OpticalNodeManager::FlushArchiveTail() {
-        if (!volume_manager_->pending_files_.empty()) {
-            EnsureAvailableVolumeIds();
-            if (available_volume_ids.empty()) return volumemanager::ErrorCode::IO_ERROR;
-            const auto id = available_volume_ids.front();
-            std::string path;
-            auto ret = volume_manager_->PackVolume(path, id);
-            if (ret != volumemanager::ErrorCode::SUCCESS) return ret;
-            available_volume_ids.pop();
-            if (!ReportPackedInodes(std::to_string(id))) return volumemanager::ErrorCode::IO_ERROR;
-            if (!space_manager_) return volumemanager::ErrorCode::IO_ERROR;
-            uint64_t parsed = 0; std::string basename;
-            ret = space_manager_->ParseVolumeFile(path, parsed, basename);
-            if (ret != volumemanager::ErrorCode::SUCCESS) return ret;
-            ret = space_manager_->MoveFrom(path, space_manager::ImageCategory::WRITE);
-            if (ret != volumemanager::ErrorCode::SUCCESS) return ret;
-            ret = AccumulatePackedImage(image_dir_ + basename, id);
-            if (ret != volumemanager::ErrorCode::SUCCESS) return ret;
-        }
-        return SealPendingDiscAndSubmitBurn();
-    }
-
-    volumemanager::ErrorCode OpticalNodeManager::AccumulatePackedImage(
-            const std::string& image_path,
-            uint64_t volume_id) {
-        // 1. 采集镜像实大小与 SHA-256，构造元数据记录。
-        struct stat st {};
-        if (image_path.empty() || ::stat(image_path.c_str(), &st) != 0 || st.st_size <= 0) {
+        // 批尾先落盘。即便没有关机快照，重启后也会把已交接的尾卷封盘。
+        const auto marker = meta_dir_ + "archive_flush";
+        if (!WriteDiscFile(marker, kArchiveFlushMarker) || !SyncDiscDirectory(meta_dir_))
             return volumemanager::ErrorCode::IO_ERROR;
-        }
-        DiscImageEntry entry;
-        entry.volume_id = volume_id;
-        entry.image_size_bytes = static_cast<uint64_t>(st.st_size);
-        if (!space_manager::Sha256FileHex(image_path, &entry.sha256_hex)) {
-            return volumemanager::ErrorCode::IO_ERROR;
-        }
-
-        // 2. 容量判定：加入本条后会超出光盘容量时，先把当前集合封印为一张光盘。
-        //    空盘无论如何都要容纳第一条（单条镜像自身超容量时独占一张光盘）。
-        bool need_seal = false;
-        {
-            std::lock_guard<std::mutex> lock(pending_disc_mutex_);
-            std::vector<DiscImageEntry> candidate = pending_disc_entries_;
-            candidate.push_back(entry);
-            const uint64_t bytes_if_added =
-                FillDiscLayout(candidate, standard_images_per_disc_, disc_block_size_bytes_);
-            need_seal = !pending_disc_entries_.empty() && bytes_if_added > disc_capacity_bytes_;
-        }
-        if (need_seal) {
-            const volumemanager::ErrorCode seal_ret = SealPendingDiscAndSubmitBurn();
-            if (seal_ret != volumemanager::ErrorCode::SUCCESS) {
-                return seal_ret;
-            }
-        }
-
-        // 3. 追加进待打包集合，按光盘布局回填偏移后原子落盘。
-        {
-            std::lock_guard<std::mutex> lock(pending_disc_mutex_);
-            pending_disc_entries_.push_back(entry);
-            FillDiscLayout(pending_disc_entries_, standard_images_per_disc_, disc_block_size_bytes_);
-        }
-        return PersistPendingDiscMeta();
-    }
-
-    volumemanager::ErrorCode OpticalNodeManager::PersistPendingDiscMeta() {
-        std::vector<uint8_t> buffer;
-        {
-            std::lock_guard<std::mutex> lock(pending_disc_mutex_);
-            DiscMetaHeader header;
-            header.entry_count = static_cast<uint32_t>(pending_disc_entries_.size());
-            header.Serialize(buffer);
-            for (const DiscImageEntry& entry : pending_disc_entries_) {
-                std::vector<uint8_t> record;
-                entry.Serialize(record);
-                buffer.insert(buffer.end(), record.begin(), record.end());
-            }
-        }
-
-        const std::string final_path = meta_dir_ + "pending_disc_meta";
-        const std::string tmp_path = final_path + ".tmp";
-
-        const int fd = ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
-        if (fd < 0) {
-            return volumemanager::ErrorCode::IO_ERROR;
-        }
-        // 顺序写入元数据区内容。
-        if (!WriteAll(fd, reinterpret_cast<const char*>(buffer.data()), buffer.size())) {
-            ::close(fd);
-            ::unlink(tmp_path.c_str());
-            return volumemanager::ErrorCode::IO_ERROR;
-        }
-        // 先落盘再 rename：避免中断后留下半截元数据。
-        if (::fsync(fd) != 0) {
-            ::close(fd);
-            ::unlink(tmp_path.c_str());
-            return volumemanager::ErrorCode::IO_ERROR;
-        }
-        if (::close(fd) != 0) {
-            ::unlink(tmp_path.c_str());
-            return volumemanager::ErrorCode::IO_ERROR;
-        }
-        if (::rename(tmp_path.c_str(), final_path.c_str()) != 0) {
-            ::unlink(tmp_path.c_str());
-            return volumemanager::ErrorCode::IO_ERROR;
-        }
+        const auto ret = volume_manager_->ForceSeal();
+        if (ret != volumemanager::ErrorCode::SUCCESS) return ret;
+        const auto processed = pack_handoff_.WaitProcessed();
+        if (processed != volumemanager::ErrorCode::SUCCESS) return processed;
+        const auto sealed = SealPendingDiscAndSubmitBurn();
+        if (sealed != volumemanager::ErrorCode::SUCCESS) return sealed;
+        if (::unlink(marker.c_str()) || !SyncDiscDirectory(meta_dir_)) return volumemanager::ErrorCode::IO_ERROR;
         return volumemanager::ErrorCode::SUCCESS;
+    }
+
+    volumemanager::ErrorCode OpticalNodeManager::AccumulatePackedImage(const ReadyVolume& ready) {
+        using volumemanager::ErrorCode;
+        const auto& image = ready.image;
+        if (!image.volume_id || !image.image_size_bytes) return ErrorCode::INVALID_VOLUME_FORMAT;
+        std::lock_guard<std::mutex> lock(pending_disc_mutex_);
+        if (const auto it = sealed_volume_sizes_.find(image.volume_id); it != sealed_volume_sizes_.end())
+            return it->second == image.image_size_bytes ? ErrorCode::SUCCESS : ErrorCode::INVALID_VOLUME_FORMAT;
+        const auto it = pending_disc_index_.find(image.volume_id);
+        if (it != pending_disc_index_.end()) {
+            const auto& entry = pending_disc_entries_[it->second];
+            if (entry.image_size_bytes != image.image_size_bytes || entry.metadata_crc != image.metadata_crc ||
+                entry.plan_crc != image.plan_crc) return ErrorCode::INVALID_VOLUME_FORMAT;
+            return CheckPendingDiscLocked();
+        }
+
+        // 单卷装不下空盘时保留当前盘。换盘前先检查这一点，避免异常卷触发封盘。
+        const auto aligned = AlignedVolumeBytes(image.image_size_bytes, disc_block_size_bytes_);
+        if (!aligned || aligned > DiscDataCapacity(1)) return ErrorCode::VOLUME_FULL;
+        if (!CanAppendToDiscLocked(aligned)) {
+            const auto ret = SealPendingDiscLocked();
+            if (ret != ErrorCode::SUCCESS) return ret;
+        }
+
+        // .state 和 .result 已持久化。只追加内存条目，不改写先前卷的偏移或元数据。
+        pending_disc_entries_.push_back({image.volume_id, image.image_size_bytes, image.metadata_crc, image.plan_crc});
+        try {
+            pending_disc_index_.emplace(image.volume_id, pending_disc_entries_.size() - 1);
+        } catch (...) {
+            pending_disc_entries_.pop_back();
+            throw;
+        }
+        pending_disc_data_bytes_ += aligned;
+        return CheckPendingDiscLocked();
+    }
+
+    void OpticalNodeManager::ClearPendingDiscLocked() {
+        pending_disc_entries_.clear();
+        pending_disc_index_.clear();
+        pending_disc_data_bytes_ = 0;
+    }
+
+    volumemanager::ErrorCode OpticalNodeManager::CheckPendingDiscLocked() {
+        using volumemanager::ErrorCode;
+        // 增加一条记录可能使盘元数据区扩展一个块，最小卷也要考虑这部分增量。
+        const auto min_volume = AlignedVolumeBytes(volumemanager::VOLUME_METADATA_SIZE +
+            volumemanager::FILE_METADATA_BASE_SIZE, disc_block_size_bytes_);
+        if (!CanAppendToDiscLocked(min_volume)) return SealPendingDiscLocked();
+        // 构造下一卷之前，先消化已经交接、等待上报排盘的卷。
+        if (pack_handoff_.PendingCount() != 0) return ErrorCode::SUCCESS;
+        return SealUnderPressureLocked();
     }
 
     volumemanager::ErrorCode OpticalNodeManager::SealPendingDiscAndSubmitBurn() {
-        // 1. 快照待打包集合；空集合无需封印。
-        std::vector<DiscImageEntry> entries;
-        {
-            std::lock_guard<std::mutex> lock(pending_disc_mutex_);
-            if (pending_disc_entries_.empty()) {
-                return volumemanager::ErrorCode::SUCCESS;
-            }
-            entries = pending_disc_entries_;
-        }
+        std::lock_guard<std::mutex> lock(pending_disc_mutex_);
+        return SealPendingDiscLocked();
+    }
 
-        // 2. 定稿布局：回填每条记录的 aligned_size_bytes / offset_in_disc，
-        //    返回值即整张光盘（含超级块与元数据区）应占的字节数。
-        const uint64_t disc_total_bytes =
-            FillDiscLayout(entries, standard_images_per_disc_, disc_block_size_bytes_);
-
-        // 3. 分配光盘全局 ID：与 volume_id 同一套「补齐 → 窥视 → 消费时 pop」语义。
-        //    先补齐 available_disk_ids，取队首为本次 disc_id；池空时回退直接生成——
-        //    disc_id 会拼进 disc_<id>_meta / disc_<id>.vdisc 文件名，不能用 0 兜底。
-        EnsureAvailableDiskIds();
-        const bool disc_id_from_pool = !available_disk_ids.empty();
-        uint64_t disc_id = 0;
-        if (disc_id_from_pool) {
-            disc_id = available_disk_ids.front();
+    volumemanager::ErrorCode OpticalNodeManager::SealUnderPressureLocked(const std::string& blocked) {
+        using volumemanager::ErrorCode;
+        if (pending_disc_entries_.empty() || task_map_->HasActiveDiscBurn()) return ErrorCode::SUCCESS;
+        // 刻录可能已经完成，释放尚未结束。所有封盘卷都释放后才允许压力封盘。
+        for (const auto& item : sealed_volume_sizes_)
+            if (space_manager_->HasWriteBundle(item.first)) return ErrorCode::SUCCESS;
+        if (blocked.empty()) {
+            // READ 全部可换出。下载水位只用于节流，不代表 image/ 已耗尽。
+            if (space_manager_->GetWriteBytes() < space_manager_->capacity_bytes()) return ErrorCode::SUCCESS;
         } else {
-            if (!archive_mds_address_.empty()) return volumemanager::ErrorCode::IO_ERROR;
-            disc_id = GenerateDiskId();
-            last_sidecar_failure_reason_buf_ = FormatFailureDetail(
-                start_failure_phase::kSealPendingDiscAndSubmitBurn, "available_disk_ids_empty",
-                "fallback_disc_id=" + std::to_string(disc_id));
+            // 计入硬链接去重后的实际增量，排除仅因 READ 占用造成的空间不足。
+            const auto ret = space_manager_->CheckWriteBundleCapacity(blocked);
+            if (ret != ErrorCode::VOLUME_FULL_NO_READABLE) return ret;
         }
-        if (!disc_id) return volumemanager::ErrorCode::IO_ERROR;
-        const std::string disk_id = std::to_string(disc_id);
+        return SealPendingDiscLocked();
+    }
 
-        // 4. 元数据定稿：pending_disc_meta 改名为 disc_<disk_id>_meta，避免影响后续打包
-        //    （新盘继续从空的 pending_disc_meta 积攒）。
-        const std::string pending_meta_path = meta_dir_ + "pending_disc_meta";
-        const std::string disc_meta_path = meta_dir_ + "disc_" + disk_id + "_meta";
-        if (::rename(pending_meta_path.c_str(), disc_meta_path.c_str()) != 0) {
-            // 定稿失败：该 id 未被任何文件名引用，池内保留（窥视即不消费）。
-            return volumemanager::ErrorCode::IO_ERROR;
+    volumemanager::ErrorCode OpticalNodeManager::SealPendingDiscLocked() {
+        using volumemanager::ErrorCode;
+        if (pending_disc_entries_.empty()) return ErrorCode::SUCCESS;
+        if (stop_requested_.load()) return ErrorCode::MANAGER_NOT_READY;
+        // 直到封盘才确定数据区起点。只遍历一次有序集合，失败时保留原集合供重试。
+        const auto capacity = DiscDataCapacity(pending_disc_entries_.size());
+        if (pending_disc_data_bytes_ > capacity) return ErrorCode::VOLUME_FULL;
+        const auto start = disc_capacity_bytes_ - capacity;
+        uint64_t total = start;
+        std::vector<DiscImageEntry> entries;
+        entries.reserve(pending_disc_entries_.size());
+        for (const auto& pending : pending_disc_entries_) {
+            const auto aligned = AlignedVolumeBytes(pending.image_size_bytes, disc_block_size_bytes_);
+            if (!aligned || aligned > disc_capacity_bytes_ - total) return ErrorCode::VOLUME_FULL;
+            entries.push_back({pending.volume_id, pending.image_size_bytes, aligned, total, {},
+                               pending.metadata_crc, pending.plan_crc});
+            total += aligned;
         }
-        // 定稿成功即已消费该 id：它已写进 disc_<id>_meta 文件名，不可再复用。
-        if (disc_id_from_pool) {
-            available_disk_ids.pop();
-        }
+        if (total - start != pending_disc_data_bytes_) return ErrorCode::INVALID_VOLUME_FORMAT;
+        const auto metadata = SerializeDiscMeta(entries);
 
-        // 5. 构造光盘级刻录任务并入队；盘内全部 volume_id 与预期盘大小一并携带，
-        //    供刻录完成后逐个写入 vdisc 并释放写镜像。
-        //    vdisc 本步不生成：镜像数据在 OnCDBurnComplete 中边写边释放。
-        const std::string vdisc_path = disc_sim_dir_ + "disc_" + disk_id + ".vdisc";
-        std::vector<std::string> volume_ids;
-        volume_ids.reserve(entries.size());
-        for (const DiscImageEntry& entry : entries) {
-            volume_ids.push_back(std::to_string(entry.volume_id));
-        }
-        const uint64_t disc_burn_task_id = GenerateTaskId();
-        WR_task::WRTask disc_burn_task(disc_burn_task_id, WR_task::WRTaskType::DISC_BURN);
-        disc_burn_task.SetDiscBurnTask(disk_id, vdisc_path, volume_ids, disc_total_bytes);
-        task_map_->Insert(std::move(disc_burn_task));
-        cd_burn_task_queue_->Push(
-            WR_task::WRTaskShort(disc_burn_task_id, WR_task::WRTaskType::DISC_BURN));
+        EnsureAvailableDiskIds();
+        if (available_disk_ids.empty() || !available_disk_ids.front()) return ErrorCode::IO_ERROR;
+        const uint64_t id = available_disk_ids.front();
+        const auto stem = meta_dir_ + "disc_" + std::to_string(id);
+        const auto header_path = stem + "_header";
+        const auto meta_path = stem + "_meta";
 
-        // 6. 清空待打包集合：本盘已封印，后续镜像从新盘从零积攒。
-        {
-            std::lock_guard<std::mutex> lock(pending_disc_mutex_);
-            pending_disc_entries_.clear();
-        }
-        return volumemanager::ErrorCode::SUCCESS;
+        DiscSuperblock header;
+        header.disc_id = id;
+        header.capacity_bytes = disc_capacity_bytes_;
+        header.created_at_ms = WR_task::NowMs();
+        header.block_size_bytes = static_cast<uint32_t>(disc_block_size_bytes_);
+        header.image_count = entries.size();
+        header.metadata_offset = AlignUp(DISC_SUPERBLOCK_SIZE, disc_block_size_bytes_);
+        header.data_offset = entries.front().offset_in_disc;
+        header.metadata_size = header.data_offset - header.metadata_offset;
+        header.metadata_crc = ::crc32_z(0, metadata.data(), metadata.size());
+        header.path_prefix = image_dir_;
+        std::vector<uint8_t> bytes;
+        header.Serialize(bytes);
+
+        // 先持久化盘头，再以 disc_<id>_meta 的排他发布作为封盘提交点。
+        // 只有盘头没有 _meta 时属于未提交状态，允许同号重试安全地重建盘头。
+        struct stat st {};
+        const auto sim_path = disc_sim_dir_ + "disc_" + std::to_string(id) + ".vdisc";
+        if (::lstat(sim_path.c_str(), &st) == 0 || errno != ENOENT ||
+            ::lstat(meta_path.c_str(), &st) == 0 || errno != ENOENT ||
+            ::lstat((stem + "_burned").c_str(), &st) == 0 || errno != ENOENT ||
+            !WriteDiscFile(header_path, bytes) || !SyncDiscDirectory(meta_dir_) ||
+            !WriteDiscFile(meta_path, metadata, RENAME_NOREPLACE))
+            return ErrorCode::IO_ERROR;
+        available_disk_ids.pop();
+        ClearPendingDiscLocked();
+        for (const auto& entry : entries)
+            sealed_volume_sizes_[entry.volume_id] = entry.image_size_bytes;
+        if (!SyncDiscDirectory(meta_dir_)) return ErrorCode::IO_ERROR;
+        const auto task_id = CreateDiscBurnTask(id, entries, total);
+        cd_burn_task_queue_->Push(WR_task::WRTaskShort(task_id, WR_task::WRTaskType::DISC_BURN));
+        return ErrorCode::SUCCESS;
+    }
+
+    uint64_t OpticalNodeManager::CreateDiscBurnTask(uint64_t disc_id,
+                                                      const std::vector<DiscImageEntry>& entries, uint64_t bytes) {
+        const auto id = std::to_string(disc_id);
+        std::vector<std::string> ids;
+        ids.reserve(entries.size());
+        for (const auto& entry : entries) ids.push_back(std::to_string(entry.volume_id));
+        const auto task_id = GenerateTaskId();
+        WR_task::WRTask task(task_id, WR_task::WRTaskType::DISC_BURN);
+        task.SetDiscBurnTask(id, disc_sim_dir_ + "disc_" + id + ".vdisc", ids, bytes);
+        task_map_->Insert(std::move(task));
+        return task_id;
     }
 // #endregion
 
 // #region 10. 刻录与物化
 
-    bool OpticalNodeManager::SubmitCDBurnTaskToCDManager(const WR_task::WRTask& task) {
-        if (cd_manager_ == nullptr) {
-            return false;
-        }
-
-        // 读取真实文件大小供 cd_manager 计算刻录时长；失败时回退到 config 默认值。
-        uint64_t image_size_bytes = 0;
-        struct stat st {};
-        if (!task.file_path.empty() &&
-            ::stat(task.file_path.c_str(), &st) == 0 && st.st_size > 0) {
-            image_size_bytes = static_cast<uint64_t>(st.st_size);
-        } else if (task.expected_image_size_bytes != 0) {
-            // DISC_BURN 提交时 vdisc 尚未生成（镜像在刻录完成后才逐个写入）：
-            // 用封印时算出的预期盘大小，避免 cd_manager 回退到 config 默认值
-            // （10GB 默认值会把刻录耗时放大数百倍）。
-            image_size_bytes = task.expected_image_size_bytes;
-        }
-
-        cd_manager_sim::BurnRequest request{
-            task.task_id,
-            task.disk_id,
-            task.volume_id,
-            task.file_path,
-            image_size_bytes
+    // 一次请求从盘头开始顺序输出。sink 成功返回前不会读下一块，也不持有排盘锁或空间锁。
+    static bool StreamSealedDisc(SealedDisc& disc, const space_manager::SpaceManager& space,
+                                 const std::atomic<bool>& stopping, const cd_manager_sim::BurnSink& sink) {
+        using volumemanager::ErrorCode;
+        uint64_t pos = 0;
+        auto write = [&](const uint8_t* bytes, size_t count) {
+            if (count > disc.size - pos) return false;
+            while (count) {
+                const size_t chunk = std::min<size_t>(count, 1 << 20);
+                if (stopping.load(std::memory_order_relaxed) || !sink(bytes, chunk)) return false;
+                pos += chunk;
+                bytes += chunk;
+                count -= chunk;
+            }
+            return true;
         };
+        auto pad_to = [&](uint64_t offset) {
+            static constexpr uint8_t zeros[16384] = {};
+            if (offset > disc.size || offset < pos) return false;
+            while (pos < offset) {
+                if (!write(zeros, std::min<uint64_t>(offset - pos, sizeof(zeros)))) return false;
+            }
+            return true;
+        };
+        if (!write(disc.header_bytes.data(), disc.header_bytes.size()) ||
+            !pad_to(disc.header.metadata_offset) ||
+            !write(disc.meta_bytes.data(), disc.meta_bytes.size()) || !pad_to(disc.header.data_offset))
+            return false;
 
-        return cd_manager_->SubmitBurnTask(request);
+        for (auto& entry : disc.entries) {
+            if (pos != entry.offset_in_disc || stopping.load(std::memory_order_relaxed)) return false;
+            std::string path;
+            if (space.GetWriteBundlePath(entry.volume_id, path) != ErrorCode::SUCCESS) return false;
+            const volumemanager::VolumeBundleInfo expected{
+                entry.image_size_bytes, entry.metadata_crc, entry.plan_crc};
+            Sha256 sha;
+            if (!sha.IsValid()) return false;
+            const auto ret = volumemanager::StreamVolumeBundle(path, entry.volume_id,
+                [&](const uint8_t* bytes, size_t len) {
+                    if (len > entry.image_size_bytes - (pos - entry.offset_in_disc))
+                        return ErrorCode::INVALID_VOLUME_FORMAT;
+                    sha.Update(bytes, len);
+                    return sha.IsValid() && write(bytes, len) ? ErrorCode::SUCCESS : ErrorCode::IO_ERROR;
+                }, &expected);
+            if (ret != ErrorCode::SUCCESS || pos - entry.offset_in_disc != entry.image_size_bytes)
+                return false;
+
+            // 只覆盖逻辑卷数据（volume.meta + manifest 指定的区间），摘要与填充本身不参与。
+            entry.sha256_hex = sha.FinalHex();
+            const auto& hex = entry.sha256_hex;
+            if (hex.size() != DISC_VOLUME_TRAILER_BYTES ||
+                !write(reinterpret_cast<const uint8_t*>(hex.data()), hex.size()) ||
+                !pad_to(entry.offset_in_disc + entry.aligned_size_bytes)) return false;
+        }
+        return pos == disc.size;
+    }
+
+    cd_manager_sim::BurnRequest OpticalNodeManager::MakeBurnRequest(const WR_task::WRTask& task) {
+        uint64_t id = 0;
+        if (task.type != WR_task::WRTaskType::DISC_BURN || !task.expected_image_size_bytes ||
+            !ParseUint64Decimal(task.disk_id, id) || !id || task.volume_ids.empty()) return {};
+        cd_manager_sim::BurnRequest request{task.task_id, task.disk_id, task.volume_id,
+                                            task.file_path, task.expected_image_size_bytes, {}};
+        request.stream = [this, id, task_id = task.task_id, size = task.expected_image_size_bytes, ids = task.volume_ids]
+                         (const cd_manager_sim::BurnSink& sink) {
+            try {
+                {
+                    // 重试从盘头开始，不能让上次拉流的摘要替代本次完整输出。
+                    std::lock_guard<std::mutex> lock(burn_result_mutex_);
+                    streamed_discs_.erase(task_id);
+                }
+                if (!sink || stop_requested_.load() || !space_manager_) return false;
+                SealedDisc disc;
+                if (!ReadSealedDisc(meta_dir_, id, disc) || size != disc.size || ids.size() != disc.entries.size())
+                    return false;
+                for (size_t i = 0; i < ids.size(); ++i) {
+                    if (ids[i] != std::to_string(disc.entries[i].volume_id)) return false;
+                }
+                if (!StreamSealedDisc(disc, *space_manager_, stop_requested_, sink)) return false;
+                // 保留卷尾摘要到光盘库回调，不回读临时帧或仿真盘文件。
+                std::lock_guard<std::mutex> lock(burn_result_mutex_);
+                streamed_discs_[task_id] = BurnResult{task_id, id, std::move(disc.entries)};
+                return true;
+            } catch (...) {
+                // 接收端异常与短写一样中止本次输出，重试从盘头开始。
+                return false;
+            }
+        };
+        return request;
+    }
+
+    bool OpticalNodeManager::SubmitCDBurnTaskToCDManager(const WR_task::WRTask& task) {
+        if (!cd_manager_) return false;
+        auto request = MakeBurnRequest(task);
+        return request.stream && cd_manager_->SubmitBurnTask(request);
     }
 
     void OpticalNodeManager::OnCDBurnComplete(const cd_manager_sim::BurnCompleteEvent& event) {
-        // cd_manager_sim 当前未提供 success 字段，默认视为成功。
-        if (!MarkTaskState(event.task_id, WR_task::WRTaskState::FINISH)) {
-            auto existing = task_map_->Get(event.task_id);
-            if (!existing.has_value()) {
-                last_failure_reason_buf_ = FormatFailureDetail(start_failure_phase::kOnCDBurnComplete, "unknown_task_id",
-                    "task_id=" + std::to_string(event.task_id));
+        BurnResult result;
+        {
+            std::lock_guard<std::mutex> lock(burn_result_mutex_);
+            const auto task = task_map_->Get(event.task_id);
+            if (!task || task->state != WR_task::WRTaskState::CD_BURNING ||
+                task->type != WR_task::WRTaskType::DISC_BURN || task->disk_id != event.disk_id ||
+                task->volume_id != event.volume_id || task->file_path != event.image_path) return;
+            if (!event.stream_written) {
+                streamed_discs_.erase(event.task_id);
+                // 停机中断保留原任务，真实写入失败保留封盘文件和源卷，供重试。
+                if (!stop_requested_.load())
+                    MarkTaskFailed(event.task_id, volumemanager::ErrorCode::BURN_FAILED,
+                                   "burn stream not confirmed disk_id=" + event.disk_id);
+                return;
             }
-            return;
+            const auto it = streamed_discs_.find(event.task_id);
+            if (it == streamed_discs_.end() || std::to_string(it->second.disc_id) != event.disk_id ||
+                !MatchesBurnTask(*task, it->second.entries)) return;
+            if (!MarkTaskState(event.task_id, WR_task::WRTaskState::BURN_FINALIZING)) return;
+            result = std::move(it->second);
+            streamed_discs_.erase(it);
         }
 
-        // 烧录完成 → 按该盘元数据逐个释放写镜像，并把元数据追加到 node_discs_meta。
-        // 以下均为副作用，失败走 sidecar，不影响 DISC_BURN 的 FINISH 主语义。
-        const auto burned_task = task_map_->Get(event.task_id);
-        if (!burned_task.has_value()) {
-            last_sidecar_failure_reason_buf_ = FormatFailureDetail(start_failure_phase::kOnCDBurnComplete, "unknown_task_id",
-                "task_id=" + std::to_string(event.task_id));
-            return;
-        }
-        if (burned_task->type != WR_task::WRTaskType::DISC_BURN) {
-            last_sidecar_failure_reason_buf_ = FormatFailureDetail(start_failure_phase::kOnCDBurnComplete, "invalid_type",
-                "task_id=" + std::to_string(event.task_id) +
-                " type=" + WR_task::WRTaskTypeToString(burned_task->type));
-            return;
-        }
-        if (space_manager_ == nullptr) {
-            last_sidecar_failure_reason_buf_ = FormatFailureDetail(start_failure_phase::kOnCDBurnComplete, "space_manager_null",
-                "task_id=" + std::to_string(event.task_id));
-            return;
-        }
+        // 成功回调先落盘。索引、MDS RPC 和目录清理由后台处理，避免阻塞其他光驱事件。
+        result.persisted = SaveBurnResult(result);
+        QueueBurnResult(std::move(result));
+    }
 
-        // 1. 回读该盘元数据，拿到镜像清单及其在光盘文件中的偏移 / 大小 / SHA-256。
-        //    元数据文件是封印时的定稿产物，作为释放与索引的唯一依据；
-        //    本步（刻录 + 索引）全部成功后它才会被删除，见第 4 步。
-        const std::string disc_meta_path = meta_dir_ + "disc_" + burned_task->disk_id + "_meta";
-        std::vector<DiscImageEntry> entries;
-        if (!ReadDiscMetaFile(disc_meta_path, entries)) {
-            last_sidecar_failure_reason_buf_ = FormatFailureDetail(start_failure_phase::kOnCDBurnComplete, "ReadDiscMetaFile_failed",
-                "disk_id=" + burned_task->disk_id +
-                " path=" + disc_meta_path +
-                " task_id=" + std::to_string(event.task_id));
-            return;
-        }
+    // 复用整盘索引编码，后接回执版本、上报模式、节点、是否已确认和全记录 CRC。
+    // 回执独立于封盘文件，清理在任意一次 unlink 后中断也可继续。
+    static constexpr uint32_t kBurnReceiptV1 = 0x5a424301u;
+    bool OpticalNodeManager::SaveBurnResult(const BurnResult& result) const {
+        auto bytes = SerializeDiscIndex(result.disc_id, result.entries);
+        AppendU32(bytes, kBurnReceiptV1);
+        AppendU8(bytes, !archive_mds_address_.empty());
+        AppendString(bytes, archive_node_id_);
+        AppendU8(bytes, result.reported);
+        AppendU32(bytes, ::crc32_z(0, bytes.data(), bytes.size()));
+        return WriteDiscFile(meta_dir_ + "disc_" + std::to_string(result.disc_id) + "_burned", bytes) &&
+               SyncDiscDirectory(meta_dir_);
+    }
 
-        // 2. 拼接光盘文件：超级块 + 元数据区 + 逐个写入卷镜像，每写入一个即释放其
-        //    image_dir_ 内副本（写一个释放一个）。此时镜像数据才真正落到 vdisc。
-        const std::string vdisc_path = disc_sim_dir_ + "disc_" + burned_task->disk_id + ".vdisc";
-        uint64_t disc_id_num = 0;
-        (void)ParseUint64Decimal(burned_task->disk_id, disc_id_num);
-        if (!WriteVdiscAndReleaseImages(vdisc_path, entries, disc_id_num)) {
-            last_sidecar_failure_reason_buf_ = FormatFailureDetail(start_failure_phase::kOnCDBurnComplete, "WriteVdiscAndReleaseImages_failed",
-                "disk_id=" + burned_task->disk_id +
-                " path=" + vdisc_path +
-                " task_id=" + std::to_string(event.task_id));
-            return;
-        }
+    bool OpticalNodeManager::LoadBurnResult(uint64_t id, BurnResult& result) const {
+        result = {};
+        result.disc_id = id;
+        const auto path = meta_dir_ + "disc_" + std::to_string(id) + "_burned";
+        struct stat st {};
+        if (::lstat(path.c_str(), &st)) return errno == ENOENT;
+        if (!S_ISREG(st.st_mode) || st.st_size < DISC_INDEX_HEADER_SIZE) return false;
+        std::ifstream input(path, std::ios::binary);
+        std::vector<uint8_t> bytes(static_cast<size_t>(st.st_size));
+        DiscIndexHeader header;
+        if (!input.read(reinterpret_cast<char*>(bytes.data()), bytes.size()) ||
+            !DiscIndexHeader::Parse(bytes.data(), bytes.size(), header) ||
+            header.format_version != DISC_FORMAT_VERSION || !id || header.disc_id != id ||
+            !header.entry_count) return false;
+        const size_t end = DISC_INDEX_HEADER_SIZE + static_cast<size_t>(header.entry_count) * DISC_IMAGE_RECORD_SIZE;
+        if (end >= bytes.size()) return false;
+        RuntimeStateReader reader(bytes.data() + end, bytes.size() - end);
+        uint32_t version, crc;
+        uint8_t remote, reported;
+        std::string node;
+        if (!reader.ReadU32(&version) || version != kBurnReceiptV1 ||
+            !reader.ReadU8(&remote) || remote != !archive_mds_address_.empty() ||
+            !reader.ReadString(&node) || node != archive_node_id_ ||
+            !reader.ReadU8(&reported) || reported > 1 || !reader.ReadU32(&crc) ||
+            reader.remaining() || crc != ::crc32_z(0, bytes.data(), bytes.size() - sizeof(crc))) return false;
 
-        // 3. 元数据追加进 node_discs_meta，并同步内存索引供读回时定位。
-        //    先落盘再更新索引，保证索引不会指向文件中不存在的光盘。
-        //    幂等：崩溃后重跑 / 回调被重放时不会重复追加同一张盘。
-        if (!IndexBurnedDisc(disc_id_num, burned_task->disk_id, entries)) {
-            return;
+        for (size_t pos = DISC_INDEX_HEADER_SIZE; pos < end; pos += DISC_IMAGE_RECORD_SIZE) {
+            DiscImageEntry entry;
+            if (!DiscImageEntry::Parse(bytes.data() + pos, DISC_IMAGE_RECORD_SIZE, entry) ||
+                !entry.volume_id || !entry.image_size_bytes || entry.image_size_bytes > entry.aligned_size_bytes ||
+                entry.offset_in_disc > UINT64_MAX - entry.aligned_size_bytes ||
+                (!entry.sha256_hex.empty() && (entry.sha256_hex.size() != DISC_SHA256_HEX_LENGTH ||
+                 entry.sha256_hex.find_first_not_of("0123456789abcdef") != std::string::npos))) return false;
+            result.entries.push_back(std::move(entry));
         }
+        result.reported = reported;
+        result.persisted = true;
+        return true;
+    }
 
-        // 4. 该盘已完成（vdisc 物化 + 索引登记），删除封印定稿元数据。
-        //    删除后 meta/disc_<id>_meta 的存在性恰好等价于「已封印但尚未完成刻录 + 索引」，
-        //    既避免按盘数无限累积，也让残留一眼可见（ReconcileAndReplay 按此扫描）。
-        //    删除失败只记 sidecar：该盘已可用，残留只影响目录观感，
-        //    下次启动 ReconcileAndReplay 的幂等分支会再试一次。
-        if (::unlink(disc_meta_path.c_str()) != 0 && errno != ENOENT) {
-            last_sidecar_failure_reason_buf_ = FormatFailureDetail(
-                start_failure_phase::kOnCDBurnComplete, "disc_meta_unlink_failed",
-                "disk_id=" + burned_task->disk_id +
-                " path=" + disc_meta_path +
-                " errno=" + std::to_string(errno));
+    void OpticalNodeManager::QueueBurnResult(BurnResult result, unsigned delay_seconds) {
+        {
+            std::lock_guard<std::mutex> lock(burn_result_mutex_);
+            burn_results_.emplace(std::chrono::steady_clock::now() + std::chrono::seconds(delay_seconds),
+                                  std::move(result));
         }
+        burn_result_cv_.notify_one();
+    }
 
-        // 5. 第二次上报（镜像 → 光盘）：本盘包含的全部镜像上报给 MDS。
-        if (!ReportImagesBurnedToDisc(burned_task->disk_id, entries)) {
-            last_sidecar_failure_reason_buf_ = "MDS burned-disc report failed: " + burned_task->disk_id;
-            std::cerr << last_sidecar_failure_reason_buf_ << std::endl;
+    void OpticalNodeManager::BurnResultProcessor() {
+        const BurnReporter report = [this](const auto& id, const auto& entries) {
+            return ReportImagesBurnedToDisc(id, entries);
+        };
+        std::unique_lock<std::mutex> lock(burn_result_mutex_);
+        while (!stop_requested_.load()) {
+            if (burn_results_.empty()) {
+                burn_result_cv_.wait(lock);
+                continue;
+            }
+            const auto due = burn_results_.begin()->first;
+            if (due > std::chrono::steady_clock::now()) {
+                burn_result_cv_.wait_until(lock, due);
+                continue;
+            }
+            auto result = std::move(burn_results_.begin()->second);
+            burn_results_.erase(burn_results_.begin());
+            lock.unlock();
+            if (!FinalizeBurn(result, report)) QueueBurnResult(std::move(result), 5);
+            lock.lock();
         }
     }
 
-    bool OpticalNodeManager::WriteVdiscAndReleaseImages(const std::string& vdisc_path,
-                                                        const std::vector<DiscImageEntry>& entries,
-                                                        uint64_t disc_id) {
-        // 元数据区编码：与 meta/disc_<disk_id>_meta 使用同一格式（头部 + 定长记录）。
-        std::vector<uint8_t> meta_area;
-        DiscMetaHeader meta_header;
-        meta_header.entry_count = static_cast<uint32_t>(entries.size());
-        meta_header.Serialize(meta_area);
-        for (const DiscImageEntry& entry : entries) {
-            std::vector<uint8_t> record;
-            entry.Serialize(record);
-            meta_area.insert(meta_area.end(), record.begin(), record.end());
-        }
+    static bool RemoveDiscFile(const std::string& path) {
+        return ::unlink(path.c_str()) == 0 || errno == ENOENT;
+    }
 
-        // 超级块：记录三个区域的布局、容量与镜像公共路径前缀。
-        DiscSuperblock superblock;
-        superblock.disc_id = disc_id;
-        superblock.capacity_bytes = disc_capacity_bytes_;
-        superblock.created_at_ms = WR_task::NowMs();
-        superblock.block_size_bytes = static_cast<uint32_t>(disc_block_size_bytes_);
-        superblock.image_count = static_cast<uint64_t>(entries.size());
-        superblock.metadata_offset = AlignUp(DISC_SUPERBLOCK_SIZE, disc_block_size_bytes_);
-        superblock.metadata_size =
-            MetadataAreaBytes(entries.size(), standard_images_per_disc_, disc_block_size_bytes_);
-        superblock.data_offset = superblock.metadata_offset + superblock.metadata_size;
-        superblock.path_prefix = image_dir_;
-
-        std::vector<uint8_t> superblock_bytes;
-        superblock.Serialize(superblock_bytes);
-
-        const std::string tmp_path = vdisc_path + ".tmp";
-        const int fd = ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
-        if (fd < 0) {
+    bool OpticalNodeManager::FinalizeBurn(BurnResult& result, const BurnReporter& report) {
+        using volumemanager::ErrorCode;
+        const auto id = std::to_string(result.disc_id);
+        const auto stem = meta_dir_ + "disc_" + id;
+        auto fail = [&](const std::string& step) {
+            std::lock_guard<std::mutex> lock(burn_result_mutex_);
+            burn_result_error_ = "disk_id=" + id + " step=" + step;
             return false;
+        };
+        if (!result.persisted) {
+            if (!SaveBurnResult(result)) return fail("persist_burn_result");
+            result.persisted = true;
+        }
+        if (!IndexBurnedDisc(result.disc_id, id, result.entries)) return fail("index");
+        if (!result.reported) {
+            // 此 RPC 按同一组 image_id 设置同一个 disc_id，可在应答丢失后重放。
+            // updated_files 是文件数，跨卷前卷可能没有入口，不能与卷数比较。
+            if (!report(id, result.entries)) return fail("report");
+            result.reported = true;
+            result.persisted = SaveBurnResult(result);
+            if (!result.persisted) return fail("persist_report");
         }
 
-        // 按 [超级块][元数据区][数据区] 顺序写入，区域之间补零到各自的起始偏移。
-        bool ok = WriteAll(fd, reinterpret_cast<const char*>(superblock_bytes.data()),
-                           superblock_bytes.size());
-        if (ok) {
-            ok = WriteZeros(fd, superblock.metadata_offset - superblock_bytes.size());
+        for (const auto& entry : result.entries) {
+            const auto ret = space_manager_->ReleaseWriteBundle(entry.volume_id);
+            if (ret != ErrorCode::SUCCESS && ret != ErrorCode::VOLUME_NOT_FOUND)
+                return fail("release volume_id=" + std::to_string(entry.volume_id));
+            if (ret == ErrorCode::SUCCESS) NotifyArchiveCompressionProgress();
+            const auto pack = meta_dir_ + "pack_" + std::to_string(entry.volume_id);
+            if (!RemoveDiscFile(pack + ".result") || !RemoveDiscFile(pack + ".state"))
+                return fail("remove_pack_receipt");
         }
-        if (ok) {
-            ok = WriteAll(fd, reinterpret_cast<const char*>(meta_area.data()), meta_area.size());
-        }
-        if (ok) {
-            ok = WriteZeros(fd,
-                            superblock.data_offset - superblock.metadata_offset - meta_area.size());
-        }
-        // 数据区：按元数据记录的顺序逐个写入卷镜像，各自补零到对齐长度；
-        // 每写完一个立即释放其 image_dir_ 内副本（写一个释放一个），
-        // 使 image_dir_ 的空间压力在刻录过程中逐步缓解。
-        if (ok) {
-            for (const DiscImageEntry& entry : entries) {
-                const std::string image_path = VolumeImagePath(std::to_string(entry.volume_id));
-                if (!CopyFileAndPadToFd(fd, image_path, entry.image_size_bytes,
-                                        entry.aligned_size_bytes)) {
-                    ok = false;
-                    break;
-                }
-                const volumemanager::ErrorCode remove_ret =
-                    space_manager_->RemoveWriteImage(entry.volume_id);
-                if (remove_ret == volumemanager::ErrorCode::SUCCESS) {
-                    // 背压反馈：释放写镜像会让「写镜像占用」下降，可能解除归档下载的等待。
-                    // 本回调运行在 cd_manager 线程上，必须主动唤醒归档线程——否则若此刻
-                    // 压缩已全部完成（无其它 notify 来源），等待中的归档线程会永久睡死。
-                    // 且必须在持背压锁下 notify，避免通知落在等待方「判定谓词 → 进入睡眠」的窗口内。
-                    std::lock_guard<std::mutex> lock(archive_backpressure_mutex_);
-                    archive_backpressure_cv_.notify_all();
-                } else {
-                    // 镜像已写入 vdisc，释放失败只影响缓存副本残留；记录 sidecar 不中断。
-                    last_sidecar_failure_reason_buf_ = FormatFailureDetail(
-                        start_failure_phase::kOnCDBurnComplete, "RemoveWriteImage_failed",
-                        std::string("code=") + volumemanager::GetErrorMessage(remove_ret) +
-                        " code_int=" + std::to_string(static_cast<int>(remove_ret)) +
-                        " volume_id=" + std::to_string(entry.volume_id) +
-                        " image_path=" + image_path);
-                }
+        // 先同步卷回执删除，再撤销封盘标记，最后删除已上报凭据。
+        if (!SyncDiscDirectory(meta_dir_) || !RemoveDiscFile(stem + "_meta") || !SyncDiscDirectory(meta_dir_) ||
+            !RemoveDiscFile(stem + "_header") || !RemoveDiscFile(stem + "_burned") || !SyncDiscDirectory(meta_dir_))
+            return fail("remove_disc_receipt");
+
+        {
+            std::lock_guard<std::mutex> lock(pending_disc_mutex_);
+            for (const auto& entry : result.entries) sealed_volume_sizes_.erase(entry.volume_id);
+            MarkTaskState(result.task_id, WR_task::WRTaskState::FINISH);
+            if (!stop_requested_.load() && !pack_handoff_.PendingCount(true) &&
+                SealUnderPressureLocked() != ErrorCode::SUCCESS) {
+                // 该盘已经完成，不得因下一盘封盘失败重放该盘。
+                fail("seal_next_disc");
             }
         }
-        if (ok) {
-            ok = (::fsync(fd) == 0);
-        }
-        if (::close(fd) != 0) {
-            ok = false;
-        }
-        if (!ok) {
-            ::unlink(tmp_path.c_str());
-            return false;
-        }
-        // 先落盘再 rename：避免留下半截光盘文件被误当成有效光盘。
-        if (::rename(tmp_path.c_str(), vdisc_path.c_str()) != 0) {
-            ::unlink(tmp_path.c_str());
-            return false;
-        }
+        // 最后一卷释放时任务仍是 BURN_FINALIZING。终态也要唤醒，重新判断剩余卷能否凑盘。
+        NotifyArchiveCompressionProgress();
         return true;
     }
 
@@ -4129,7 +4374,11 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
             zb::rpc::ReportImagesBurnedToDiscRequest r; zb::rpc::SimpleArchiveReportReply out;
             r.set_node_id(archive_node_id_); r.set_disc_id("disc-" + disc_id);
             for (const auto& entry : entries) r.add_image_ids("img-" + std::to_string(entry.volume_id));
-            if (!CallArchiveMds(archive_mds_address_, r, &out, &zb::rpc::MdsService_Stub::ReportImagesBurnedToDisc)) return false;
+            auto wait = [this](brpc::CallId id) {
+                WaitArchiveRpc(id, volume_id_mutex_, stop_requested_, burn_report_rpc_id_);
+            };
+            if (!CallArchiveMds(archive_mds_address_, r, &out,
+                                &zb::rpc::MdsService_Stub::ReportImagesBurnedToDisc, wait)) return false;
         }
         // 同时保留镜像 → 光盘控制台记录，供独立测试和排查使用。
         // 字段名与 ReportImagesBurnedToDiscRequest 对齐（disc_id + image_ids），
@@ -4158,16 +4407,16 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
     ArchiveBackpressureState OpticalNodeManager::GetArchiveBackpressureState() const {
         std::lock_guard<std::mutex> lock(archive_backpressure_mutex_);
         ArchiveBackpressureState state;
-        state.write_image_limit = max_write_images_;
-        if (space_manager_) state.write_images = space_manager_->GetWriteImageCount();
+        state.write_byte_limit = max_write_bytes_;
+        if (space_manager_) state.write_bytes = space_manager_->GetWriteBytes();
         state.input_pending_limit = RawCacheLimit();
         // 两次采样仅用于状态展示，实际准入由卷管理器申请 raw 时原子判定。
         if (volume_manager_) {
             state.input_pending_bytes = volume_manager_->GetCacheSize() + volume_manager_->GetCacheReservedBytes();
         }
-        state.write_overloaded = state.write_images >= state.write_image_limit;
+        state.write_overloaded = state.write_bytes >= state.write_byte_limit;
         state.input_overloaded = state.input_pending_bytes >= state.input_pending_limit;
-        state.throttled = state.write_overloaded || state.input_overloaded;
+        state.throttled = ArchiveWriteThrottled(state.write_bytes) || state.input_overloaded;
         return state;
     }
 
@@ -4176,14 +4425,63 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
         archive_backpressure_cv_.notify_all();
     }
 
+    bool OpticalNodeManager::ArchiveWriteThrottled(uint64_t write_bytes) const {
+        // 软水位只能等待已经在途的刻录。没有释放来源时，允许继续凑盘直至真实容量不足。
+        return write_bytes >= capacity_bytes_ ||
+               (write_bytes >= max_write_bytes_ && task_map_->HasActiveDiscBurn());
+    }
+
     bool OpticalNodeManager::WaitIfArchiveDownloadThrottled() {
-        // 原始缓存由 BeginCollect / AcquireSlice 按实际字节数原子准入。这里仅等待刻录释放写镜像。
+        // raw 采用 BeginCollect / AcquireSlice 原子预留，这里只处理 image/ 写空间。
         std::unique_lock<std::mutex> lock(archive_backpressure_mutex_);
         archive_backpressure_cv_.wait(lock, [this] {
-            return stop_requested_.load(std::memory_order_relaxed) ||
-                   space_manager_->GetWriteImageCount() < max_write_images_;
+            return stop_requested_.load() || space_manager_->GetWriteBytes() < max_write_bytes_ ||
+                   !task_map_->HasActiveDiscBurn();
         });
-        return !stop_requested_.load(std::memory_order_relaxed);
+        if (stop_requested_.load()) return false;
+        if (space_manager_->GetWriteBytes() < capacity_bytes_) return true;
+        lock.unlock();
+        const auto ret = WaitForWriteSpace({});
+        if (ret == volumemanager::ErrorCode::SUCCESS) return true;
+        if (!stop_requested_.load()) ArchiveFailure("write_capacity_exhausted", volumemanager::GetErrorMessage(ret));
+        return false;
+    }
+
+    volumemanager::ErrorCode OpticalNodeManager::WaitForWriteSpace(const std::string& blocked) {
+        using volumemanager::ErrorCode;
+        // 先让已接管的卷全部排盘。不能在持有排盘锁时等待打包结果或光驱。
+        while (!stop_requested_.load()) {
+            const auto processed = pack_handoff_.WaitProcessed();
+            if (processed != ErrorCode::SUCCESS) return processed;
+            const auto before = space_manager_->GetWriteBytes();
+            if (blocked.empty()) {
+                if (before < capacity_bytes_) return ErrorCode::SUCCESS;
+            } else {
+                const auto fit = space_manager_->CheckWriteBundleCapacity(blocked);
+                if (fit != ErrorCode::VOLUME_FULL_NO_READABLE) return fit;
+            }
+            {
+                std::lock_guard<std::mutex> lock(pending_disc_mutex_);
+                // 下载等待期间，后台压缩还可能交接新卷，先消化这些新卷。
+                if (space_manager_->GetWriteBytes() != before || pack_handoff_.PendingCount(true)) continue;
+                const auto ret = SealUnderPressureLocked(blocked);
+                if (ret != ErrorCode::SUCCESS) return ret;
+                // 失败的盘仍持有源卷，没有可等待的释放来源，不能永久挂起交接。
+                if (!task_map_->HasActiveDiscBurn()) {
+                    if (space_manager_->GetWriteBytes() != before) continue;
+                    return ErrorCode::VOLUME_FULL_NO_READABLE;
+                }
+            }
+
+            // 空间可能只释放了部分，或最后一张盘刚退出。重新核对目录的实际增量。
+            // 谓词覆盖检查容量到进入等待之间发生的释放，避免丢失通知。
+            std::unique_lock<std::mutex> lock(archive_backpressure_mutex_);
+            archive_backpressure_cv_.wait(lock, [this, before] {
+                return stop_requested_.load() || space_manager_->GetWriteBytes() != before ||
+                       !task_map_->HasActiveDiscBurn();
+            });
+        }
+        return ErrorCode::MANAGER_NOT_READY;
     }
 
     bool OpticalNodeManager::ArchiveFailure(const char* reason, const std::string& detail) {

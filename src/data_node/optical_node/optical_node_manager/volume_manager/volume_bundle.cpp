@@ -10,6 +10,7 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <zlib.h>
 
 namespace volumemanager {
 namespace {
@@ -65,8 +66,15 @@ File OpenRegular(const std::string& path, uint64_t& bytes) {
 }
 } // namespace
 
+uint32_t PackReport::ComputeHandoffCrc(uint32_t metadata_crc, uint64_t extent_count) const {
+    // 与 V4 一样按本机字节序追加。空列表不调用 crc32(nullptr)，避免重置累计值。
+    const auto crc = ::crc32(metadata_crc, reinterpret_cast<const Bytef*>(&extent_count), sizeof(extent_count));
+    if (inode_ids.empty()) return crc;
+    return ::crc32_z(crc, reinterpret_cast<const Bytef*>(inode_ids.data()), inode_ids.size() * sizeof(uint64_t));
+}
+
 ErrorCode VolumeManager::PublishBundle(const std::string& directory, const VolumeMetadata& volume,
-                                        const std::vector<PackEntry>& batch) {
+                                        const std::vector<PackEntry>& batch, uint32_t& metadata_crc) {
     PendingDirectory tmp{directory + ".building.XXXXXX"};
     if (!::mkdtemp(tmp.path.data())) return ErrorCode::IO_ERROR;
     tmp.owned = true;
@@ -78,8 +86,11 @@ ErrorCode VolumeManager::PublishBundle(const std::string& directory, const Volum
         return ErrorCode::IO_ERROR;
 
     std::vector<uint8_t> buffer;
+    metadata_crc = 0;
     auto append = [&] {
-        return std::fwrite(buffer.data(), 1, buffer.size(), meta.get()) == buffer.size();
+        if (std::fwrite(buffer.data(), 1, buffer.size(), meta.get()) != buffer.size()) return false;
+        metadata_crc = ::crc32_z(metadata_crc, buffer.data(), buffer.size());
+        return true;
     };
     auto status = Serializer::SerializeVolumeMetadata(volume, buffer);
     if (status != ErrorCode::SUCCESS) return status;
@@ -135,9 +146,11 @@ ErrorCode VolumeManager::PublishBundle(const std::string& directory, const Volum
     return ErrorCode::SUCCESS;
 }
 
-ErrorCode StreamVolumeBundle(const std::string& directory, uint64_t volume_id,
-                             const VolumeSink& sink) try {
-    if (!sink || !volume_id || directory.empty() || directory.find('\0') != std::string::npos)
+// 检查和刻录使用同一套区间规则。检查模式不打开 .zst，刻录模式用实际读取的 fd 复核。
+static ErrorCode WalkVolumeBundle(const std::string& directory, uint64_t volume_id,
+                                  const VolumeSink& sink, VolumeBundleInfo& info,
+                                  const VolumeBundleInfo* expected) try {
+    if (!volume_id || directory.empty() || directory.find('\0') != std::string::npos)
         return ErrorCode::INVALID_PARAMETER;
     uint64_t planBytes, metaBytes;
     auto plan = OpenRegular(directory + "/manifest", planBytes);
@@ -150,6 +163,9 @@ ErrorCode StreamVolumeBundle(const std::string& directory, uint64_t volume_id,
         metaBytes < VOLUME_METADATA_SIZE || metaBytes > header[2])
         return ErrorCode::INVALID_VOLUME_FORMAT;
     const uint64_t size = header[2];
+    if (expected && size != expected->image_size) return ErrorCode::INVALID_VOLUME_FORMAT;
+    info = {size, 0, static_cast<uint32_t>(::crc32(0, reinterpret_cast<const Bytef*>(header.data()), recordBytes))};
+
     VolumeMetadata volume;
     std::vector<uint8_t> block(VOLUME_METADATA_SIZE);
     if (ReadExactAt(::fileno(meta.get()), 0, block.data(), block.size()) != ErrorCode::SUCCESS ||
@@ -157,14 +173,17 @@ ErrorCode StreamVolumeBundle(const std::string& directory, uint64_t volume_id,
         !Serializer::ValidateVolumeMetadata(volume) || volume.volume_id != volume_id ||
         volume.user_data_offset != metaBytes || volume.user_data_size != size - metaBytes ||
         size > volume.volume_size) return ErrorCode::INVALID_VOLUME_FORMAT;
-    block.resize(1 << 20);
+    block.resize(sink ? 1 << 20 : 1 << 14);
     auto emit = [&](FILE* file, uint64_t offset, uint64_t count) {
         while (count) {
             const size_t n = std::min<uint64_t>(count, block.size());
             auto ret = ReadExactAt(::fileno(file), offset, block.data(), n);
             if (ret != ErrorCode::SUCCESS) return ret;
-            ret = sink(block.data(), n);
-            if (ret != ErrorCode::SUCCESS) return ret;
+            if (file == meta.get()) info.metadata_crc = ::crc32(info.metadata_crc, block.data(), n);
+            if (sink) {
+                ret = sink(block.data(), n);
+                if (ret != ErrorCode::SUCCESS) return ret;
+            }
             offset += n;
             count -= n;
         }
@@ -172,6 +191,7 @@ ErrorCode StreamVolumeBundle(const std::string& directory, uint64_t volume_id,
     };
     auto ret = emit(meta.get(), 0, metaBytes);
     if (ret != ErrorCode::SUCCESS) return ret;
+    if (expected && info.metadata_crc != expected->metadata_crc) return ErrorCode::INVALID_VOLUME_FORMAT;
     uint64_t cursor = metaBytes;
     for (uint64_t i = 1; i < planBytes / recordBytes; ++i) {
         Record r{};
@@ -179,19 +199,48 @@ ErrorCode StreamVolumeBundle(const std::string& directory, uint64_t volume_id,
             return ErrorCode::IO_ERROR;
         const auto [id, offset, length, target] = r;
         if (target != cursor || !length || length > size - cursor) return ErrorCode::INVALID_VOLUME_FORMAT;
-        uint64_t bytes;
-        auto source = OpenRegular(PartPath(directory, id), bytes);
-        if (!source) return ErrorCode::IO_ERROR;
+        const auto path = PartPath(directory, id);
+        struct stat st {};
+        File source(nullptr, std::fclose);
+        if (sink) {
+            uint64_t bytes;
+            source = OpenRegular(path, bytes);
+            if (!source || ::fstat(::fileno(source.get()), &st)) return ErrorCode::IO_ERROR;
+        } else if (::lstat(path.c_str(), &st)) {
+            return ErrorCode::IO_ERROR;
+        }
+        if (!S_ISREG(st.st_mode) || st.st_size < 0) return ErrorCode::INVALID_VOLUME_FORMAT;
+        const auto bytes = static_cast<uint64_t>(st.st_size);
         if (offset > bytes || length > bytes - offset) return ErrorCode::INVALID_VOLUME_FORMAT;
-        ret = emit(source.get(), offset, length);
-        if (ret != ErrorCode::SUCCESS) return ret;
+        // ctime 和链接数会随其他卷的交接、释放改变，不能用来判定压缩源变化。
+        const std::array<uint64_t, 5> identity{st.st_dev, st.st_ino, bytes,
+            static_cast<uint64_t>(st.st_mtim.tv_sec), static_cast<uint64_t>(st.st_mtim.tv_nsec)};
+        info.plan_crc = ::crc32(info.plan_crc, reinterpret_cast<const Bytef*>(r.data()), recordBytes);
+        info.plan_crc = ::crc32(info.plan_crc, reinterpret_cast<const Bytef*>(identity.data()), sizeof(identity));
+        if (sink) {
+            ret = emit(source.get(), offset, length);
+            if (ret != ErrorCode::SUCCESS) return ret;
+        }
         cursor += length;
     }
-    return cursor == size ? ErrorCode::SUCCESS : ErrorCode::INVALID_VOLUME_FORMAT;
+    if (cursor != size || (expected && info.plan_crc != expected->plan_crc))
+        return ErrorCode::INVALID_VOLUME_FORMAT;
+    return ErrorCode::SUCCESS;
 } catch (const std::bad_alloc&) {
     return ErrorCode::OUT_OF_MEMORY;
 } catch (...) {
     return ErrorCode::IO_ERROR;
+}
+
+ErrorCode InspectVolumeBundle(const std::string& directory, uint64_t volume_id, VolumeBundleInfo& info) {
+    return WalkVolumeBundle(directory, volume_id, {}, info, nullptr);
+}
+
+ErrorCode StreamVolumeBundle(const std::string& directory, uint64_t volume_id,
+                             const VolumeSink& sink, const VolumeBundleInfo* expected) {
+    if (!sink) return ErrorCode::INVALID_PARAMETER;
+    VolumeBundleInfo actual;
+    return WalkVolumeBundle(directory, volume_id, sink, actual, expected);
 }
 
 } // namespace volumemanager

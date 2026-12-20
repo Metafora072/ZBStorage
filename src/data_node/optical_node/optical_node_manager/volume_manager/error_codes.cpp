@@ -58,6 +58,10 @@ const char* GetErrorMessage(ErrorCode code) {
             return "写缓存可用额度不足";
         case ErrorCode::SLICE_REQUIRED:
             return "文件需要分片采集";
+        case ErrorCode::VOLUME_BUSY:
+            return "卷镜像正在登记或使用中";
+        case ErrorCode::TASK_CANCELLED:
+            return "读取任务已取消";
         default:
             return "未知错误";
     }

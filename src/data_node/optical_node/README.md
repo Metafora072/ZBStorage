@@ -6,8 +6,10 @@ volume images, packs those images onto optical discs, burns the discs, and serve
 (including re-loading a volume image from its burned disc when it is no longer cached).
 
 ## Core responsibilities
-- Manage the volume-image directory (`image/`): capacity cap, READ/WRITE categories, LRU eviction of
-  READ images, and the available `volume_id` pool.
+- Manage the capacity of `image/`, its READ/WRITE entries and the available `volume_id` pool.
+  SpaceManager skips busy READ images and prefers images with no pending demand. Within each
+  group it picks the smallest image that covers the shortfall, or the largest if none suffice.
+  It breaks ties by LRU and unregisters each image before deleting it.
 - Stage compressed files under a temporary storage budget of `OPTICAL_VOLUME_PACK_FACTOR × OPTICAL_VOLUME_SIZE_BYTES`.
   The volume manager selects files for each volume based on available space and pool usage.
 - Keep compressed frames in WRITE bundles under `image/`. Sealing a disc freezes its layout
@@ -141,6 +143,10 @@ Use `OPTICAL_<SCOPE>_<SETTING>=VALUE` in `optical_node.conf`. Lines beginning wi
 Both deployment templates use these names. `OpticalNodeConfig::LoadFromFile` also accepts the
 previous key names for existing deployments. If both names occur, the last assignment wins.
 
+The volume manager uses separate write and read pools. Configure each pool independently
+with the scoped keys below. The former shared worker count has been removed.
+Setting either pool size to zero selects hardware concurrency for that pool, with a fallback of four.
+
 `NODE` covers identity, endpoints and heartbeats. `REPLICATION` configures the peer.
 `ARCHIVE` controls archive processing, `VOLUME` controls image packing and slicing,
 `SPACE` limits cached images and `DISC` describes one disc. `LIBRARY` configures the library
@@ -169,7 +175,9 @@ model and `PROFILE` describes the capabilities reported to the scheduler.
 | `OPTICAL_VOLUME_MAX_RAW_CACHE_BYTES` | 256 MiB | The raw write cache is always enabled. Zero restores the default limit. |
 | `OPTICAL_VOLUME_SLICE_BYTES` | 64 MiB | positive slice size. The default shrinks automatically for small volumes or processing budgets. |
 | `OPTICAL_VOLUME_SLICE_THRESHOLD_BYTES` | 256 MiB | files larger than this use slices. A smaller enabled write cache also lowers this threshold. Zero selects all nonempty files. |
-| `OPTICAL_VOLUME_WORKER_THREAD_COUNT` | `0` | volume processing threads. Zero uses hardware concurrency, falling back to four threads if unavailable. |
+| `OPTICAL_VOLUME_WRITE_WORKER_THREAD_COUNT` | `16` | workers for archive input, compression and staging |
+| `OPTICAL_VOLUME_READ_WORKER_THREAD_COUNT` | `16` | workers for volume image reads and decompression |
+| `OPTICAL_VOLUME_READ_SLICE_WINDOW` | `4` | maximum concurrent frames per file, capped at the read pool size. Zero restores the default. |
 | `OPTICAL_SPACE_CAPACITY_IN_IMAGES` | `1000` | max images kept in `image/` (READ + WRITE share the cap) |
 | `OPTICAL_DISC_CAPACITY_BYTES` | `1099511627776` | max size of one optical disc (bytes, 1 TiB) |
 | `OPTICAL_DISC_STANDARD_IMAGE_COUNT` | `100` | baseline number of images per disc (actual disc may hold more, bounded by capacity) |

@@ -1174,8 +1174,16 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
             config.workspace_root = disc_sim_dir_;
             auto cd_manager = std::make_unique<cd_manager_sim::CDManager>(std::move(config));
 
+            stage = "VolumeManager_init";
+            auto volume_manager = std::make_unique<volumemanager::VolumeManager>(volume_options_);
             stage = "SpaceManager_init";
-            auto space_manager = std::make_unique<space_manager::SpaceManager>(image_dir_);
+            // 停机先关闭交接、停止光盘库并回收工作线程，再销毁卷管理器。
+            auto* vm = volume_manager.get();
+            space_manager::SpaceManager::ReadImageCallbacks callbacks{
+                [vm] { return vm->SnapshotReadImageUsage(); },
+                [vm](uint64_t id) { return vm->UnregisterReadImage(id); }
+            };
+            auto space_manager = std::make_unique<space_manager::SpaceManager>(image_dir_, std::move(callbacks));
             const auto rebuild_ret = space_manager->RebuildManagementTable();
             if (rebuild_ret != volumemanager::ErrorCode::SUCCESS) {
                 last_failure_reason_buf_ = std::string("SpaceManager_Rebuild_failed code=")
@@ -1190,8 +1198,7 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
                 return false;
             }
 
-            stage = "VolumeManager_init";
-            auto volume_manager = std::make_unique<volumemanager::VolumeManager>(volume_options_);
+            stage = "VolumeManager_directories";
             auto check_dir = [this](const char* operation, const std::string& path,
                                     volumemanager::ErrorCode result) {
                 if (result == volumemanager::ErrorCode::SUCCESS) {
@@ -3142,21 +3149,55 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
         return current->attempt_count >= attempt_count_max_;
     }
 
-    std::string OpticalNodeManager::VolumeImagePath(const std::string& volume_id) const {
-        return image_dir_ + "volume_" + volume_id + ".vimg";
+    volumemanager::ErrorCode OpticalNodeManager::ReadCachedFile(
+        uint64_t volume_id, uint64_t inode_id, std::string& output_path) {
+        using volumemanager::ErrorCode;
+        // 目录共享锁只保护登记和 LRU 更新。实际解码由每卷使用引用保护。
+        const auto register_image = [&] {
+            struct Unlock {
+                space_manager::SpaceManager& space;
+                ~Unlock() { space.ReadUnlock(); }
+            };
+            space_manager_->ReadLock();
+            Unlock guard{*space_manager_};
+            if (!space_manager_->HasImage(volume_id)) return ErrorCode::FILE_NOT_FOUND;
+            const auto path = image_dir_ + "volume_" + std::to_string(volume_id) + ".vimg";
+            const auto ret = volume_manager_->RegisterReadImage(volume_id, path);
+            if (ret != ErrorCode::SUCCESS && ret != ErrorCode::VOLUME_ALREADY_EXISTS) return ret;
+            space_manager_->Touch(volume_id);
+            return ErrorCode::SUCCESS;
+        };
+        auto ret = register_image();
+        if (ret == ErrorCode::SUCCESS) {
+            ret = volume_manager_->ReadFile(volume_id, inode_id, output_path);
+            if (ret == ErrorCode::VOLUME_NOT_FOUND) {
+                // 登记与首次取得使用引用之间允许逐出，只有入口卷确实被移走才重新调卷。
+                space_manager_->ReadLock();
+                if (!space_manager_->HasImage(volume_id)) ret = ErrorCode::FILE_NOT_FOUND;
+                space_manager_->ReadUnlock();
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lock(archive_backpressure_mutex_);
+            ++read_image_epoch_;
+        }
+        archive_backpressure_cv_.notify_all();
+        return ret;
     }
 
-    void OpticalNodeManager::TouchVolume(const std::string& volume_id) {
-        if (space_manager_ == nullptr) {
-            return;
-        }
-        uint64_t parsed_volume_id = 0;
-        std::string parsed_basename;
-        if (space_manager_->ParseVolumeFile(VolumeImagePath(volume_id),
-                                                parsed_volume_id,
-                                                parsed_basename)
-                == volumemanager::ErrorCode::SUCCESS) {
-            space_manager_->Touch(parsed_volume_id);
+    volumemanager::ErrorCode OpticalNodeManager::RetryBusyImages(
+        const std::function<volumemanager::ErrorCode()>& operation) {
+        using volumemanager::ErrorCode;
+        for (;;) {
+            const auto epoch = read_image_epoch_.load();
+            const auto ret = operation();
+            if (ret != ErrorCode::VOLUME_BUSY) return ret;
+            // 目录和交接锁均已释放，等待当前读操作结束或停机。先取代数避免丢失唤醒。
+            std::unique_lock<std::mutex> lock(archive_backpressure_mutex_);
+            archive_backpressure_cv_.wait(lock, [&] {
+                return stop_requested_.load() || read_image_epoch_.load() != epoch;
+            });
+            if (stop_requested_.load()) return ErrorCode::MANAGER_NOT_READY;
         }
     }
 
@@ -3303,122 +3344,17 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
                     continue;
                 }
 
-                // 读互斥区间：与 SpaceManager 的写路径（LRU 换出 / MoveFrom）互斥。
-                struct ReadLockGuard {
-                    space_manager::SpaceManager* mgr;
-                    ~ReadLockGuard() { if (mgr) mgr->ReadUnlock(); }
-                };
-                ReadLockGuard read_lock_guard{space_manager_.get()};
-                if (space_manager_ != nullptr) {
-                    space_manager_->ReadLock();
-                }
-
                 std::string output_path;
-                volumemanager::ErrorCode ret = volume_manager_->ReadFile(volume_id, inode_id_num, output_path);
-
+                const auto ret = ReadCachedFile(volume_id, inode_id_num, output_path);
                 if (ret == volumemanager::ErrorCode::SUCCESS) {
-                    TouchVolume(full_task->volume_id);
                     full_task->file_path = std::move(output_path);
                     task_map_->Update(std::move(*full_task));
                     MarkTaskState(task.task_id, WR_task::WRTaskState::READY);
                     NotifyPreparedFileReady(task.task_id);
                     continue;
                 }
-
-                // INODE_NOT_FOUND / VOLUME_NOT_FOUND：尝试 MountVolume。
-                if (ret == volumemanager::ErrorCode::INODE_NOT_FOUND || ret == volumemanager::ErrorCode::VOLUME_NOT_FOUND) {
-                    volumemanager::ErrorCode mount_ret = volume_manager_->MountVolume(VolumeImagePath(full_task->volume_id));
-                    if (mount_ret == volumemanager::ErrorCode::FILE_NOT_FOUND) {
-                        // 卷尚未就绪 → 转异步等待；超限后强制 FAILED 防重试风暴。
-                        if (ShouldGiveUpRetry(full_task->task_id)) {
-                            MarkTaskFailed(full_task->task_id,
-                                           volumemanager::ErrorCode::READ_FAILED,
-                                           FormatFailureDetail(start_failure_phase::kZipTaskProcessor,
-                                                      "attempt_exceeded",
-                                                      "limit=" + std::to_string(attempt_count_max_) +
-                                                      " volume_id=" + full_task->volume_id));
-                            continue;
-                        }
-                        volume_read_index_.AddTask(full_task->volume_id, full_task->task_id);
-                        // 委托光盘库把该卷镜像加载回 image_dir_；本 READ 任务留在 WAITING，
-                        // 由加载完成后的批量读任务唤醒。
-                        // 注意：必须在 Update(std::move(...)) 之前取用 disk_id / volume_id。
-                        EnqueueCDReadTask(full_task->disk_id, full_task->volume_id);
-                        full_task->IncrementAttemptCount();
-                        task_map_->Update(std::move(*full_task));
-                        MarkTaskState(task.task_id, WR_task::WRTaskState::WAITING);
-                        continue;
-                    } else if (mount_ret == volumemanager::ErrorCode::SUCCESS) {
-                        output_path.clear();
-                        ret = volume_manager_->ReadFile(volume_id, inode_id_num, output_path);
-                        if (ret == volumemanager::ErrorCode::SUCCESS) {
-                            TouchVolume(full_task->volume_id);
-                            full_task->file_path = std::move(output_path);
-                            task_map_->Update(std::move(*full_task));
-                            MarkTaskState(task.task_id, WR_task::WRTaskState::READY);
-                            NotifyPreparedFileReady(task.task_id);
-                            continue;
-                        }
-                        // Mount 成功但 inode 缺席：真实业务错误，重试不会变 SUCCESS。
-                        MarkTaskFailed(full_task->task_id,
-                                       volumemanager::ErrorCode::READ_FAILED,
-                                       FormatFailureDetail(start_failure_phase::kZipTaskProcessor,
-                                                  "read_after_mount_failed",
-                                                  "ret=" + std::to_string(static_cast<int>(ret)) +
-                                                  " ret_code=" + volumemanager::GetErrorMessage(ret) +
-                                                  " volume_id=" + full_task->volume_id +
-                                                  " inode_id_num=" + std::to_string(inode_id_num)));
-                        continue;
-                    } else {
-                        // 不可恢复的 Mount 错误（IO_ERROR / INVALID_VOLUME_FORMAT / INVALID_VOLUME_ID）。
-                        const std::string detail = FormatFailureDetail(
-                            start_failure_phase::kZipTaskProcessor, "mount_volume_failed",
-                            std::string("type=") + volumemanager::GetErrorMessage(mount_ret) +
-                            " code=" + std::to_string(static_cast<int>(mount_ret)) +
-                            " volume_id=" + full_task->volume_id);
-                        MarkTaskFailed(full_task->task_id, volumemanager::ErrorCode::READ_FAILED, detail);
-                        continue;
-                    }
-                }
-
-                // IO_ERROR 特判：镜像被 LRU 换出（可恢复瞬态）。
-                // UnmountVolume 清残留挂载态后回 WAITING 重新挂载。
-                if (ret == volumemanager::ErrorCode::IO_ERROR) {
-                    if (full_task->isTaskTerminal()) {
-                        continue;
-                    }
-                    uint64_t parsed_volume_id = 0;
-                    std::string parsed_basename;
-                    const std::string volume_image_path = VolumeImagePath(full_task->volume_id);
-                    const volumemanager::ErrorCode parse_ret =
-                        space_manager_ != nullptr
-                            ? space_manager_->ParseVolumeFile(volume_image_path,
-                                                                  parsed_volume_id,
-                                                                  parsed_basename)
-                            : volumemanager::ErrorCode::INVALID_PATH;
-                    if (parse_ret != volumemanager::ErrorCode::SUCCESS) {
-                        MarkTaskFailed(full_task->task_id,
-                                       volumemanager::ErrorCode::READ_FAILED,
-                                       FormatFailureDetail(start_failure_phase::kZipTaskProcessor,
-                                                  "io_error_parse_failed",
-                                                  "volume_id=" + full_task->volume_id));
-                        continue;
-                    }
-                    if (ShouldGiveUpRetry(full_task->task_id)) {
-                        MarkTaskFailed(full_task->task_id,
-                                       volumemanager::ErrorCode::READ_FAILED,
-                                       FormatFailureDetail(start_failure_phase::kZipTaskProcessor,
-                                                  "io_error_evicted",
-                                                  "attempt_exceeded limit=" +
-                                                      std::to_string(attempt_count_max_) +
-                                                      " volume_id=" + full_task->volume_id));
-                        continue;
-                    }
-                    // UnmountVolume 对未挂载卷返回 VOLUME_NOT_FOUND，视为幂等 no-op。
-                    (void)volume_manager_->UnmountVolume(parsed_volume_id);
-                    volume_read_index_.AddTask(full_task->volume_id, full_task->task_id);
-                    // 镜像被换出：同样委托光盘库重新加载，本 READ 任务留在 WAITING 等唤醒。
-                    // 注意：必须在 Update(std::move(...)) 之前取用 disk_id / volume_id。
+                if (ret == volumemanager::ErrorCode::FILE_NOT_FOUND && !ShouldGiveUpRetry(task.task_id)) {
+                    volume_read_index_.AddTask(full_task->volume_id, task.task_id);
                     EnqueueCDReadTask(full_task->disk_id, full_task->volume_id);
                     full_task->IncrementAttemptCount();
                     task_map_->Update(std::move(*full_task));
@@ -3426,7 +3362,6 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
                     continue;
                 }
 
-                // 兜底：未知读失败。
                 MarkTaskFailed(full_task->task_id,
                                volumemanager::ErrorCode::READ_FAILED,
                                FormatFailureDetail(start_failure_phase::kZipTaskProcessor,
@@ -3449,55 +3384,17 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
                     continue;
                 }
 
-                struct ReadLockGuard {
-                    space_manager::SpaceManager* mgr;
-                    ~ReadLockGuard() { if (mgr) mgr->ReadUnlock(); }
-                };
-                ReadLockGuard read_lock_guard{space_manager_.get()};
-                if (space_manager_ != nullptr) {
-                    space_manager_->ReadLock();
-                }
-
-                const volumemanager::ErrorCode mount_ret =
-                    volume_manager_->MountVolume(VolumeImagePath(full_task->volume_id));
-                if (mount_ret == volumemanager::ErrorCode::FILE_NOT_FOUND) {
-                    // 镜像被 LRU 换出：派发 CD_READ 重新加载；本 batch 一次性 FINISH。
-                    // 加载完成后 OnCDReadComplete 会再派发一批 batch 唤醒仍挂起的读任务。
-                    EnqueueCDReadTask(std::string(), full_task->volume_id);
-                    MarkTaskState(full_task->task_id, WR_task::WRTaskState::FINISH);
-                    continue;
-                }
-                if (mount_ret != volumemanager::ErrorCode::SUCCESS &&
-                    mount_ret != volumemanager::ErrorCode::INVALID_VOLUME_ID) {
-                    // 不可恢复的 Mount 错误：整批 FAILED。
-                    MarkTaskFailed(full_task->task_id,
-                                   volumemanager::ErrorCode::READ_FAILED,
-                                   FormatFailureDetail(start_failure_phase::kZipTaskProcessor,
-                                              "batch_mount_failed",
-                                              std::string("type=") + volumemanager::GetErrorMessage(mount_ret) +
-                                              " code_int=" +
-                                              std::to_string(static_cast<int>(mount_ret)) +
-                                              " volume_id=" + full_task->volume_id));
-                    continue;
-                }
-                // SUCCESS / INVALID_VOLUME_ID：复用挂载态处理子任务。
-
-                // 整卷 LRU 推前：推迟该卷的淘汰窗口。
-                TouchVolume(full_task->volume_id);
-
                 // 逐个处理挂起子任务：完成即从 read_index 移除。
                 const std::vector<uint64_t> sub_task_ids =
                     volume_read_index_.GetTasks(full_task->volume_id);
                 for (uint64_t sub_tid : sub_task_ids) {
-                    volume_read_index_.RemoveTask(full_task->volume_id, sub_tid);
                     auto sub = task_map_->Get(sub_tid);
-                    if (!sub.has_value()) {
-                        continue;
-                    }
-                    if (sub->isTaskTerminal()) {
+                    if (!sub || sub->isTaskTerminal()) {
+                        volume_read_index_.RemoveTask(full_task->volume_id, sub_tid);
                         continue;
                     }
                     if (sub->inode_id_num == WR_task::WRTask::INVALID_INODE_ID) {
+                        volume_read_index_.RemoveTask(full_task->volume_id, sub_tid);
                         MarkTaskFailed(sub_tid,
                                        volumemanager::ErrorCode::READ_FAILED,
                                        FormatFailureDetail(start_failure_phase::kZipTaskProcessor,
@@ -3506,8 +3403,15 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
                         continue;
                     }
                     std::string output_path;
-                    const volumemanager::ErrorCode sub_ret =
-                        volume_manager_->ReadFile(volume_id, sub->inode_id_num, output_path);
+                    const auto sub_ret = ReadCachedFile(volume_id, sub->inode_id_num, output_path);
+                    if (sub_ret == volumemanager::ErrorCode::FILE_NOT_FOUND && !ShouldGiveUpRetry(sub_tid)) {
+                        // 同卷尚未处理的任务仍在等待表，只提交一次加载请求。
+                        EnqueueCDReadTask(sub->disk_id, full_task->volume_id);
+                        sub->IncrementAttemptCount();
+                        task_map_->Update(std::move(*sub));
+                        break;
+                    }
+                    volume_read_index_.RemoveTask(full_task->volume_id, sub_tid);
                     if (sub_ret == volumemanager::ErrorCode::SUCCESS) {
                         sub->file_path = std::move(output_path);
                         task_map_->Update(std::move(*sub));
@@ -3793,9 +3697,9 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
                             " task_id=" + std::to_string(event.task_id));
                     } else {
                         // 4. 跳板 rename 进 image_dir_ 并登记（复用容量 / LRU / 回滚逻辑）。
-                        const volumemanager::ErrorCode move_ret =
-                            space_manager_->MoveFrom(extracted_path,
-                                                     space_manager::ImageCategory::READ);
+                        const auto move_ret = RetryBusyImages([&] {
+                            return space_manager_->MoveFrom(extracted_path, space_manager::ImageCategory::READ);
+                        });
                         if (move_ret != volumemanager::ErrorCode::SUCCESS) {
                             (void)::unlink(extracted_path.c_str());
                             last_sidecar_failure_reason_buf_ = FormatFailureDetail(start_failure_phase::kOnCDReadComplete, "MoveFrom_failed",
@@ -3814,7 +3718,7 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
                 }
             }
         } else {
-            // space_manager_ 未就绪：后续 MountVolume 大概率 FILE_NOT_FOUND；仅 sidecar。
+            // space_manager_ 未就绪，无法接管提取的镜像。
             last_sidecar_failure_reason_buf_ = FormatFailureDetail(start_failure_phase::kOnCDReadComplete, "space_manager_null",
                 "task_id=" + std::to_string(event.task_id));
         }
@@ -3866,7 +3770,7 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
     volumemanager::ErrorCode OpticalNodeManager::OnPackFinished(const volumemanager::PackReport& report) {
         using volumemanager::ErrorCode;
         for (;;) {
-            const auto result = pack_handoff_.Accept(report);
+            const auto result = RetryBusyImages([&] { return pack_handoff_.Accept(report); });
             if (result != ErrorCode::VOLUME_FULL_NO_READABLE || report.result != ErrorCode::SUCCESS)
                 return result;
 

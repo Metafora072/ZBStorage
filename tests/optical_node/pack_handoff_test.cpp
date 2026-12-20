@@ -51,7 +51,7 @@ struct Fixture {
     fs::path temp = root / "temp";
     fs::path meta = root / "meta";
     fs::path image = root / "image";
-    space_manager::SpaceManager space{image.string()};
+    space_manager::SpaceManager space{image.string(), {}};
     optical_node_manager::PackHandoff handoff;
 
     Fixture() {

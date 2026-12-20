@@ -228,7 +228,7 @@ void VolumeManager::SliceSession::Dispatch(Slot& slot, std::unique_lock<std::mut
     vm.budget_cv_.wait(lock, [&] { return memory <= vm.processing_limit_ - vm.processing_reserved_; });
     vm.ReserveProcessingLocked(memory);
     try {
-        slot.worker = vm.thread_pool_.Enqueue([this, &slot, memory] {
+        slot.worker = vm.write_thread_pool_.Enqueue([this, &slot, memory] {
             ErrorCode ret;
             try {
                 ret = WriteFrame(slot, slot.index * frame_bytes);

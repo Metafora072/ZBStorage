@@ -1676,7 +1676,7 @@ public:
         }
         // 可等待刻录释放的容量不足由节点在原回调内重试，无需记作打包失败。
         if (ret != ErrorCode::SUCCESS && ret != ErrorCode::VOLUME_FULL_NO_READABLE &&
-            processing_error_ == ErrorCode::SUCCESS) {
+            ret != ErrorCode::VOLUME_BUSY && processing_error_ == ErrorCode::SUCCESS) {
             last_failure_ = "volume_id=" + std::to_string(report.volume_id) +
                             " trigger=" + std::to_string(static_cast<int>(report.trigger)) +
                             " files=" + std::to_string(report.file_count) +

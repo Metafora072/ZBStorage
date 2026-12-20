@@ -2,6 +2,7 @@
 #include "optical_node_manager.h"
 #include "pack_test_bundle.h"
 #include "utils/sha256.h"
+#include "volume_manager/volume_bundle.h"
 
 #include <array>
 #include <filesystem>
@@ -13,12 +14,21 @@
 // 统计 ReadExactAt 对特定压缩源的实际 pread 字节数，不把元数据 IO 和文件 stat 混入。
 static struct stat tracked_source {};
 static std::atomic<uint64_t> payload_read{0};
+static std::atomic<bool> pause_image_read{false};
+static std::promise<void> image_read_started, resume_image_read;
 extern "C" ssize_t __real_pread(int, void*, size_t, off_t);
 extern "C" ssize_t __wrap_pread(int fd, void* data, size_t len, off_t off) {
     const auto bytes = __real_pread(fd, data, len, off);
     struct stat st {};
     if (bytes > 0 && ::fstat(fd, &st) == 0 && st.st_dev == tracked_source.st_dev &&
-        st.st_ino == tracked_source.st_ino) payload_read += bytes;
+        st.st_ino == tracked_source.st_ino) {
+        payload_read += bytes;
+        if (pause_image_read.exchange(false)) {
+            image_read_started.set_value();
+            if (resume_image_read.get_future().wait_for(std::chrono::seconds(5)) != std::future_status::ready)
+                return 0;
+        }
+    }
     return bytes;
 }
 
@@ -36,7 +46,8 @@ struct DiscAssemblyTest {
 
     static volumemanager::VolumeManagerOptions TestOptions() {
         volumemanager::VolumeManagerOptions options;
-        options.worker_thread_count = 2;
+        options.write_worker_thread_count = 2;
+        options.read_worker_thread_count = 2;
         return options;
     }
 
@@ -52,7 +63,8 @@ struct DiscAssemblyTest {
         node.image_dir_ = root.string() + "/image/";
         node.disc_sim_dir_ = root.string() + "/disc/";
         node.temp_dir_ = root.string() + "/temp/";
-        node.space_manager_ = std::make_unique<space_manager::SpaceManager>(node.image_dir_);
+        node.space_manager_ = std::make_unique<space_manager::SpaceManager>(
+            node.image_dir_, space_manager::SpaceManager::ReadImageCallbacks{});
     }
 
     ~DiscAssemblyTest() {
@@ -352,6 +364,59 @@ struct DiscAssemblyTest {
         config.time_drive_load_seconds = config.time_burn_fixed_seconds = 0;
     }
 
+    void ReadImageEviction() {
+        using namespace std::chrono_literals;
+        ConfigureRestart(node, root);
+        const auto staging = root / "staging";
+        volumemanager::VolumeManager writer(TestOptions());
+        CHECK(writer.SetTempDir(staging.string()) == ErrorCode::SUCCESS);
+        for (const uint64_t inode : {1, 2}) {
+            volumemanager::CollectHandle handle;
+            CHECK(writer.BeginCollect(inode, 4, {}, handle) == ErrorCode::SUCCESS);
+            CHECK(handle.Write(0, "data") == ErrorCode::SUCCESS);
+            CHECK(writer.FinishCollect(handle) == ErrorCode::SUCCESS);
+        }
+        CHECK(writer.ForceSeal() == ErrorCode::SUCCESS);
+        const auto dir = fs::directory_iterator(staging)->path();
+        const auto id = std::stoull(dir.filename().string());
+        const auto image = root / "image" / ("volume_" + std::to_string(id) + ".vimg");
+        std::ofstream out(image, std::ios::binary);
+        CHECK(volumemanager::StreamVolumeBundle(dir.string(), id, [&](const uint8_t* data, size_t size) {
+            out.write(reinterpret_cast<const char*>(data), size);
+            return out ? ErrorCode::SUCCESS : ErrorCode::IO_ERROR;
+        }) == ErrorCode::SUCCESS);
+        out.close();
+
+        // 用真实初始化路径注入快照和注销回调。第一个读线程停在 pread，第二个先读完。
+        CHECK(node.InitializeDir());
+        CHECK(::stat(image.c_str(), &tracked_source) == 0);
+        pause_image_read = true;
+        std::string first, second;
+        auto reading = std::async(std::launch::async, [&] { return node.ReadCachedFile(id, 1, first); });
+        CHECK(image_read_started.get_future().wait_for(3s) == std::future_status::ready);
+        CHECK(node.ReadCachedFile(id, 2, second) == ErrorCode::SUCCESS);
+        const auto usage = node.volume_manager_->SnapshotReadImageUsage();
+        CHECK(usage.required.count(id) && usage.busy.count(id));
+        CHECK(node.space_manager_->RemoveSingleReadImage() == ErrorCode::VOLUME_BUSY);
+        std::atomic<unsigned> attempts{0};
+        auto evict = std::async(std::launch::async, [&] {
+            return node.RetryBusyImages([&] {
+                const auto result = node.space_manager_->RemoveSingleReadImage();
+                ++attempts;
+                return result;
+            });
+        });
+        const auto blocked = WaitUntil([&] { return attempts.load() == 1; }) && fs::exists(image);
+        resume_image_read.set_value();
+        const auto result = reading.get();
+        if (evict.wait_for(3s) != std::future_status::ready) node.StopBackgroundWorkers();
+        CHECK(blocked && result == ErrorCode::SUCCESS && evict.get() == ErrorCode::SUCCESS);
+        CHECK(attempts.load() == 2 && !fs::exists(image));
+        CHECK(node.volume_manager_->GetRegisteredReadImageCount() == 0);
+        CHECK(fs::file_size(first) == 4 && fs::file_size(second) == 4);
+        CHECK(node.ReadCachedFile(id, 1, first) == ErrorCode::FILE_NOT_FOUND);
+    }
+
     void RecoverPublished() {
         ConfigureRestart(node, root);
         const auto size = node.volume_options_.volume_size;
@@ -593,7 +658,8 @@ struct DiscAssemblyTest {
         node.image_dir_ = previous.image_dir_;
         node.temp_dir_ = previous.temp_dir_;
         node.disc_sim_dir_ = previous.disc_sim_dir_;
-        node.space_manager_ = std::make_unique<space_manager::SpaceManager>(node.image_dir_);
+        node.space_manager_ = std::make_unique<space_manager::SpaceManager>(
+            node.image_dir_, space_manager::SpaceManager::ReadImageCallbacks{});
         Scan();
         CHECK(node.OpenPackHandoff(*node.space_manager_) == ErrorCode::SUCCESS);
         CHECK(node.pack_handoff_.PendingCount(true) == 0);
@@ -785,6 +851,8 @@ int main() try {
     DiscAssemblyTest(5120).Seal();
     DiscAssemblyTest().SealFailure();
     DiscAssemblyTest().Pressure();
+    DiscAssemblyTest().ReadImageEviction();
+    std::cout << "Read image busy protection, wakeup and eviction passed\n";
     std::cout << "Disc sealing and pressure passed\n";
     DiscAssemblyTest(131072, 8192).Tail();
     for (auto exit : {DiscAssemblyTest::PressureExit::Soft, DiscAssemblyTest::PressureExit::Release,

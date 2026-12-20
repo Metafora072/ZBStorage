@@ -37,7 +37,9 @@ volumemanager::VolumeManagerOptions BuildVolumeManagerOptions(const OpticalNodeC
     options.max_raw_cache_bytes = cfg.max_raw_cache_bytes;
     options.slices.slice_bytes = cfg.slice_bytes;
     options.slices.threshold_bytes = cfg.slice_threshold_bytes;
-    options.worker_thread_count = cfg.worker_thread_count;
+    options.write_worker_thread_count = cfg.write_worker_thread_count;
+    options.read_worker_thread_count = cfg.read_worker_thread_count;
+    options.read_slice_window = cfg.read_slice_window;
     return options;
 }
 

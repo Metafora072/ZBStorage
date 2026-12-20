@@ -3,6 +3,7 @@
 #include "error_codes.h"
 #include <cstdint>
 #include <string>
+#include <sys/stat.h>
 #include <vector>
 
 namespace volumemanager {
@@ -20,6 +21,8 @@ public:
     ErrorCode Open(const std::string& path);
     // 返回 [offset, offset + size) 与文件的交集。成功时替换 data，失败时保留原值。
     ErrorCode ReadRange(uint64_t offset, uint64_t size, std::string& data) const;
+    // 所有读者退出后由产物所有者调用。仅删除 Open 验证的文件，成功后清空索引，可重复调用。
+    ErrorCode Remove();
 
     // 仅分片清单记录任务号，单帧文件返回 0。
     uint64_t task_id() const { return task_id_; }
@@ -29,6 +32,22 @@ public:
     const std::vector<PreparedSlice>& slices() const { return slices_; }
 
 private:
+    friend class SliceOutput;
+    struct Stamp {
+        dev_t device{};
+        ino_t inode{};
+        timespec changed{};
+        Stamp() = default;
+        explicit Stamp(const struct stat& st)
+            : device(st.st_dev), inode(st.st_ino), changed(st.st_ctim) {}
+        bool Matches(const struct stat& st) const {
+            return device == st.st_dev && inode == st.st_ino &&
+                   (S_ISDIR(st.st_mode) || (changed.tv_sec == st.st_ctim.tv_sec &&
+                                            changed.tv_nsec == st.st_ctim.tv_nsec));
+        }
+    };
+    Stamp root_, manifest_;
+    std::vector<Stamp> frames_;
     std::string path_;
     bool single_file_ = false;
     uint64_t task_id_ = 0, volume_id_ = 0, inode_id_ = 0, total_file_size_ = 0;

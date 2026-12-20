@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <charconv>
+#include <dirent.h>
 #include <filesystem>
 #include <fcntl.h>
 #include <fstream>
@@ -31,8 +32,22 @@ bool HasSize(const std::string& path, uint64_t bytes) {
 
 SliceOutput::~SliceOutput() {
     single_file_.reset();
-    std::error_code ec;
-    if (!staging_.empty()) std::filesystem::remove_all(staging_, ec);
+    if (staging_.empty()) return;
+    try {
+        if (published_) {
+            // 回调拒收时仍拥有已发布产物。回调期间路径被替换时不能误删新产物。
+            struct stat st{};
+            PreparedFile file;
+            if (::lstat(staging_.c_str(), &st) == 0 && published_->Matches(st) &&
+                file.Open(staging_) == ErrorCode::SUCCESS && (file.single_file_ || file.task_id() == task_id_))
+                (void)file.Remove();
+        } else {
+            std::error_code ec;
+            std::filesystem::remove_all(staging_, ec);
+        }
+    } catch (...) {
+        // 析构不能让清理异常覆盖原始错误。
+    }
 }
 
 ErrorCode SliceOutput::Open(const std::string& root, uint64_t task_id, const FileRecord& entry) {
@@ -104,10 +119,16 @@ ErrorCode SliceOutput::Publish(const FileRecord& entry, std::string& output) {
         const auto ret = WriteManifest(entry);
         if (ret != ErrorCode::SUCCESS) return ret;
     }
+    // 提前分配返回路径。发布后仍由当前任务持有，直到同步返回成功或异步回调确认。
+    auto path = destination_;
     if (::renameat2(AT_FDCWD, staging_.c_str(), AT_FDCWD, destination_.c_str(), RENAME_NOREPLACE) != 0)
         return errno == EEXIST ? ErrorCode::INVALID_PARAMETER : ErrorCode::IO_ERROR;
-    staging_.clear();
-    output.swap(destination_);
+    staging_.swap(destination_);
+    published_.emplace(); // 此后即使无法取得身份，也不能对公开路径递归删除。
+    struct stat st{};
+    if (::lstat(staging_.c_str(), &st) != 0) return ErrorCode::IO_ERROR;
+    *published_ = PreparedFile::Stamp(st);
+    output.swap(path);
     return ErrorCode::SUCCESS;
 }
 
@@ -140,6 +161,7 @@ ErrorCode PreparedFile::Open(const std::string& path) try {
         return errno == ENOENT ? ErrorCode::FILE_NOT_FOUND : ErrorCode::IO_ERROR;
     PreparedFile file;
     file.path_ = path;
+    file.root_ = Stamp(st);
     const auto name = std::filesystem::path(path).filename().string();
     if (S_ISREG(st.st_mode)) {
         const auto split = name.find("_i");
@@ -159,6 +181,10 @@ ErrorCode PreparedFile::Open(const std::string& path) try {
         return ErrorCode::SUCCESS;
     }
     if (!S_ISDIR(st.st_mode)) return ErrorCode::INVALID_PATH;
+    if (::lstat((path + "/manifest").c_str(), &st) != 0)
+        return errno == ENOENT ? ErrorCode::FILE_NOT_FOUND : ErrorCode::IO_ERROR;
+    if (!S_ISREG(st.st_mode)) return ErrorCode::INVALID_VOLUME_FORMAT;
+    file.manifest_ = Stamp(st);
     std::ifstream manifest(path + "/manifest", std::ios::binary);
     if (!manifest) return ErrorCode::FILE_NOT_FOUND;
     manifest.imbue(std::locale::classic());
@@ -180,7 +206,9 @@ ErrorCode PreparedFile::Open(const std::string& path) try {
             index != i || !slice.volume_id || name != SliceName(i) || slice.offset != offset ||
             !slice.size || slice.size > file.total_file_size_ - offset)
             return ErrorCode::INVALID_VOLUME_FORMAT;
-        if (!HasSize(path + "/" + name, slice.size)) return ErrorCode::IO_ERROR;
+        if (::lstat((path + "/" + name).c_str(), &st) != 0 || !S_ISREG(st.st_mode) ||
+            st.st_size < 0 || static_cast<uint64_t>(st.st_size) != slice.size) return ErrorCode::IO_ERROR;
+        file.frames_.emplace_back(st);
         file.slices_.push_back(slice);
         offset += slice.size;
     }
@@ -189,6 +217,63 @@ ErrorCode PreparedFile::Open(const std::string& path) try {
         (count && file.slices_.back().volume_id != file.volume_id_))
         return ErrorCode::INVALID_VOLUME_FORMAT;
     *this = std::move(file);
+    return ErrorCode::SUCCESS;
+} catch (const std::bad_alloc&) {
+    return ErrorCode::OUT_OF_MEMORY;
+}
+
+ErrorCode PreparedFile::Remove() try {
+    if (path_.empty()) return ErrorCode::SUCCESS;
+    struct stat st{};
+    if (::lstat(path_.c_str(), &st) != 0) {
+        if (errno != ENOENT) return ErrorCode::IO_ERROR;
+    } else if (!root_.Matches(st)) {
+        return ErrorCode::INVALID_PATH;
+    } else if (single_file_) {
+        if (!S_ISREG(st.st_mode)) return ErrorCode::INVALID_PATH;
+        if (::unlink(path_.c_str()) != 0 && errno != ENOENT) return ErrorCode::IO_ERROR;
+    } else {
+        if (!S_ISDIR(st.st_mode)) return ErrorCode::INVALID_PATH;
+        const int fd = ::open(path_.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+        if (fd < 0) return ErrorCode::IO_ERROR;
+        auto close = [](DIR* dir) { ::closedir(dir); };
+        std::unique_ptr<DIR, decltype(close)> dir(::fdopendir(fd), close);
+        if (!dir) {
+            ::close(fd);
+            return ErrorCode::IO_ERROR;
+        }
+        if (::fstat(fd, &st) != 0 || !root_.Matches(st)) return ErrorCode::INVALID_PATH;
+        // 先完整检查目录再逐项删除。只允许清单和原有分片，不跟随链接或递归删除其他内容。
+        for (;;) {
+            errno = 0;
+            const auto* item = ::readdir(dir.get());
+            if (!item) {
+                if (errno) return ErrorCode::IO_ERROR;
+                break;
+            }
+            const std::string name(item->d_name);
+            if (name == "." || name == "..") continue;
+            const Stamp* expected = &manifest_;
+            if (name != "manifest") {
+                if (name.size() < 11) return ErrorCode::INVALID_PATH;
+                uint32_t index{};
+                const auto end = name.data() + name.size() - 4;
+                const auto parsed = std::from_chars(name.data() + 6, end, index);
+                if (parsed.ec != std::errc{} || parsed.ptr != end || index >= frames_.size() ||
+                    name != SliceName(index)) return ErrorCode::INVALID_PATH;
+                expected = &frames_[index];
+            }
+            if (::fstatat(fd, name.c_str(), &st, AT_SYMLINK_NOFOLLOW) != 0) return ErrorCode::IO_ERROR;
+            if (!S_ISREG(st.st_mode) || !expected->Matches(st)) return ErrorCode::INVALID_PATH;
+        }
+        // 删除中断时保留索引，重试允许已清理的项目不存在。清单最后删除。
+        for (size_t i = 0; i < frames_.size(); ++i)
+            if (::unlinkat(fd, SliceName(i).c_str(), 0) != 0 && errno != ENOENT) return ErrorCode::IO_ERROR;
+        if (::unlinkat(fd, "manifest", 0) != 0 && errno != ENOENT) return ErrorCode::IO_ERROR;
+        if (::lstat(path_.c_str(), &st) != 0 || !root_.Matches(st)) return ErrorCode::INVALID_PATH;
+        if (::rmdir(path_.c_str()) != 0 && errno != ENOENT) return ErrorCode::IO_ERROR;
+    }
+    *this = PreparedFile{};
     return ErrorCode::SUCCESS;
 } catch (const std::bad_alloc&) {
     return ErrorCode::OUT_OF_MEMORY;

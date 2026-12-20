@@ -71,7 +71,8 @@ namespace {
 template <class ReadBlock, class WriteBlock>
 ErrorCode DecodeFrames(uint64_t length, std::optional<uint64_t> expected_size,
                        ReadBlock read_block, WriteBlock write_block, FrameDecodeResult& result,
-                       uint64_t output_limit = UINT64_MAX, size_t input_block = ZSTD_DStreamInSize()) {
+                       uint64_t output_limit = UINT64_MAX, size_t input_block = ZSTD_DStreamInSize(),
+                       size_t output_block = ZSTD_DStreamOutSize()) {
     FrameDecodeResult stats;
     if (length == 0) {
         if (expected_size.value_or(0) != 0) return ErrorCode::INVALID_VOLUME_FORMAT;
@@ -84,7 +85,7 @@ ErrorCode DecodeFrames(uint64_t length, std::optional<uint64_t> expected_size,
     if (ZSTD_isError(ZSTD_initDStream(stream.get()))) return ErrorCode::SERIALIZATION_ERROR;
 
     // 帧可由多个线程同时解码，每帧只保留一块输入和一块输出。
-    const size_t block_size = std::min<uint64_t>(ZSTD_DStreamOutSize(), expected_size.value_or(output_limit));
+    const size_t block_size = std::min<uint64_t>(output_block, expected_size.value_or(output_limit));
     std::vector<uint8_t> buffer(std::max<size_t>(1, block_size));
     ZSTD_inBuffer input{};
     bool frame_start = true;
@@ -213,19 +214,26 @@ ErrorCode CompressionUtils::FindFrameSize(const FrameReader& read, uint64_t offs
 
 ErrorCode CompressionUtils::DecodeFrameToStream(const FrameReader& read, uint64_t offset,
                                                uint64_t length, uint64_t output_limit,
-                                               std::FILE* file, FrameDecodeResult& result) {
+                                               std::FILE* file, FrameDecodeResult& result,
+                                               FrameDecodeOptions options) {
     if (!file) return ErrorCode::INVALID_PARAMETER;
-    // 镜像读回时合并连续的块读取，四个并发帧合计最多使用 2 MiB 输入缓冲。
-    constexpr size_t read_block = 512 * 1024;
+    if (options.buffer_bytes < 2) return ErrorCode::OUT_OF_MEMORY;
+    const size_t bytes = std::min(options.buffer_bytes, FrameDecodeOptions::buffer_limit);
+    const size_t write_block = std::max<size_t>(1, bytes / 5);
+    const size_t read_block = bytes - write_block;
     std::vector<uint8_t> buffer(std::min<uint64_t>(length, read_block));
     auto input = [&](uint64_t pos, size_t size) -> const uint8_t* {
         return read(offset + pos, buffer.data(), size) == ErrorCode::SUCCESS ? buffer.data() : nullptr;
     };
     FrameDecodeResult stats;
     auto write = [&](const uint8_t* data, size_t size) {
+        if (options.failure) {
+            const auto error = options.failure->load();
+            if (error != ErrorCode::SUCCESS) return error;
+        }
         return std::fwrite(data, 1, size, file) == size ? ErrorCode::SUCCESS : ErrorCode::IO_ERROR;
     };
-    auto ret = DecodeFrames(length, std::nullopt, input, write, stats, output_limit, read_block);
+    auto ret = DecodeFrames(length, std::nullopt, input, write, stats, output_limit, read_block, write_block);
     if (ret != ErrorCode::SUCCESS) return ret;
     if (stats.frame_count != 1 || !stats.output_bytes) return ErrorCode::INVALID_VOLUME_FORMAT;
     result = stats;

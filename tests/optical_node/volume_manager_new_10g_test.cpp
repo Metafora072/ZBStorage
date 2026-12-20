@@ -5,12 +5,16 @@
 #include "pack_selector.h"
 #include "serializer.h"
 #include <algorithm>
+#include <atomic>
+#include <cerrno>
 #include <chrono>
+#include <condition_variable>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <future>
 #include <iostream>
+#include <mutex>
 #include <random>
 #include <set>
 #include <stdexcept>
@@ -19,6 +23,21 @@
 #include <thread>
 #include <zstd.h>
 
+// 用例在没有其他读操作时设置屏障，暂停下一次 pread。
+static std::atomic<bool> pause_next_pread{false};
+static std::promise<void> read_started, resume_read;
+extern "C" ssize_t __real_pread(int, void*, size_t, off_t);
+extern "C" ssize_t __wrap_pread(int fd, void* data, size_t len, off_t off) {
+    if (pause_next_pread.load() && pause_next_pread.exchange(false)) {
+        read_started.set_value();
+        if (resume_read.get_future().wait_for(std::chrono::seconds(10)) != std::future_status::ready) {
+            errno = EIO;
+            return -1;
+        }
+    }
+    return __real_pread(fd, data, len, off);
+}
+
 namespace {
 namespace fs = std::filesystem;
 using namespace volumemanager;
@@ -26,6 +45,24 @@ using namespace volumemanager;
 constexpr uint64_t MiB = 1ULL << 20;
 constexpr uint64_t firstVolume = (1ULL << 32) + 1;
 constexpr uint64_t cacheBytes = 256 * MiB;
+constexpr uint64_t scaledCapacity = 100'000'000;
+constexpr uint64_t baseCapacity = 10 * 1024 * MiB;
+constexpr uint64_t ScaleBytes(uint64_t bytes) {
+    return (bytes * scaledCapacity + baseCapacity / 2) / baseCapacity;
+}
+bool scaled = false;
+
+VolumeManagerOptions ScaledOptions() {
+    VolumeManagerOptions opts;
+    opts.volume_size = scaledCapacity;
+    opts.slices.slice_bytes = ScaleBytes(opts.slices.slice_bytes);
+    opts.slices.threshold_bytes = ScaleBytes(opts.slices.threshold_bytes);
+    opts.max_raw_cache_bytes = ScaleBytes(opts.max_raw_cache_bytes);
+    opts.processing_bytes = ScaleBytes(cacheBytes + ZSTD_compressBound(cacheBytes));
+    opts.read_processing_bytes = ScaleBytes(opts.read_worker_thread_count *
+        (FrameDecodeOptions::header_bytes + FrameDecodeOptions::buffer_limit));
+    return opts;
+}
 
 void Require(bool ok, const std::string& message) {
     if (!ok) throw std::runtime_error(message);
@@ -56,7 +93,8 @@ void CheckNodeErrorCodes() {
         ErrorCode::TASK_ALREADY_FINISH, ErrorCode::INVALID_PARAMETER, ErrorCode::MANAGER_NOT_READY,
         ErrorCode::VOLUME_FULL_NO_READABLE, ErrorCode::READ_FAILED, ErrorCode::WRITE_FAILED,
         ErrorCode::COMPRESS_FAILED, ErrorCode::PACK_FAILED, ErrorCode::BURN_FAILED,
-        ErrorCode::TEMP_QUOTA_EXCEEDED, ErrorCode::RAW_CACHE_FULL, ErrorCode::SLICE_REQUIRED
+        ErrorCode::TEMP_QUOTA_EXCEEDED, ErrorCode::RAW_CACHE_FULL, ErrorCode::SLICE_REQUIRED,
+        ErrorCode::VOLUME_BUSY, ErrorCode::TASK_CANCELLED
     };
     const std::string unknown = GetErrorMessage(static_cast<ErrorCode>(-1));
     int32_t value = 0;
@@ -70,6 +108,20 @@ void CheckNodeErrorCodes() {
 // 光盘节点接管写侧目录。只有测试程序将卷数据流还原到独立的读侧 image_dir。
 std::string Image(uint64_t id) {
     return "image_dir/volume_" + std::to_string(id) + ".vimg";
+}
+
+VolumeMetadata ReadHeader(uint64_t id) {
+    VolumeMetadata metadata;
+    std::vector<uint8_t> data(VOLUME_METADATA_SIZE);
+    Check(AsyncReadAt(Image(id), 0, data.size(), data), "read header");
+    Check(Serializer::DeserializeVolumeMetadata(data, metadata), "decode header");
+    return metadata;
+}
+
+// 独立驱动代替上层管理测试镜像。注销成功后文件必须仍然存在。
+void RemoveImage(VolumeManager& vm, uint64_t id) {
+    Check(vm.UnregisterReadImage(id), "unregister image");
+    Require(fs::remove(Image(id)), "image was deleted by the volume manager");
 }
 
 std::string Received(uint64_t id) {
@@ -99,14 +151,14 @@ void Assemble(const std::string& dir, uint64_t id) {
 }
 
 uint64_t AssembleLocal(VolumeManager& vm, const std::string& root = "tmp") {
-    Require(vm.GetMountedVolumeCount() == 0 && vm.GetTempBytes() == 0, "write directory mounted or charged");
+    Require(vm.GetRegisteredReadImageCount() == 0 && vm.GetTempBytes() == 0, "write directory mounted or charged");
     std::vector<fs::path> dirs;
     for (const auto& e : fs::directory_iterator(root))
         if (e.is_directory()) dirs.push_back(e.path());
     Require(dirs.size() == 1, "expected one sealed directory");
     const auto id = std::stoull(dirs.front().filename().string());
     Assemble(dirs.front().string(), id);
-    Check(vm.MountVolume(Image(id)), "mount assembled image");
+    Check(vm.RegisterReadImage(id, Image(id)), "mount assembled image");
     return id;
 }
 
@@ -133,11 +185,21 @@ void CheckDirectories() {
     Require(writer.SetTempDir("other") == ErrorCode::INVALID_PARAMETER, "moved active staging");
     Check(writer.ForceSeal(), "seal in explicit directory");
     const auto id = AssembleLocal(writer, "custom/staging");
-    const auto image = writer.mounted_volume_paths_.at(id);
-    Require(image == Image(id), "mounted outside image_dir");
+    const auto image = Image(id);
+    Require(fs::is_regular_file(image), "missing image in image_dir");
 
     VolumeManager reader(MiB);
-    Check(reader.MountVolume(image), "mount by explicit path");
+    Require(reader.RegisterReadImage(0, image) == ErrorCode::INVALID_VOLUME_ID &&
+            reader.UnregisterReadImage(0) == ErrorCode::INVALID_VOLUME_ID &&
+            reader.RegisterReadImage(id + 1, image) == ErrorCode::INVALID_VOLUME_ID &&
+            reader.RegisterReadImage(id, "") == ErrorCode::INVALID_PATH &&
+            reader.RegisterReadImage(id, "absent") == ErrorCode::FILE_NOT_FOUND &&
+            reader.SnapshotReadImageUsage().busy.empty() && !reader.GetRegisteredReadImageCount(),
+            "failed registration leaked state");
+    Check(reader.UnregisterReadImage(id), "unregister before first registration");
+    Check(reader.RegisterReadImage(id, image), "register by explicit path");
+    Require(reader.RegisterReadImage(id, image) == ErrorCode::VOLUME_ALREADY_EXISTS,
+            "duplicate registration replaced existing index");
     std::string output;
     Require(reader.ReadAllInodesAndDirectories(id, output) == ErrorCode::INVALID_PATH && output.empty(),
             "exported index without temporary directory");
@@ -148,8 +210,12 @@ void CheckDirectories() {
     Check(reader.SetTempDir("custom/tmp/"), "set temporary directory only for collection");
     Require(reader.AddFileToCollect("input/source", 2) == ErrorCode::INVALID_PATH,
             "implicitly used current directory for input");
-    Check(reader.UnmountVolume(id), "unmount external image");
-    Check(writer.ReleaseVolumeImage(id), "release local image");
+    Check(reader.UnregisterReadImage(id), "unregister external image");
+    Check(reader.UnregisterReadImage(id), "repeat unregister");
+    FileMetadata removed;
+    Require(reader.GetFileMetadata(id, 1, removed) == ErrorCode::VOLUME_NOT_FOUND,
+            "unregister left a stale inode");
+    RemoveImage(writer, id);
 }
 
 // 用末尾的零数据为压缩帧和元数据留空间，其余为确定性高熵数据。
@@ -163,8 +229,14 @@ void Generate(const std::string& scenario, uint64_t capacity, size_t count) {
         out.open("input/" + std::to_string(id), std::ios::binary);
         while (bytes) {
             const auto n = std::min(bytes, MiB);
-            if (zeroTail && bytes == MiB) std::fill(block.begin(), block.end(), 0);
-            else std::generate(block.begin(), block.end(), [&] { return rng(); });
+            std::generate(block.begin(), block.end(), [&] { return rng(); });
+            if (zeroTail) {
+                // V4 记录与帧头长度不会随测试规模缩小，尾部留出相应元数据空间。
+                const uint64_t padding = !scaled ? MiB :
+                    (scenario == "mixed" ? ScaleBytes(MiB) + 8192 : capacity / count);
+                const auto start = bytes > padding ? std::min(n, bytes - padding) : 0;
+                std::memset(reinterpret_cast<char*>(block.data()) + start, 0, n - start);
+            }
             out.write(reinterpret_cast<const char*>(block.data()), n);
             bytes -= n;
         }
@@ -172,11 +244,11 @@ void Generate(const std::string& scenario, uint64_t capacity, size_t count) {
     };
     if (scenario == "mixed" || scenario == "cross") {
         writeFile(1, scenario == "cross" ? capacity + 1 : capacity, scenario == "mixed");
-        writeFile(2, MiB / 2, false);
+        writeFile(2, scaled ? ScaleBytes(MiB / 2) : MiB / 2, false);
         writeFile(3, 0, false);
     } else {
-        // 1 MiB 文件较多时，按每 GiB 一个零数据文件为归档元数据和索引留空间。
-        const size_t zeroTails = scenario == "small" ? capacity >> 30 : 1;
+        // 缩放后仍有 10240 份定长记录与归档元数据，约需 2 MB，预留 240 个小文件的空间。
+        const size_t zeroTails = scenario == "small" ? (scaled ? 240 : capacity >> 30) : 1;
         for (size_t i = 1; i <= count; ++i) writeFile(i, capacity / count, i > count - zeroTails);
     }
 }
@@ -305,6 +377,508 @@ void Verify(const std::string& path, const std::string& original, uint64_t inode
     }
 }
 
+void CheckIndependentPools() {
+    VolumeManagerOptions options;
+    options.volume_size = MiB;
+    options.write_worker_thread_count = 1;
+    options.read_worker_thread_count = 1;
+    options.slices.threshold_bytes = options.slices.slice_bytes = 64 * 1024;
+    VolumeManager vm(options);
+    ConfigureDirectories(vm);
+    std::ofstream("input/ordinary") << "first volume";
+    std::ofstream("input/sliced") << std::string(100 * 1024, 's');
+    Check(vm.AddFileToCollect("ordinary", 1), "collect first volume");
+    Check(vm.ForceSeal(), "seal first volume");
+    const auto first = AssembleLocal(vm);
+
+    // 单帧无需扫描帧头，首次 pread 由唯一的解压线程执行。
+    std::string path;
+    pause_next_pread = true;
+    auto reading = std::async(std::launch::async, [&] { return vm.ReadFile(first, 1, path); });
+    Require(read_started.get_future().wait_for(std::chrono::seconds(10)) == std::future_status::ready,
+            "read worker did not start");
+    const auto active = vm.SnapshotReadImageUsage();
+    Require(active.busy.count(first) && active.required.count(first) &&
+            vm.UnregisterReadImage(first) == ErrorCode::VOLUME_BUSY && fs::exists(Image(first)),
+            "unregistered a busy volume");
+    Check(vm.AddFilesToCollect({"ordinary", "sliced"}, {2, 3}), "collect while read is blocked");
+    Check(vm.ForceSeal(), "seal while read is blocked");
+    resume_read.set_value();
+    Check(reading.get(), "read worker timed out waiting for independent write pool");
+    const auto completed = vm.SnapshotReadImageUsage();
+    Require(completed.busy.empty() && completed.required.empty(), "read completion leaked references");
+    Verify(path, "input/ordinary", 1, first, 1);
+    fs::remove(path);
+    RemoveImage(vm, first);
+
+    const auto second = AssembleLocal(vm);
+    Check(vm.ReadFile(second, 3, path), "read concurrent sliced write");
+    Verify(path, "input/sliced", 3, second, 2);
+    fs::remove_all(path);
+    RemoveImage(vm, second);
+}
+
+// 只记录回调。各用例通过真实镜像和公开接口改变任务状态。
+struct ReadReceiver final : IReadReporter {
+    std::mutex mutex;
+    std::condition_variable changed;
+    std::vector<std::vector<uint64_t>> requests;
+    std::unordered_map<uint64_t, ReadReport> reports;
+    size_t completions = 0;
+    std::function<ErrorCode(const std::vector<uint64_t>&)> load;
+    std::function<ErrorCode(const ReadReport&)> finish;
+
+    ErrorCode OnVolumesRequired(const std::vector<uint64_t>& ids) override {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            requests.push_back(ids);
+            changed.notify_all();
+        }
+        return load ? load(ids) : ErrorCode::SUCCESS;
+    }
+
+    ErrorCode OnReadFinished(const ReadReport& report) override {
+        const auto result = finish ? finish(report) : ErrorCode::SUCCESS;
+        std::lock_guard<std::mutex> lock(mutex);
+        reports.emplace(report.task_id, report);
+        ++completions;
+        changed.notify_all();
+        return result;
+    }
+
+    void ExpectRequest(size_t index, std::vector<uint64_t> expected) {
+        std::unique_lock<std::mutex> lock(mutex);
+        Require(changed.wait_for(lock, std::chrono::seconds(5), [&] { return requests.size() > index; }),
+                "missing load request " + std::to_string(index));
+        auto ids = requests[index];
+        std::sort(ids.begin(), ids.end());
+        Require(ids == expected, "incorrect volume request " + std::to_string(index));
+    }
+
+    ReadReport Wait(uint64_t id, ErrorCode expected) {
+        std::unique_lock<std::mutex> lock(mutex);
+        Require(changed.wait_for(lock, std::chrono::seconds(5), [&] { return reports.count(id); }),
+                "missing read result " + std::to_string(id));
+        auto report = reports.at(id);
+        Require(report.result == expected, "task " + std::to_string(id) + ": " + GetErrorMessage(report.result));
+        if (expected != ErrorCode::SUCCESS)
+            Require(!report.file_size && report.prepared_path.empty(), "failed read handed off an output");
+        return report;
+    }
+};
+
+VolumeManagerOptions ReadOptions(size_t workers) {
+    auto opts = scaled ? ScaledOptions() : VolumeManagerOptions{};
+    opts.read_worker_thread_count = workers;
+    if (scaled) return opts;
+    opts.write_worker_thread_count = 2;
+    opts.volume_size = 3 * MiB / 2;
+    opts.slices.slice_bytes = opts.slices.threshold_bytes = MiB;
+    return opts;
+}
+
+void PauseRead(VolumeManager& vm, uint64_t id, uint64_t inode = 1) {
+    read_started = std::promise<void>();
+    resume_read = std::promise<void>();
+    pause_next_pread = true;
+    Check(vm.SubmitRead(1, id, inode), "submit blocked file");
+    Require(read_started.get_future().wait_for(std::chrono::seconds(5)) == std::future_status::ready,
+            "asynchronous read did not start");
+}
+
+void CheckReadDispatch(uint64_t first, uint64_t second) {
+    ReadReceiver receiver, replacement;
+    {
+        VolumeManager vm(ReadOptions(1));
+        Require(vm.SubmitRead(1, first, 1) == ErrorCode::MANAGER_NOT_READY, "missing reporter");
+        vm.SetReadReporter(&receiver);
+        Require(vm.SubmitRead(1, first, 1) == ErrorCode::INVALID_PATH, "missing read directory");
+        ConfigureDirectories(vm);
+        Require(vm.SubmitRead(0, first, 1) == ErrorCode::INVALID_PARAMETER &&
+                vm.SubmitRead(1, first, 0) == ErrorCode::INVALID_PARAMETER &&
+                vm.SubmitRead(1, 0, 1) == ErrorCode::INVALID_VOLUME_ID &&
+                vm.NotifyVolumeLoadFailed(first, ErrorCode::SUCCESS) == ErrorCode::INVALID_PARAMETER &&
+                vm.NotifyVolumeLoadFailed(first, ErrorCode::IO_ERROR) == ErrorCode::VOLUME_NOT_FOUND &&
+                vm.CancelRead(123) == ErrorCode::TASK_NOT_FOUND, "invalid async input accepted");
+        Check(vm.RegisterReadImage(first, Image(first)), "register first");
+        Check(vm.RegisterReadImage(second, Image(second)), "register second");
+        receiver.load = [&](const std::vector<uint64_t>& ids) {
+            return vm.RegisterReadImage(ids.at(0), Image(ids.at(0)));
+        };
+        receiver.finish = [&](const ReadReport& report) {
+            if (vm.CancelRead(report.task_id) != ErrorCode::TASK_ALREADY_FINISH)
+                throw std::runtime_error("cancelled during handoff");
+            if (vm.StopAsyncReads() != ErrorCode::INVALID_PARAMETER)
+                throw std::runtime_error("stopped from a read callback");
+            return ErrorCode::SUCCESS;
+        };
+        PauseRead(vm, first);
+        Require(vm.SubmitRead(1, second, 3) == ErrorCode::INVALID_PARAMETER, "duplicate id accepted");
+        Check(vm.SubmitRead(2, second, 3), "queue cancelled file");
+        Check(vm.SubmitRead(3, second, 3), "queue multi-frame file");
+        const auto usage = vm.SnapshotReadImageUsage();
+        Require(usage.required.size() == 2 && usage.required.count(second) &&
+                usage.busy.size() == 1 && usage.busy.count(first), "queued file pinned early");
+        Check(vm.UnregisterReadImage(second), "evict queued image");
+        Check(vm.CancelRead(2), "cancel queued");
+        Check(vm.CancelRead(1), "cancel in flight");
+        Require(vm.UnregisterReadImage(first) == ErrorCode::VOLUME_BUSY, "cancel released live source");
+        vm.SetReadReporter(&replacement);
+        Check(vm.SetReadDir("other"), "switch output root");
+        resume_read.set_value();
+        receiver.Wait(1, ErrorCode::TASK_CANCELLED);
+        receiver.Wait(2, ErrorCode::TASK_CANCELLED);
+        receiver.ExpectRequest(0, {second});
+        const auto report = receiver.Wait(3, ErrorCode::SUCCESS);
+        Require(report.volume_id == second && report.inode_id == 3 && report.file_size == fs::file_size("input/multi") &&
+                fs::path(report.prepared_path).parent_path() == "read", "lost submit-time context");
+        Verify(report.prepared_path, "input/multi", 3, second, scaled ? 5 : 2);
+        PreparedFile prepared;
+        Check(prepared.Open(report.prepared_path), "open async manifest");
+        Require(prepared.task_id() == 3, "wrong async manifest task id");
+        Check(prepared.Remove(), "release accepted async manifest");
+        Check(vm.SubmitRead(4, first, 1000), "submit missing inode");
+        replacement.Wait(4, ErrorCode::INODE_NOT_FOUND);
+        vm.SetReadReporter(nullptr);
+        Require(vm.SubmitRead(5, first, 1) == ErrorCode::MANAGER_NOT_READY, "detached reporter accepted");
+    }
+    Require(receiver.completions == 3 && receiver.requests.size() == 1 && replacement.completions == 1 &&
+            fs::is_empty("read"), "duplicate result or cancelled output leaked");
+}
+
+void CheckParallelReads(uint64_t id) {
+    ReadReceiver receiver;
+    {
+        auto options = ReadOptions(2);
+        options.read_processing_bytes = 0; // 专项验证两名读者并行，另有单额度限流用例。
+        VolumeManager vm(options);
+        ConfigureDirectories(vm);
+        vm.SetReadReporter(&receiver);
+        Check(vm.RegisterReadImage(id, Image(id)), "register parallel reads");
+        PauseRead(vm, id);
+        Check(vm.SubmitRead(2, id, 2), "parallel second file");
+        const auto report = receiver.Wait(2, ErrorCode::SUCCESS);
+        Verify(report.prepared_path, "input/two", 2, id, 1);
+        Require(vm.UnregisterReadImage(id) == ErrorCode::VOLUME_BUSY, "lost other reader's pin");
+        resume_read.set_value();
+        auto first = receiver.Wait(1, ErrorCode::SUCCESS);
+        Check(vm.UnregisterReadImage(id), "release after parallel reads");
+        Verify(first.prepared_path, "input/one", 1, id, 1);
+        fs::remove(first.prepared_path);
+        fs::remove(report.prepared_path);
+        Check(vm.RegisterReadImage(id, Image(id)), "register for queue stress");
+        for (uint64_t i = 3; i <= 514; ++i) Check(vm.SubmitRead(i, id, 9999), "submit queue stress");
+        for (uint64_t i = 3; i <= 514; ++i) receiver.Wait(i, ErrorCode::INODE_NOT_FOUND);
+        auto usage = vm.SnapshotReadImageUsage();
+        Require(usage.busy.empty() && usage.required.empty(), "dispatch leaked volume references");
+    }
+    Require(receiver.completions == 514 && receiver.requests.empty(), "unexpected parallel read report");
+}
+
+void CheckReadFailures(uint64_t id, uint64_t raw) {
+    ReadReceiver receiver;
+    ReadReport thrown{};
+    receiver.load = [](const std::vector<uint64_t>& ids) {
+        if (ids.front() == 95) return ErrorCode::IO_ERROR;
+        if (ids.front() == 96) throw std::runtime_error("load callback failure");
+        return ErrorCode::SUCCESS;
+    };
+    receiver.finish = [&](const ReadReport& report) {
+        if (report.task_id == 1) return ErrorCode::IO_ERROR;
+        if (report.task_id == 9) {
+            thrown = report;
+            throw std::runtime_error("raw handoff failure");
+        }
+        return ErrorCode::SUCCESS;
+    };
+    {
+        VolumeManager vm(ReadOptions(1));
+        ConfigureDirectories(vm);
+        vm.SetReadReporter(&receiver);
+        Check(vm.RegisterReadImage(id, Image(id)), "register rejected output");
+        Check(vm.SubmitRead(1, id, 3), "submit rejected output");
+        auto rejected = receiver.Wait(1, ErrorCode::SUCCESS);
+        // 单线程串行执行，第二次读取同一文件必须在拒收清理后成功。
+        Check(vm.SubmitRead(2, id, 3), "repeat after rejection");
+        auto accepted = receiver.Wait(2, ErrorCode::SUCCESS);
+        Require(rejected.prepared_path == accepted.prepared_path, "changed prepared path");
+        fs::remove_all(accepted.prepared_path);
+        Check(vm.RegisterReadImage(raw, Image(raw)), "register raw output");
+        Check(vm.SubmitRead(9, raw, 1), "throw in raw handoff");
+        Check(vm.SubmitRead(10, raw, 1), "repeat after throwing handoff");
+        auto retried = receiver.Wait(10, ErrorCode::SUCCESS);
+        Require(thrown.task_id == 9 && thrown.result == ErrorCode::SUCCESS &&
+                retried.prepared_path == thrown.prepared_path, "raw handoff leaked output");
+        fs::remove(retried.prepared_path);
+        Check(vm.SubmitRead(3, 91, 3), "submit load failure");
+        receiver.ExpectRequest(0, {91});
+        Check(vm.NotifyVolumeLoadFailed(91, ErrorCode::IO_ERROR), "load failed");
+        receiver.Wait(3, ErrorCode::IO_ERROR);
+        Check(vm.SubmitRead(4, 92, 3), "submit cancelled wait");
+        receiver.ExpectRequest(1, {92});
+        Check(vm.CancelRead(4), "cancel waiting");
+        receiver.Wait(4, ErrorCode::TASK_CANCELLED);
+        Check(vm.SubmitRead(7, 95, 3), "reject load");
+        receiver.Wait(7, ErrorCode::IO_ERROR);
+        Check(vm.SubmitRead(8, 96, 3), "throw in load callback");
+        receiver.Wait(8, ErrorCode::READ_FAILED);
+        Check(vm.SubmitRead(5, 93, 3), "submit shutdown wait");
+        receiver.ExpectRequest(4, {93});
+        Check(vm.SubmitRead(6, 94, 3), "worker free while missing");
+        receiver.ExpectRequest(5, {94});
+    }
+    receiver.Wait(5, ErrorCode::TASK_CANCELLED);
+    receiver.Wait(6, ErrorCode::TASK_CANCELLED);
+    // 抛出异常的第 9 号任务未进入接收方的完成表。
+    Require(receiver.completions == 9 && fs::is_empty("read"), "shutdown missed a task or leaked files");
+}
+
+void CheckAsyncCrossVolume(uint64_t small) {
+    Receiver pack;
+    ReadReceiver reader;
+    VolumeManager vm(ReadOptions(2));
+    ConfigureDirectories(vm);
+    vm.SetPackReporter(&pack);
+    vm.SetReadReporter(&reader);
+    std::mt19937_64 rng(42);
+    const uint32_t frames = scaled ? 321 : 3;
+    const auto frame = ReadOptions(2).slices.slice_bytes;
+    {
+        std::vector<uint64_t> bytes(frame / sizeof(uint64_t));
+        std::ofstream out("input/three", std::ios::binary);
+        for (uint32_t i = 0; i < frames; ++i) {
+            std::generate(bytes.begin(), bytes.end(), [&] { return rng(); });
+            out.write(reinterpret_cast<const char*>(bytes.data()), frame);
+        }
+    }
+    Check(vm.AddFileToCollect("three", 8, ArchiveBytes(8)), "collect three volumes");
+    Check(vm.ForceSeal(), "seal three volumes");
+    const auto middle = firstVolume + 1, tail = firstVolume + 2;
+    Require(pack.next == tail + 1, "expected three volumes");
+    for (auto id = firstVolume; id <= tail; ++id) Assemble(Received(id), id);
+
+    // 单工作线程且全部镜像可用。跨卷文件处理完第一卷后应让已经排队的小文件先完成。
+    {
+        std::vector<uint64_t> order;
+        ReadReceiver fifo;
+        fifo.finish = [&](const ReadReport& report) {
+            order.push_back(report.task_id);
+            return ErrorCode::SUCCESS;
+        };
+        VolumeManager serial(ReadOptions(1));
+        ConfigureDirectories(serial);
+        serial.SetReadReporter(&fifo);
+        for (auto id : {firstVolume, middle, tail, small})
+            Check(serial.RegisterReadImage(id, Image(id)), "register FIFO fixture");
+        PauseRead(serial, tail, 8);
+        Check(serial.SubmitRead(2, small, 1), "queue short read");
+        resume_read.set_value();
+        const auto short_read = fifo.Wait(2, ErrorCode::SUCCESS);
+        const auto long_read = fifo.Wait(1, ErrorCode::SUCCESS);
+        Require(order == std::vector<uint64_t>{2, 1}, "cross-volume file monopolized worker");
+        Verify(long_read.prepared_path, "input/three", 8, tail, frames);
+        fs::remove_all(long_read.prepared_path);
+        fs::remove(short_read.prepared_path);
+    }
+
+    Check(vm.SubmitRead(1, tail, 8), "submit missing tail");
+    reader.ExpectRequest(0, {tail});
+    Check(vm.RegisterReadImage(tail, Image(tail)), "load tail");
+    reader.ExpectRequest(1, {firstVolume, middle});
+    Check(vm.NotifyVolumeLoadFailed(middle, ErrorCode::READ_FAILED), "fail partial restore");
+    reader.Wait(1, ErrorCode::READ_FAILED);
+    Require(fs::is_empty("read") && vm.SnapshotReadImageUsage().required.empty(), "partial restore leaked");
+
+    Check(vm.SubmitRead(2, tail, 8), "retry cross-volume read");
+    reader.ExpectRequest(2, {firstVolume, middle});
+    RemoveImage(vm, tail);
+    Check(vm.RegisterReadImage(middle, Image(middle)), "load middle before front");
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    for (;;) {
+        const auto usage = vm.SnapshotReadImageUsage();
+        if (usage.required.size() == 1 && usage.required.count(firstVolume) && usage.busy.empty()) break;
+        Require(std::chrono::steady_clock::now() < deadline, "middle volume stalled");
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    RemoveImage(vm, middle);
+    Check(vm.RegisterReadImage(firstVolume, Image(firstVolume)), "load front last");
+    const auto report = reader.Wait(2, ErrorCode::SUCCESS);
+    RemoveImage(vm, firstVolume);
+    Require(report.file_size == frames * frame && report.volume_id == tail &&
+            reader.requests.size() == 3 && reader.completions == 2, "incorrect cross-volume completion");
+    Verify(report.prepared_path, "input/three", 8, tail, frames);
+    fs::remove_all(report.prepared_path);
+}
+
+void RemovePrepared(const std::string& path) {
+    PreparedFile file;
+    Check(file.Open(path), "open before removal");
+    Check(file.Remove(), "remove prepared output");
+    std::string data;
+    Require(!fs::exists(path) && file.slices().empty() &&
+            file.ReadRange(0, 1, data) == ErrorCode::INVALID_PARAMETER, "stale prepared index");
+    Check(file.Remove(), "repeat removal");
+}
+
+void CheckPreparedRemoval(uint64_t first, uint64_t second) {
+    VolumeManager vm(ReadOptions(2));
+    ConfigureDirectories(vm);
+    Check(vm.RegisterReadImage(first, Image(first)), "register raw and empty");
+    Check(vm.RegisterReadImage(second, Image(second)), "register slices");
+    std::string path;
+    Check(vm.ReadFile(first, 1, path), "restore raw");
+    PreparedFile old;
+    Check(old.Open(path), "retain original identity");
+    fs::rename(path, path + ".previous");
+    Check(vm.ReadFile(first, 1, path), "restore replacement");
+    Require(old.Remove() == ErrorCode::INVALID_PATH && fs::exists(path), "removed replacement raw file");
+    RemovePrepared(path);
+    fs::rename(path + ".previous", path);
+    RemovePrepared(path);
+
+    Check(vm.ReadFile(first, 4, path), "restore empty file");
+    Require(fs::is_regular_file(path + "/manifest"), "empty output missing manifest");
+    RemovePrepared(path);
+
+    Check(vm.ReadFile(second, 3, path), "restore directory");
+    PreparedFile prepared;
+    Check(prepared.Open(path), "open directory");
+    fs::create_symlink(fs::absolute("input/one"), path + "/unexpected");
+    Require(prepared.Remove() == ErrorCode::INVALID_PATH && fs::exists(path + "/manifest") &&
+            fs::exists(path + "/slice_0.raw") && fs::exists("input/one"), "removed unrelated content");
+    fs::remove(path + "/unexpected");
+    Check(prepared.Remove(), "retry after removing unrelated entry");
+    Require(!fs::exists(path) && fs::is_empty("read"), "directory not released");
+}
+
+// 占住唯一工作线程以确定性地积累一批缺卷，同时检查首次申请者取消后的接替。
+void CheckSharedLoads(uint64_t first, uint64_t second) {
+    ReadReceiver reader;
+    VolumeManager vm(ReadOptions(1));
+    ConfigureDirectories(vm);
+    vm.SetReadReporter(&reader);
+    Check(vm.RegisterReadImage(first, Image(first)), "register blocker");
+    PauseRead(vm, first);
+    Check(vm.SubmitRead(2, second, 3), "first waiting task");
+    Check(vm.SubmitRead(3, second, 3), "second waiting task");
+    Check(vm.CancelRead(2), "cancel load initiator");
+    Check(vm.SubmitRead(4, 77, 1), "shared failure A");
+    Check(vm.SubmitRead(5, 77, 2), "shared failure B");
+    resume_read.set_value();
+    reader.ExpectRequest(0, {77, second});
+    Check(vm.SubmitRead(6, 77, 3), "join active load");
+    Check(vm.NotifyVolumeLoadFailed(77, ErrorCode::FILE_NOT_FOUND), "notify shared load failure");
+    Check(vm.RegisterReadImage(second, Image(second)), "load remaining volume");
+    RemovePrepared(reader.Wait(1, ErrorCode::SUCCESS).prepared_path);
+    reader.Wait(2, ErrorCode::TASK_CANCELLED);
+    RemovePrepared(reader.Wait(3, ErrorCode::SUCCESS).prepared_path);
+    for (auto id : {4, 5, 6}) reader.Wait(id, ErrorCode::FILE_NOT_FOUND);
+    Check(vm.UnregisterReadImage(first), "evict first");
+    Check(vm.SubmitRead(7, first, 1), "join first file");
+    reader.ExpectRequest(1, {first});
+    Check(vm.SubmitRead(8, first, 2), "join second file");
+    Check(vm.RegisterReadImage(first, Image(first)), "wake both files");
+    RemovePrepared(reader.Wait(7, ErrorCode::SUCCESS).prepared_path);
+    RemovePrepared(reader.Wait(8, ErrorCode::SUCCESS).prepared_path);
+    Check(vm.StopAsyncReads(), "stop shared reads");
+    Require(reader.requests.size() == 2 && reader.completions == 8 &&
+            vm.SnapshotReadImageUsage().required.empty(), "duplicate request or stale waiters");
+}
+
+void CheckReadBudget(uint64_t first, uint64_t second) {
+    auto options = ReadOptions(4);
+    if (!scaled) options.read_processing_bytes = 64 * 1024;
+    ReadReceiver reader;
+    VolumeManager vm(options);
+    ConfigureDirectories(vm);
+    vm.SetReadReporter(&reader);
+    Check(vm.RegisterReadImage(first, Image(first)), "budget raw");
+    Check(vm.RegisterReadImage(second, Image(second)), "budget slices");
+    PauseRead(vm, first);
+    Check(vm.SubmitRead(2, second, 3), "queued for budget");
+    Check(vm.CancelRead(2), "cancel before budget");
+    reader.Wait(2, ErrorCode::TASK_CANCELLED);
+    const auto active = vm.GetReadProcessingMemoryStats();
+    Require(active.limit_bytes == options.read_processing_bytes && active.reserved_bytes == active.limit_bytes &&
+            !vm.GetProcessingMemoryStats().reserved_bytes && !vm.SnapshotReadImageUsage().busy.count(second),
+            "read processing budget isolation");
+    std::string restored;
+    auto sync = std::async(std::launch::async, [&] { return vm.ReadFile(second, 3, restored); });
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!vm.SnapshotReadImageUsage().required.count(second)) {
+        Require(std::chrono::steady_clock::now() < deadline, "sync read not admitted");
+        std::this_thread::yield();
+    }
+    const bool blocked = !vm.SnapshotReadImageUsage().busy.count(second) &&
+                         sync.wait_for(std::chrono::milliseconds(0)) == std::future_status::timeout;
+    resume_read.set_value();
+    Check(sync.get(), "sync after budget release");
+    Require(blocked, "sync bypassed read budget");
+    RemovePrepared(restored);
+    RemovePrepared(reader.Wait(1, ErrorCode::SUCCESS).prepared_path);
+    const auto stats = vm.GetReadProcessingMemoryStats();
+    Require(!stats.reserved_bytes && stats.peak_bytes == stats.limit_bytes, "read budget not returned");
+    std::cout << "read_limit_bytes=" << stats.limit_bytes << " read_peak_bytes=" << stats.peak_bytes << "\n";
+
+    options.read_processing_bytes = 1;
+    VolumeManager tiny(options);
+    ConfigureDirectories(tiny);
+    tiny.SetReadReporter(&reader);
+    Require(tiny.SubmitRead(10, first, 1) == ErrorCode::OUT_OF_MEMORY &&
+            tiny.ReadFile(first, 1, restored) == ErrorCode::OUT_OF_MEMORY &&
+            tiny.SnapshotReadImageUsage().required.empty(), "impossible budget stalled or leaked");
+}
+
+void CheckReadShutdown(uint64_t first) {
+    ReadReceiver reader;
+    VolumeManager vm(ReadOptions(4));
+    ConfigureDirectories(vm);
+    vm.SetReadReporter(&reader);
+    Check(vm.RegisterReadImage(first, Image(first)), "shutdown raw");
+    Check(vm.SubmitRead(2, 55, 1), "missing at shutdown");
+    reader.ExpectRequest(0, {55});
+    PauseRead(vm, first);
+    auto stop = std::async(std::launch::async, [&] { return vm.StopAsyncReads(); });
+    reader.Wait(2, ErrorCode::TASK_CANCELLED);
+    const bool draining = stop.wait_for(std::chrono::milliseconds(0)) == std::future_status::timeout &&
+                          vm.UnregisterReadImage(first) == ErrorCode::VOLUME_BUSY;
+    resume_read.set_value();
+    Check(stop.get(), "drain shutdown");
+    reader.Wait(1, ErrorCode::TASK_CANCELLED);
+    Check(vm.StopAsyncReads(), "repeat shutdown");
+    const auto usage = vm.SnapshotReadImageUsage();
+    Require(draining && reader.completions == 2 && usage.busy.empty() && usage.required.empty() &&
+            !vm.GetReadProcessingMemoryStats().reserved_bytes && fs::is_empty("read") &&
+            vm.SubmitRead(3, 55, 2) == ErrorCode::MANAGER_NOT_READY, "shutdown did not drain");
+}
+
+void CheckAsyncReads() {
+    uint64_t first, second;
+    {
+        VolumeManager writer(ReadOptions(1));
+        ConfigureDirectories(writer);
+        std::ofstream("input/one") << "file one";
+        std::ofstream("input/two") << "file two";
+        std::ofstream("input/multi") << std::string((scaled ? 5 : 2) * ReadOptions(1).slices.slice_bytes, 'm');
+        std::ofstream("input/empty");
+        Check(writer.AddFilesToCollect({"one", "two", "empty"}, {1, 2, 4}), "collect async files");
+        Check(writer.ForceSeal(), "seal async files");
+        first = AssembleLocal(writer);
+        Check(writer.UnregisterReadImage(first), "release first fixture");
+        Check(writer.AddFileToCollect("multi", 3), "collect multi-frame file");
+        Check(writer.ForceSeal(), "seal multi-frame file");
+        second = AssembleLocal(writer);
+    }
+    CheckReadDispatch(first, second);
+    CheckParallelReads(first);
+    CheckReadFailures(second, first);
+    CheckSharedLoads(first, second);
+    CheckReadBudget(first, second);
+    CheckReadShutdown(first);
+    CheckPreparedRemoval(first, second);
+    CheckAsyncCrossVolume(first);
+}
+
 void CheckPackSelector() {
     constexpr uint64_t header = VOLUME_METADATA_SIZE;
     const std::vector<Candidate> snapshot{
@@ -387,14 +961,13 @@ void CheckMetadata() {
     vm.SetPackReporter(nullptr);
     Check(vm.ForceSeal(), "retry metadata");
     const auto id = AssembleLocal(vm);
-    const auto image = vm.mounted_volume_paths_.at(id);
-    Require(image == Image(id), "wrong image directory");
-    Require(vm.mounted_volumes_.at(id).version == 4 && fs::file_size(image) == pending + 64,
+    const auto image = Image(id);
+    Require(ReadHeader(id).version == 4 && fs::file_size(image) == pending + 64,
             "image version or size mismatch");
     Check(vm.GetFileMetadata(id, 5, decoded), "immediate lookup");
     Require(decoded.global_metadata == original.global_metadata, "lost metadata on bind failure");
-    Check(vm.UnmountVolume(id), "unmount metadata");
-    Check(vm.MountVolume(image), "remount metadata");
+    Check(vm.UnregisterReadImage(id), "unmount metadata");
+    Check(vm.RegisterReadImage(id, image), "remount metadata");
     Check(vm.GetFileMetadata(id, 5, decoded), "remounted lookup");
     Require(decoded.global_metadata == original.global_metadata, "remount changed opaque bytes");
     std::string output;
@@ -407,12 +980,13 @@ void CheckMetadata() {
     Check(vm.ReadFile(id, 5, output), "opaque data restore");
     Verify(output, "input/opaque source", 5, id, 1);
     fs::remove(output);
-    Check(vm.UnmountVolume(id), "unmount before corruption");
+    Check(vm.UnregisterReadImage(id), "unmount before corruption");
     std::fstream corrupt(image, std::ios::in | std::ios::out | std::ios::binary);
     corrupt.seekp(64 + FILE_METADATA_FIXED_SIZE);
     corrupt.write(reinterpret_cast<const char*>(&bad), sizeof(bad));
     corrupt.close();
-    Require(vm.MountVolume(image) == ErrorCode::INVALID_VOLUME_FORMAT && !vm.GetMountedVolumeCount(),
+    Require(vm.RegisterReadImage(id, image) == ErrorCode::INVALID_VOLUME_FORMAT &&
+            vm.SnapshotReadImageUsage().busy.empty() && !vm.GetRegisteredReadImageCount(),
             "mount accepted out-of-bounds opaque field");
 }
 
@@ -452,7 +1026,8 @@ void CheckBundleDelivery() {
     options.volume_size = MiB;
     options.pack_factor = 1;
     options.max_raw_cache_bytes = 0;
-    options.worker_thread_count = 1;
+    options.write_worker_thread_count = 1;
+    options.read_worker_thread_count = 1;
     VolumeManager vm(options);
     ConfigureDirectories(vm);
     vm.SetPackReporter(&receiver);
@@ -463,7 +1038,7 @@ void CheckBundleDelivery() {
     Require(vm.GetPoolBytes() > 0, "automatic bundle staging failed");
     const auto file = vm.pack_pool_.at(90).file;
     Require(vm.ForceSeal() == ErrorCode::IO_ERROR && receiver.calls == 1 &&
-            !vm.GetTempBytes() && !vm.GetMountedVolumeCount() && fs::is_empty("tmp"),
+            !vm.GetTempBytes() && !vm.GetRegisteredReadImageCount() && fs::is_empty("tmp"),
             "unconfirmed delivery charged or mounted");
     const std::string directory = Received(firstVolume);
     const auto part = directory + "/0.zst";
@@ -489,12 +1064,12 @@ void CheckBundleDelivery() {
     bytes.back() ^= 1;
     Check(AsyncWriteAll(manifest, bytes), "repair extent");
     Assemble(directory, firstVolume);
-    Check(vm.MountVolume(Image(firstVolume)), "mount after acknowledgement");
+    Check(vm.RegisterReadImage(firstVolume, Image(firstVolume)), "mount after acknowledgement");
     std::string output;
     Check(vm.ReadFile(firstVolume, 90, output), "read assembled volume");
     Verify(output, "input/bundle", 90, firstVolume, 1);
     fs::remove(output);
-    Check(vm.ReleaseVolumeImage(firstVolume), "release after acknowledgement");
+    RemoveImage(vm, firstVolume);
 }
 
 void CheckMemoryCollect() {
@@ -503,7 +1078,8 @@ void CheckMemoryCollect() {
     VolumeManagerOptions options;
     options.volume_size = MiB;
     options.max_raw_cache_bytes = payload.size();
-    options.worker_thread_count = 2;
+    options.write_worker_thread_count = 2;
+    options.read_worker_thread_count = 2;
     VolumeManager vm(options);
     CollectHandle file, other;
     const auto invalid = ErrorCode::INVALID_PARAMETER;
@@ -559,7 +1135,7 @@ void CheckMemoryCollect() {
         Require(result == (inode == 1 ? payload : ""), "memory payload mismatch");
         fs::remove_all(path);
     }
-    Check(vm.ReleaseVolumeImage(volume), "release memory image");
+    RemoveImage(vm, volume);
 
     Check(vm.SetInputFileDir("input"), "enable local input");
     std::ofstream("input/local") << "a";
@@ -585,7 +1161,7 @@ void CheckMemoryCollect() {
     Require(!vm.GetCacheSize() && !vm.GetCacheReservedBytes() && vm.GetPoolBytes(),
             "cache shrink did not release memory");
     Check(vm.ForceSeal(), "seal mixed inputs");
-    Check(vm.ReleaseVolumeImage(AssembleLocal(vm)), "release mixed inputs");
+    RemoveImage(vm, AssembleLocal(vm));
 
     // 验证正常文件按顺序接收、额度复用、暂存失败重试以及管理器先销毁的情形。
     options.max_raw_cache_bytes = MiB;
@@ -611,7 +1187,7 @@ void CheckMemoryCollect() {
                 fs::remove(collision), "failed compression lost cached data or quota");
         Check(writer.AbortCollect(other), "release before retry");
         Check(writer.ForceSeal(), "seal retry");
-        Check(writer.ReleaseVolumeImage(AssembleLocal(writer)), "release retry");
+        RemoveImage(writer, AssembleLocal(writer));
         Check(writer.BeginCollect(2, 1, {}, other), "second reservation");
         Check(writer.BeginCollect(3, MiB / 2, {}, file), "retry after seal");
         other = std::move(file);
@@ -683,7 +1259,8 @@ void CheckAutomaticCompression() {
     options.volume_size = MiB;
     options.max_raw_cache_bytes = MiB;
     options.pack_factor = 1;
-    options.worker_thread_count = 1;
+    options.write_worker_thread_count = 1;
+    options.read_worker_thread_count = 1;
     VolumeManager vm(options);
     Check(vm.SetTempDir("tmp"), "automatic temp");
     Check(vm.SetReadDir("read"), "automatic read");
@@ -705,7 +1282,7 @@ void CheckAutomaticCompression() {
     for (uint64_t inode : {1, 2}) {
         const auto volume = firstVolume + inode - 1;
         Assemble(Received(volume), volume);
-        Check(vm.MountVolume(Image(volume)), "mount automatic volume");
+        Check(vm.RegisterReadImage(volume, Image(volume)), "mount automatic volume");
         std::string path, actual;
         Check(vm.ReadFile(volume, inode, path), "read automatic input");
         PreparedFile restored;
@@ -713,7 +1290,7 @@ void CheckAutomaticCompression() {
         Check(restored.ReadRange(0, bytes.size(), actual), "verify automatic input");
         Require(actual == bytes, "wrong automatic input");
         fs::remove_all(path);
-        Check(vm.ReleaseVolumeImage(volume), "release automatic volume");
+        RemoveImage(vm, volume);
     }
 }
 
@@ -733,7 +1310,7 @@ void CheckCache() {
     Require(!vm.GetCacheSize() && vm.GetPoolBytes() > 0, "prior cache not released");
     Check(vm.ForceSeal(), "seal prior data");
     AssembleLocal(vm);
-    for (auto id : vm.GetMountedVolumeIds()) Check(vm.ReleaseVolumeImage(id), "release prior data");
+    for (auto id : vm.GetRegisteredReadImageIds()) RemoveImage(vm, id);
 
     // 第三个文件恰好越界一个字节。预先占用其暂存路径，验证前一组不会留在池里。
     const std::vector<std::string> names{"block", "block", "byte"};
@@ -751,13 +1328,13 @@ void CheckCache() {
     std::vector<uint8_t> saved;
     Check(AsyncReadAll(collision, saved), "save staged entry");
     fs::resize_file(collision, 0);
-    Require(vm.ForceSeal() == ErrorCode::IO_ERROR && !vm.GetMountedVolumeCount() &&
+    Require(vm.ForceSeal() == ErrorCode::IO_ERROR && !vm.GetRegisteredReadImageCount() &&
             OpenFiles() == fds, "link failure leaked directory or descriptor");
     Check(AsyncWriteAll(collision, saved), "restore staged entry");
     Check(vm.ForceSeal(), "seal retry");
     AssembleLocal(vm);
-    Require(vm.GetMountedVolumeCount() == 1 && OpenFiles() == fds, "retry image or descriptor mismatch");
-    const auto volume = vm.GetMountedVolumeIds().front();
+    Require(vm.GetRegisteredReadImageCount() == 1 && OpenFiles() == fds, "retry image or descriptor mismatch");
+    const auto volume = vm.GetRegisteredReadImageIds().front();
     auto restore = [&] {
         std::string path;
         Check(vm.ReadFile(volume, 4, path), "restore block");
@@ -766,7 +1343,7 @@ void CheckCache() {
     };
     restore();
     restore();
-    Check(vm.ReleaseVolumeImage(volume), "release retry");
+    RemoveImage(vm, volume);
     Require(fs::is_empty("tmp") && !vm.GetTempBytes(), "retry cleanup incomplete");
 }
 
@@ -803,7 +1380,7 @@ void CheckProcessingMemory() {
             Verify(path, inode == 5 ? "input/long" : "input/block", inode, volume, inode == 5 ? 6 : 1);
             fs::remove_all(path);
         }
-        Check(vm.ReleaseVolumeImage(volume), "release mixed writes");
+        RemoveImage(vm, volume);
     }
     VolumeManager small(16 * MiB, 3, options, limit - 1);
     ConfigureDirectories(small);
@@ -876,7 +1453,7 @@ void CheckSegments(uint64_t cache) {
     for (auto volume : receiver.volumes) {
         // 前卷拼完立即删除其目录，后卷仍需通过自己的链接读到完整数据。
         Assemble(Received(volume), volume);
-        Check(vm.MountVolume(Image(volume)), "mount segment image");
+        Check(vm.RegisterReadImage(volume, Image(volume)), "mount segment image");
         for (uint64_t id = 1; id <= 24; ++id) {
             FileMetadata m;
             if (vm.GetFileMetadata(volume, id, m) == ErrorCode::INODE_NOT_FOUND) continue;
@@ -885,7 +1462,7 @@ void CheckSegments(uint64_t cache) {
             Verify(path, "input/segment-" + std::to_string(id), id, volume, 1);
             fs::remove(path);
         }
-        Check(vm.ReleaseVolumeImage(volume), "release segment image");
+        RemoveImage(vm, volume);
     }
     Require(seen.size() == 24, "missing segment entries");
 }
@@ -920,7 +1497,7 @@ void CheckCompressionBatchLimits() {
         Verify(path, "input/" + file.file_path, file.inode_id, volume, 1);
         fs::remove(path);
     }
-    Check(vm.ReleaseVolumeImage(volume), "release batch boundaries");
+    RemoveImage(vm, volume);
 }
 
 void CheckBatchRollback() {
@@ -940,8 +1517,8 @@ void CheckBatchRollback() {
     Check(vm.AddFilesToCollect(std::move(files)), "retry rolled back batch");
     Check(vm.ForceSeal(), "seal rolled back batch");
     const auto id = AssembleLocal(vm);
-    Require(vm.mounted_volumes_.at(id).file_count == 640, "incomplete batch after retry");
-    Check(vm.ReleaseVolumeImage(id), "release batch image");
+    Require(ReadHeader(id).file_count == 640, "incomplete batch after retry");
+    RemoveImage(vm, id);
 }
 
 void CheckConcurrentSeal() {
@@ -1034,7 +1611,8 @@ void CheckNetworkSlices() {
     options.slices.window = 3;
     options.max_raw_cache_bytes = 2 * frame;
     options.processing_bytes = frame + ZSTD_compressBound(frame);
-    options.worker_thread_count = 2;
+    options.write_worker_thread_count = 2;
+    options.read_worker_thread_count = 1;
     VolumeManager vm(options);
     SliceCollectHandle file, other;
     RawSliceHandle a, b, c;
@@ -1106,7 +1684,7 @@ void CheckNetworkSlices() {
     Check(restored.ReadRange(0, bytes.size(), result), "read network slices");
     Require(result == bytes && restored.slices().size() == 13, "network frame mismatch");
     fs::remove_all(path);
-    Check(vm.ReleaseVolumeImage(id), "release network image");
+    RemoveImage(vm, id);
 
     // 暂存冲突由调用方排除后直接使用原缓冲区重试。
     Check(vm.BeginSliceCollect(1, frame, {}, file), "begin retry");
@@ -1120,7 +1698,7 @@ void CheckNetworkSlices() {
             fs::file_size(collision) == 1 && fs::remove(collision), "lost failed frame");
     Check(vm.FinishSliceCollect(file), "retry without redownload");
     Check(vm.ForceSeal(), "seal retry");
-    Check(vm.ReleaseVolumeImage(AssembleLocal(vm)), "release retry");
+    RemoveImage(vm, AssembleLocal(vm));
 
     {
         SliceCollectHandle abandoned;
@@ -1149,7 +1727,8 @@ void CheckNetworkSliceResume() {
     options.max_raw_cache_bytes = frame;
     options.slices.slice_bytes = frame;
     options.slices.window = 1;
-    options.worker_thread_count = 1;
+    options.write_worker_thread_count = 1;
+    options.read_worker_thread_count = 2;
     Receiver receiver;
     VolumeManager vm(options);
     Check(vm.SetTempDir("tmp"), "resume temp");
@@ -1201,7 +1780,7 @@ void CheckNetworkSliceResume() {
     const auto tail = firstVolume + 3;
     for (uint64_t id = firstVolume; id <= tail; ++id) {
         Assemble(Received(id), id);
-        Check(vm.MountVolume(Image(id)), "mount resumed image");
+        Check(vm.RegisterReadImage(id, Image(id)), "mount resumed image");
     }
     FileMetadata meta;
     Check(vm.GetFileMetadata(tail, 8, meta), "resumed tail metadata");
@@ -1215,7 +1794,7 @@ void CheckNetworkSliceResume() {
     Require(result == bytes, "resumed payload mismatch");
     fs::remove_all(path);
     for (uint64_t id = firstVolume; id <= tail; ++id)
-        Check(vm.ReleaseVolumeImage(id), "release resumed image");
+        RemoveImage(vm, id);
 }
 
 // 小样本独立覆盖乱序多帧、跨片读取、重复读取、损坏及目录生命周期。
@@ -1302,7 +1881,7 @@ void CheckSlices() {
     Check(vm.GetFileMetadata(id, 3, single), "lookup single frame");
     Require(meta.global_metadata == ArchiveBytes(1) && single.global_metadata.empty(),
             "freshly sealed metadata mismatch");
-    std::fstream image(vm.mounted_volume_paths_.at(id), std::ios::binary | std::ios::in | std::ios::out);
+    std::fstream image(Image(id), std::ios::binary | std::ios::in | std::ios::out);
     // 检查实际写入的每一帧。单帧翻转负载末位，多帧只损坏尾帧校验和，保留帧头和长度。
     for (const auto* record : {&single, &meta}) {
         std::vector<uint8_t> frames(record->compressed_size);
@@ -1337,7 +1916,7 @@ void CheckSlices() {
                 fs::is_empty("read"), "bad frame left a published or partial directory");
     Require(vm.ReadFile(id, 3, path) == ErrorCode::INVALID_VOLUME_FORMAT && path.empty() &&
                 fs::is_empty("read"), "bad single frame left a published or partial file");
-    Check(vm.ReleaseVolumeImage(id), "release corrupt test image");
+    RemoveImage(vm, id);
 }
 
 // 前、尾卷各含一帧。应按全文件的两帧发布目录。
@@ -1367,17 +1946,34 @@ void CheckSingleFrameTail() {
     const auto tail = firstVolume + 1;
     Assemble(Received(firstVolume), firstVolume);
     Assemble(Received(tail), tail);
-    Check(vm.MountVolume(Image(tail)), "mount one-frame tail");
-    FileReadTask task(10002);
     std::string path;
+    FileReadTask task(10002);
+    {
+        FileReadTask abandoned;
+        Require(vm.ReadFile(tail, 8, path, task) == ErrorCode::VOLUME_NOT_FOUND &&
+                vm.ReadFile(tail, 8, path, abandoned) == ErrorCode::VOLUME_NOT_FOUND,
+                "missing entry volume");
+    }
+    auto usage = vm.SnapshotReadImageUsage();
+    Require(usage.required.size() == 1 && usage.required.count(tail) && usage.busy.empty(),
+            "one task dropped another task's demand");
+    Check(vm.RegisterReadImage(tail, Image(tail)), "register one-frame tail");
     Require(vm.ReadFile(tail, 8, path, task) == ErrorCode::VOLUME_NOT_FOUND && path.empty() &&
                 !fs::exists("read/" + Id(tail, 8) + ".raw"), "tail published as single frame");
+    usage = vm.SnapshotReadImageUsage();
+    Require(usage.required.size() == 1 && usage.required.count(firstVolume) && usage.busy.empty(),
+            "completed tail stayed pinned or missing front was lost");
     // 前一轮解压完成的帧随任务保存，补齐前卷时尾卷已被移除。
-    Check(vm.ReleaseVolumeImage(tail), "release decoded tail");
-    Check(vm.MountVolume(Image(firstVolume)), "mount one-frame front");
+    RemoveImage(vm, tail);
+    Check(vm.RegisterReadImage(firstVolume, Image(firstVolume)), "mount one-frame front");
+    Check(vm.UnregisterReadImage(firstVolume), "evict required but idle front");
+    Require(vm.SnapshotReadImageUsage().required.count(firstVolume), "eviction lost demand");
+    Check(vm.RegisterReadImage(firstVolume, Image(firstVolume)), "re-register front");
     Check(vm.ReadFile(tail, 8, path, task), "resume two-frame task");
+    usage = vm.SnapshotReadImageUsage();
+    Require(usage.required.empty() && usage.busy.empty(), "resumed task leaked usage");
     Require(path == "read/" + Id(tail, 8), "wrong two-frame path");
-    Check(vm.ReleaseVolumeImage(firstVolume), "release front");
+    RemoveImage(vm, firstVolume);
     Verify(path, "input/pair", 8, tail, 2);
     fs::remove_all(path);
 }
@@ -1438,19 +2034,24 @@ void Pack(VolumeManager& vm, const std::string& scenario, size_t count) {
     }
     std::cout << "max_cache_after_add_bytes=" << maxCached << std::endl;
     PrintPeak("add");
-    Require(maxCached <= cacheBytes, "raw cache exceeded 256 MiB");
+    Require(maxCached <= (scaled ? ScaledOptions().max_raw_cache_bytes : cacheBytes), "raw cache exceeded limit");
     Check(vm.ForceSeal(), "ForceSeal");
     Require(vm.GetCacheFileCount() == 0 && vm.GetCacheSize() == 0, "raw cache not drained");
     // 同时检查整个写入进程的累计峰值，避免只在返回前降到缓存上限。
-    if (scenario == "bulk" || scenario == "chunked" || scenario == "small")
+    if (scaled) {
+        const auto stats = vm.GetProcessingMemoryStats();
+        Require(!stats.reserved_bytes && stats.peak_bytes <= stats.limit_bytes &&
+                stats.limit_bytes == ScaledOptions().processing_bytes, "scaled write budget exceeded");
+        PrintPeak("seal");
+    } else if (scenario == "bulk" || scenario == "chunked" || scenario == "small")
         Require(PrintPeak("seal") < 4 * cacheBytes, "ordinary packing peak RSS reached 1 GiB");
-    Require(vm.GetMountedVolumeCount() == 0 && vm.GetTempBytes() == 0, "handoff incomplete");
+    Require(vm.GetRegisteredReadImageCount() == 0 && vm.GetTempBytes() == 0, "handoff incomplete");
     Require(fs::is_empty("tmp"), "staging files left behind");
 }
 
 void Restore(VolumeManager& vm, bool cross, size_t count) {
     const auto tail = cross ? firstVolume + 1 : firstVolume;
-    Check(vm.MountVolume(Image(tail)), "MountVolume(tail)");
+    Check(vm.RegisterReadImage(tail, Image(tail)), "register tail");
     FileReadTask task(10001);
     std::string output;
     if (cross) {
@@ -1466,7 +2067,7 @@ void Restore(VolumeManager& vm, bool cross, size_t count) {
         FileReadTask duplicate(20001);
         Require(vm.ReadFile(tail, 1, output, duplicate) == ErrorCode::INVALID_PARAMETER && output.empty(),
                 "second reader replaced unfinished task");
-        Check(vm.MountVolume(Image(firstVolume)), "MountVolume(front)");
+        Check(vm.RegisterReadImage(firstVolume, Image(firstVolume)), "register front");
         FileMetadata front, last;
         Check(vm.GetFileMetadata(firstVolume, 1, front), "GetFileMetadata(front)");
         Check(vm.GetFileMetadata(tail, 1, last), "GetFileMetadata(tail)");
@@ -1497,15 +2098,21 @@ void Restore(VolumeManager& vm, bool cross, size_t count) {
         std::cout << "max_offset_bytes=" << maxOffset << "\n";
     }
     Require(fs::is_empty("tmp"), "unexpected local copy of mounted image");
-    for (auto id : vm.GetMountedVolumeIds()) {
-        Check(vm.ReleaseVolumeImage(id), "ReleaseVolumeImage");
+    for (auto id : vm.GetRegisteredReadImageIds()) {
+        RemoveImage(vm, id);
         Require(!fs::exists(Image(id)), "image not deleted");
     }
-    Require(vm.GetMountedVolumeCount() == 0 && fs::is_empty("tmp"), "restore cleanup incomplete");
+    Require(vm.GetRegisteredReadImageCount() == 0 && fs::is_empty("tmp"), "restore cleanup incomplete");
 }
 } // namespace
 
 int main(int argc, char** argv) try {
+    if ((argc == 2 || (argc == 3 && std::string(argv[2]) == "100MB")) && std::string(argv[1]) == "async") {
+        scaled = argc == 3;
+        CheckAsyncReads();
+        std::cout << "PASS async\n";
+        return 0;
+    }
     if (argc == 2 && std::string(argv[1]) == "metadata") {
         CheckNodeErrorCodes();
         CheckPackSelector();
@@ -1515,6 +2122,7 @@ int main(int argc, char** argv) try {
         return 0;
     }
     if (argc == 2 && std::string(argv[1]) == "cache") {
+        CheckIndependentPools();
         CheckMemoryCollect();
         CheckReceivingSeal(false);
         CheckReceivingSeal(true);
@@ -1545,18 +2153,23 @@ int main(int argc, char** argv) try {
     }
     Require(argc == 3 || argc == 4, "expected scenario, phase and optional capacity in GiB");
     const std::string scenario = argv[1], phase = argv[2];
-    const std::string gib = argc == 4 ? argv[3] : "10";
-    Require(gib == "1" || gib == "10", "volume capacity must be 1 or 10 GiB");
-    const uint64_t capacity = (gib == "1" ? 1ULL : 10ULL) << 30;
+    const std::string profile = argc == 4 ? argv[3] : "10";
+    scaled = profile == "100MB";
+    Require(scaled || profile == "1" || profile == "10", "expected 100MB, 1 or 10 GiB");
+    auto options = scaled ? ScaledOptions() : VolumeManagerOptions{};
+    if (!scaled) options.volume_size = profile == "1" ? (1ULL << 30) : baseCapacity;
+    const auto capacity = options.volume_size;
     const bool cross = scenario == "cross";
     const uint64_t fileBytes = scenario == "small" ? MiB : 32 * MiB;
-    const size_t count = (cross || scenario == "mixed") ? 3 : capacity / fileBytes;
+    const size_t count = (cross || scenario == "mixed") ? 3 : (scaled ? baseCapacity : capacity) / fileBytes;
     if (phase == "generate") {
+        std::cout << "volume_bytes=" << capacity << " slice_bytes=" << options.slices.slice_bytes
+                  << " cache_bytes=" << options.max_raw_cache_bytes << " files=" << count << "\n";
         Generate(scenario, capacity, count);
         return 0;
     }
     Receiver receiver;
-    VolumeManager vm(capacity);
+    VolumeManager vm(options);
     ConfigureDirectories(vm);
     if (phase == "pack") {
         vm.SetPackReporter(&receiver);
@@ -1568,7 +2181,7 @@ int main(int argc, char** argv) try {
             std::cout << "volume=" << id << " bytes=" << bytes << "\n";
             Require(bytes > 0 && bytes <= capacity, "invalid image size");
             // 不可压缩数据跨卷时，首卷剩余空间可接近一整帧。
-            const auto minimum = cross ? capacity - SliceOptions{}.slice_bytes : capacity * 99 / 100;
+            const auto minimum = cross ? capacity - options.slices.slice_bytes : capacity * 99 / 100;
             if (id == firstVolume) Require(bytes >= minimum, "first image is underfilled");
         }
     } else if (phase == "assemble") {
@@ -1577,15 +2190,20 @@ int main(int argc, char** argv) try {
         Require(fs::is_empty("received"), "unconsumed write directories");
     } else if (phase == "read") {
         Restore(vm, cross, count);
+        const auto stats = vm.GetReadProcessingMemoryStats();
+        Require(!stats.reserved_bytes && stats.peak_bytes && stats.peak_bytes <= stats.limit_bytes,
+                "invalid read memory accounting");
     } else if (phase == "verify") {
-        const auto fullFrames = static_cast<uint32_t>(capacity / SliceOptions{}.slice_bytes);
+        const auto fullFrames = static_cast<uint32_t>(capacity / options.slices.slice_bytes);
         for (size_t i = 1; i <= count; ++i) {
             const auto n = (cross || scenario == "mixed")
                 ? (i == 1 ? fullFrames + (cross ? 1u : 0u) : (i == 2 ? 1u : 0u)) : 1u;
             const auto tail = cross ? firstVolume + 1 : firstVolume;
-            Verify("read/" + Id(tail, i) + (n == 1 ? ".raw" : ""), "input/" + std::to_string(i),
-                   i, tail, n);
+            const auto path = "read/" + Id(tail, i) + (n == 1 ? ".raw" : "");
+            Verify(path, "input/" + std::to_string(i), i, tail, n);
+            if (scaled) RemovePrepared(path);
         }
+        if (scaled) Require(fs::is_empty("read"), "prepared output not fully removed");
         std::cout << "PASS " << scenario << " verified_files=" << count << "\n";
     } else {
         throw std::runtime_error("unknown phase");

@@ -178,8 +178,12 @@ OpticalNodeConfig OpticalNodeConfig::LoadFromFile(const std::string& path, std::
             }
         } else if (matches("OPTICAL_VOLUME_SLICE_THRESHOLD_BYTES", "SLICE_THRESHOLD_BYTES")) {
             if (!parse_volume_setting(cfg.slice_threshold_bytes)) return invalid();
-        } else if (matches("OPTICAL_VOLUME_WORKER_THREAD_COUNT", "WORKER_THREAD_COUNT")) {
-            if (!parse_volume_setting(cfg.worker_thread_count)) return invalid();
+        } else if (key == "OPTICAL_VOLUME_WRITE_WORKER_THREAD_COUNT") {
+            if (!parse_volume_setting(cfg.write_worker_thread_count)) return invalid();
+        } else if (key == "OPTICAL_VOLUME_READ_WORKER_THREAD_COUNT") {
+            if (!parse_volume_setting(cfg.read_worker_thread_count)) return invalid();
+        } else if (key == "OPTICAL_VOLUME_READ_SLICE_WINDOW") {
+            if (!parse_volume_setting(cfg.read_slice_window)) return invalid();
         } else if (matches("OPTICAL_SPACE_CAPACITY_IN_IMAGES", "CAPACITY_IN_IMAGES")) {
             if (!ParseUint64(value, &cfg.capacity_in_images)) return invalid();
         } else if (matches("OPTICAL_DISC_CAPACITY_BYTES", "DISC_CAPACITY_BYTES")) {

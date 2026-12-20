@@ -7,6 +7,8 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <iterator>
+#include <deque>
+#include <map>
 #include <memory>
 #include <string_view>
 #include <sys/stat.h>
@@ -113,8 +115,8 @@ bool IsBundleFile(std::string_view name) {
 
 }  // namespace
 
-SpaceManager::SpaceManager(std::string image_dir_path)
-    : image_dir_path_(std::move(image_dir_path)) {
+SpaceManager::SpaceManager(std::string image_dir_path, ReadImageCallbacks callbacks)
+    : read_callbacks_(std::move(callbacks)), image_dir_path_(std::move(image_dir_path)) {
     if (!image_dir_path_.empty()) ::mkdir(image_dir_path_.c_str(), 0755);
 }
 
@@ -298,23 +300,82 @@ void SpaceManager::InsertEntryLocked(ImageEntry entry, const MeasuredFiles& file
     }
 }
 
-ErrorCode SpaceManager::EnsureFreeBytesLocked(const MeasuredFiles& incoming) {
-    // 新卷已暂登记在表头。READ 仅有一个文件，跳过仍会被新卷或 WRITE 引用的文件。
-    // 从尾向前扫描一次，删除后按实际解除的引用重新判断。
-    auto next = lru_list_.end();
-    while (read_bytes_ > capacity_bytes_ - write_bytes_) {
-        if (next == lru_list_.begin()) return ErrorCode::VOLUME_FULL_NO_READABLE;
-        auto current = std::prev(next);
-        const auto& entry = entries_.at(*current);
-        if (entry.category == ImageCategory::WRITE || incoming.count(entry.files.front()) ||
-            allocations_.at(entry.files.front()).write_refs) {
-            next = current;
+ErrorCode SpaceManager::EvictReadImagesLocked(const MeasuredFiles* incoming) try {
+    // 移入前已预检 WRITE 占用并暂登记新卷。主动逐出没有字节目标。
+    const uint64_t limit = incoming ? capacity_bytes_ - write_bytes_ : 0;
+    if (incoming && read_bytes_ <= limit) return ErrorCode::SUCCESS;
+    if (entries_.size() == write_images_) return ErrorCode::VOLUME_NOT_FOUND;
+    if (!read_callbacks_.snapshot || !read_callbacks_.unregister_image)
+        return ErrorCode::MANAGER_NOT_READY;
+    const auto usage = read_callbacks_.snapshot();
+
+    // 同一物理文件的多个 READ 链接全部解除后才回收空间。只要其中一卷忙，
+    // 本轮就保留整组，避免删除其他链接却没有容量收益。
+    struct Candidate {
+        uint64_t bytes;
+        bool required = false;
+        bool busy = false;
+        std::vector<uint64_t> ids;
+    };
+    std::vector<Candidate> candidates;
+    std::unordered_map<FileIdentity, size_t, FileIdentityHash> shared;
+    for (auto it = lru_list_.rbegin(); it != lru_list_.rend(); ++it) {
+        const auto& entry = entries_.at(*it);
+        if (entry.category != ImageCategory::READ) continue;
+        const auto& key = entry.files.front();
+        const auto& file = allocations_.at(key);
+        if (file.write_refs || (incoming && (incoming->count(key) || !file.bytes))) continue;
+        auto index = candidates.size();
+        if (incoming && file.read_refs > 1)
+            index = shared.emplace(key, index).first->second;
+        if (index == candidates.size()) candidates.push_back({file.bytes, false, false, {}});
+        auto& group = candidates[index];
+        group.required |= usage.required.count(*it) != 0;
+        group.busy |= usage.busy.count(*it) != 0;
+        group.ids.push_back(*it);
+    }
+
+    // 两级候选按可回收量排序，同一大小保持从旧到新的顺序。
+    std::map<uint64_t, std::deque<const Candidate*>> tiers[2];
+    uint64_t available = 0;
+    bool busy = false;
+    for (const auto& group : candidates) {
+        if (group.busy) {
+            busy = true;
             continue;
         }
-        const auto result = DeleteFileAndEntry(*current);
-        if (result != ErrorCode::SUCCESS) return result;
+        tiers[group.required][incoming ? group.bytes : 0].push_back(&group);
+        available += group.bytes;
     }
-    return ErrorCode::SUCCESS;
+    for (auto& tier : tiers) {
+        while (!tier.empty()) {
+            const auto deficit = incoming ? read_bytes_ - limit : 0;
+            if (available < deficit) break;
+            auto selected = tier.lower_bound(deficit);
+            if (selected == tier.end()) selected = std::prev(tier.end());
+            const auto& group = *selected->second.front();
+            selected->second.pop_front();
+            if (selected->second.empty()) tier.erase(selected);
+            available -= group.bytes;
+            for (auto id : group.ids) {
+                const auto ret = read_callbacks_.unregister_image(id);
+                if (ret == ErrorCode::VOLUME_BUSY) {
+                    busy = true;
+                    break;
+                }
+                if (ret != ErrorCode::SUCCESS) return ret;
+                const auto removed = DeleteFileAndEntry(id);
+                if (removed != ErrorCode::SUCCESS) return removed;
+                if (!incoming || read_bytes_ <= limit) return ErrorCode::SUCCESS;
+            }
+        }
+    }
+    if (busy) return ErrorCode::VOLUME_BUSY;
+    return incoming ? ErrorCode::VOLUME_FULL_NO_READABLE : ErrorCode::VOLUME_NOT_FOUND;
+} catch (const std::bad_alloc&) {
+    return ErrorCode::OUT_OF_MEMORY;
+} catch (...) {
+    return ErrorCode::IO_ERROR;
 }
 
 ErrorCode SpaceManager::MoveEntryLocked(int source_dir, const std::string& source_name,
@@ -353,7 +414,7 @@ ErrorCode SpaceManager::MoveEntryLocked(int source_dir, const std::string& sourc
     // 在独占锁内先完成内存分配和引用转移。rename 后仅保留已登记的状态。
     InsertEntryLocked(entry, files);
     try {
-        const auto result = EnsureFreeBytesLocked(files);
+        const auto result = EvictReadImagesLocked(&files);
         if (result != ErrorCode::SUCCESS) {
             EraseEntryLocked(entry.volume_id);
             return result;
@@ -490,14 +551,7 @@ ErrorCode SpaceManager::ReleaseWriteBundle(uint64_t volume_id) {
 
 ErrorCode SpaceManager::RemoveSingleReadImage() {
     std::unique_lock<std::shared_mutex> lock(mutex_);
-    return RemoveSingleReadImageLocked();
-}
-
-ErrorCode SpaceManager::RemoveSingleReadImageLocked() {
-    for (auto it = lru_list_.rbegin(); it != lru_list_.rend(); ++it) {
-        if (entries_.at(*it).category == ImageCategory::READ) return DeleteFileAndEntry(*it);
-    }
-    return ErrorCode::VOLUME_NOT_FOUND;
+    return EvictReadImagesLocked(nullptr);
 }
 
 ErrorCode SpaceManager::RemoveWriteImage(uint64_t volume_id) {
@@ -560,7 +614,7 @@ ErrorCode SpaceManager::RebuildManagementTable(
     auto dir = OpenDirectory(AT_FDCWD, WithoutTrailingSlash(image_dir_path_));
     if (!dir) return ErrorCode::IO_ERROR;
     // 在独立表中完成扫描、去重及排序。任何子目录读取失败都保留现有管理表。
-    SpaceManager rebuilt("");
+    SpaceManager rebuilt("", {});
     std::unordered_map<uint64_t, ImageCategory> categories;
     for (const auto& record : snapshot) categories.emplace(record.volume_id, record.category);
     RebuildReport report;

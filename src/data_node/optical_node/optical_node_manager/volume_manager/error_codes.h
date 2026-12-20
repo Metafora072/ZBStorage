@@ -39,7 +39,9 @@ enum class ErrorCode {
     BURN_FAILED = 23,             // 刻录阶段失败
     TEMP_QUOTA_EXCEEDED = 24,     // 压缩暂存或分片预算不足
     RAW_CACHE_FULL = 25,          // 写缓存暂时不足，释放额度后可重试
-    SLICE_REQUIRED = 26           // 文件需要分片接收或分片采集
+    SLICE_REQUIRED = 26,          // 文件需要分片接收或分片采集
+    VOLUME_BUSY = 27,             // 镜像正在登记或使用中
+    TASK_CANCELLED = 28           // 异步读取在交接前被取消
 };
 
 /**

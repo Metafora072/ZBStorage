@@ -94,12 +94,18 @@ public:
         return workers_.size();
     }
 
+    // 同池工作线程不能阻塞等待自己派发的子任务。
+    bool IsCurrentWorker() const noexcept { return current_pool_ == this; }
+
     // 禁止拷贝
     ThreadPool(const ThreadPool&) = delete;
     ThreadPool& operator=(const ThreadPool&) = delete;
 
 private:
+    inline static thread_local const ThreadPool* current_pool_ = nullptr;
+
     void WorkerLoop() {
+        current_pool_ = this;
         while (true) {
             std::function<void()> task;
             {

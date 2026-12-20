@@ -1,4 +1,5 @@
 #include "volume_manager.h"
+#include "read_image_registry.h"
 #include "receive_ranges.h"
 #include "pack_selector.h"
 #include "serializer.h"
@@ -83,7 +84,7 @@ size_t FileTaskWindow(const ThreadPool& pool) {
 
 template<typename Task>
 ErrorCode RunFileTasks(ThreadPool& pool, size_t count, Task task) {
-    // 单次调用至多排两轮任务。收齐当前轮再派下一轮，给并发读回留出队列位置。
+    // 单次调用至多排两轮任务，给其他采集和压缩作业留出队列位置。
     const size_t window = std::min(count, FileTaskWindow(pool));
     std::vector<std::future<ErrorCode>> futures;
     ErrorCode result = ErrorCode::SUCCESS;
@@ -145,7 +146,14 @@ VolumeManager::VolumeManager(const VolumeManagerOptions& options)
     , pack_factor_(options.pack_factor == 0 ? 3 : options.pack_factor)
     , slices_(options.slices)
     , processing_limit_(options.processing_bytes ? options.processing_bytes : ProcessingCost(256ULL << 20))
-    , thread_pool_(options.worker_thread_count)
+    , read_images_(std::make_shared<ReadImageRegistry>())
+    , write_thread_pool_(options.write_worker_thread_count)
+    , read_thread_pool_(options.read_worker_thread_count)
+    , read_slice_window_(std::min(read_thread_pool_.Size(), options.read_slice_window
+          ? options.read_slice_window : VolumeManagerOptions{}.read_slice_window))
+    , read_processing_limit_(options.read_processing_bytes ? options.read_processing_bytes
+          : read_frame_bytes * read_thread_pool_.Size())
+    , read_slot_bytes_(std::min<uint64_t>(read_processing_limit_, read_frame_bytes))
     , max_raw_cache_size_(RawCacheLimit(options.max_raw_cache_bytes)) {
 
     temp_budget_ = volume_size_ > UINT64_MAX / pack_factor_ ? UINT64_MAX : volume_size_ * pack_factor_;
@@ -160,7 +168,7 @@ VolumeManager::VolumeManager(const VolumeManagerOptions& options)
                 ProcessingCost(slices_.slice_bytes) > processing_limit_))
             slices_.slice_bytes /= 2;
     }
-    if (!slices_.window) slices_.window = thread_pool_.Size() / 2;
+    if (!slices_.window) slices_.window = write_thread_pool_.Size() / 2;
     slices_.window = std::clamp<size_t>(slices_.window, 1, 4);
     if (!slices_.flight_bytes && slices_.slice_bytes <= SIZE_MAX) {
         const uint64_t bound = ZSTD_compressBound(slices_.slice_bytes);
@@ -171,6 +179,7 @@ VolumeManager::VolumeManager(const VolumeManagerOptions& options)
 }
 
 VolumeManager::~VolumeManager() {
+    StopAsyncReads();
     // 在压缩线程池和暂存同步线程仍可用时收齐网络任务。
     if (auto session = network_session_) EndSliceCollect(session, ErrorCode::READ_FAILED);
     {
@@ -250,16 +259,16 @@ uint64_t VolumeManager::GetTempBytes() const {
     return TempBytes();
 }
 
-size_t VolumeManager::GetMountedVolumeCount() const {
-    std::lock_guard<std::mutex> lock(state_mutex_);
-    return mounted_volumes_.size();
+size_t VolumeManager::GetRegisteredReadImageCount() const {
+    std::lock_guard<std::mutex> lock(read_images_->mutex);
+    return read_images_->images.size();
 }
 
-std::vector<uint64_t> VolumeManager::GetMountedVolumeIds() const {
-    std::lock_guard<std::mutex> lock(state_mutex_);
+std::vector<uint64_t> VolumeManager::GetRegisteredReadImageIds() const {
+    std::lock_guard<std::mutex> lock(read_images_->mutex);
     std::vector<uint64_t> ids;
-    ids.reserve(mounted_volumes_.size());
-    for (const auto& kv : mounted_volumes_) {
+    ids.reserve(read_images_->images.size());
+    for (const auto& kv : read_images_->images) {
         ids.push_back(kv.first);
     }
     return ids;
@@ -315,8 +324,8 @@ ErrorCode VolumeManager::BindVolumeId(IPackReporter* receiver, uint64_t& id) {
     if (id == INVALID_VOLUME_ID || FileExists(temp_dir_ + std::to_string(id))) {
         return ErrorCode::INVALID_VOLUME_ID;
     }
-    std::lock_guard<std::mutex> lock(state_mutex_);
-    if (mounted_volumes_.count(id) || !issued_ids_.insert(id).second) {
+    std::scoped_lock lock(state_mutex_, read_images_->mutex);
+    if (read_images_->images.count(id) || read_images_->BusyLocked(id) || !issued_ids_.insert(id).second) {
         return ErrorCode::INVALID_VOLUME_ID;
     }
     writing_ids_.insert(id);
@@ -601,26 +610,6 @@ ErrorCode VolumeManager::ForceSeal() {
     return ForceSealInternal(PackTrigger::ForceSeal);
 }
 
-ErrorCode VolumeManager::ReleaseVolumeImage(uint64_t volume_id) {
-    {
-        std::lock_guard<std::mutex> mount(mount_mutex_);
-        std::string image_path;
-        {
-            std::lock_guard<std::mutex> lock(state_mutex_);
-            if (delivery_ && delivery_->report.volume_id == volume_id) return ErrorCode::INVALID_PARAMETER;
-            auto path = mounted_volume_paths_.find(volume_id);
-            if (path == mounted_volume_paths_.end()) return ErrorCode::VOLUME_NOT_FOUND;
-            image_path = path->second;
-        }
-        const ErrorCode removed = AsyncDeleteFile(image_path);
-        if (removed != ErrorCode::SUCCESS) return removed;
-        std::lock_guard<std::mutex> lock(state_mutex_);
-        UnmountVolumeLocked(volume_id);
-    }
-    NotifyPacker();
-    return ErrorCode::SUCCESS;
-}
-
 VolumeManager::WriteResult VolumeManager::WriteVolume(uint64_t volume_id,
                                                       std::vector<PackEntry>& batch) {
     WriteResult result;
@@ -716,11 +705,12 @@ ErrorCode VolumeManager::SetReadDir(const std::string& directory) {
 }
 
 uint64_t VolumeManager::GenerateVolumeId() {
-    std::lock_guard<std::mutex> lock(state_mutex_);
+    std::scoped_lock lock(state_mutex_, read_images_->mutex);
     uint64_t id;
     do {
         id = GenerateUniqueId();
-    } while (id == INVALID_VOLUME_ID || mounted_volumes_.count(id) || issued_ids_.count(id));
+    } while (id == INVALID_VOLUME_ID || read_images_->images.count(id) ||
+             read_images_->BusyLocked(id) || issued_ids_.count(id));
     return id;
 }
 
@@ -983,7 +973,7 @@ ErrorCode VolumeManager::RunProcessingTasks(size_t count, Cost cost, Task task) 
         std::unique_lock<std::mutex> lock(state_mutex_);
         budget_cv_.wait(lock, [&] { return bytes <= processing_limit_ - processing_reserved_; });
         // 下一轮尚未投递的任务不提前占用分片和其他采集调用的内存额度。
-        const auto stop = begin + std::min(count - begin, FileTaskWindow(thread_pool_));
+        const auto stop = begin + std::min(count - begin, FileTaskWindow(write_thread_pool_));
         while (end < stop) {
             const auto next = cost(end);
             if (next > processing_limit_ - processing_reserved_ - bytes) break;
@@ -992,7 +982,7 @@ ErrorCode VolumeManager::RunProcessingTasks(size_t count, Cost cost, Task task) 
         }
         ReserveProcessingLocked(bytes);
         lock.unlock();
-        const auto ret = RunFileTasks(thread_pool_, end - begin, [&](size_t i) {
+        const auto ret = RunFileTasks(write_thread_pool_, end - begin, [&](size_t i) {
             return task(begin + i);
         });
         lock.lock();
@@ -1043,7 +1033,7 @@ void VolumeManager::CompressionLoop() {
             budget_cv_.wait(lock);
             continue;
         }
-        if (compression_jobs_ >= FileTaskWindow(thread_pool_)) {
+        if (compression_jobs_ >= FileTaskWindow(write_thread_pool_)) {
             budget_cv_.wait(lock);
             continue;
         }
@@ -1097,7 +1087,7 @@ void VolumeManager::CompressionLoop() {
         ReserveProcessingLocked(group.memory);
         lock.unlock();
         try {
-            thread_pool_.Enqueue([this, group] {
+            write_thread_pool_.Enqueue([this, group] {
                 std::vector<PackEntry> entries;
                 const auto result = CompressGroup(group, entries);
                 CompleteCompression(group, entries, result);
@@ -1574,129 +1564,95 @@ ErrorCode VolumeManager::PackVolume(std::string& output_path) {
     return ForceSealInternal(PackTrigger::Manual);
 }
 
-ErrorCode VolumeManager::MountVolume(const std::string& volume_path) {
-    // 检查文件是否存在
-    if (!FileExists(volume_path)) {
-        return ErrorCode::FILE_NOT_FOUND;
+ErrorCode VolumeManager::RegisterReadImage(uint64_t id, const std::string& path) try {
+    if (!id) return ErrorCode::INVALID_VOLUME_ID;
+    if (path.empty() || path.find('\0') != std::string::npos) return ErrorCode::INVALID_PATH;
+
+    ReadImageRegistry::Pin registering(*read_images_, id);
+    {
+        std::scoped_lock lock(state_mutex_, read_images_->mutex);
+        if (writing_ids_.count(id)) return ErrorCode::INVALID_VOLUME_ID;
+        if (read_images_->images.count(id)) return ErrorCode::VOLUME_ALREADY_EXISTS;
+        if (read_images_->BusyLocked(id)) return ErrorCode::VOLUME_BUSY;
+        registering.AcquireLocked();
     }
 
-    // 打开文件
-    std::ifstream file(volume_path, std::ios::binary);
-    if (!file.is_open()) {
-        return ErrorCode::IO_ERROR;
-    }
-
-    // 读取卷镜像头
-    std::vector<uint8_t> header_data(VOLUME_METADATA_SIZE);
-    file.read(reinterpret_cast<char*>(header_data.data()), VOLUME_METADATA_SIZE);
-
-    if (!file.good()) {
-        file.close();
+    // 在锁外构建整卷索引。只有全部记录通过校验后，读者才可见该卷。
+    std::ifstream file(path, std::ios::binary);
+    if (!file) return errno == ENOENT ? ErrorCode::FILE_NOT_FOUND : ErrorCode::IO_ERROR;
+    ReadImageRegistry::Image image;
+    image.path = path;
+    auto& meta = image.metadata;
+    std::vector<uint8_t> header(VOLUME_METADATA_SIZE);
+    if (!file.read(reinterpret_cast<char*>(header.data()), header.size()) ||
+        Serializer::DeserializeVolumeMetadata(header, meta) != ErrorCode::SUCCESS ||
+        !Serializer::ValidateVolumeMetadata(meta))
         return ErrorCode::INVALID_VOLUME_FORMAT;
-    }
+    if (meta.volume_id != id) return ErrorCode::INVALID_VOLUME_ID;
 
-    // 反序列化卷镜像元数据
-    VolumeMetadata volume_meta;
-    ErrorCode ret = Serializer::DeserializeVolumeMetadata(header_data, volume_meta);
-    if (ret != ErrorCode::SUCCESS) {
-        file.close();
-        return ErrorCode::INVALID_VOLUME_FORMAT;
-    }
-
-    // 验证卷镜像格式
-    if (!Serializer::ValidateVolumeMetadata(volume_meta)) {
-        file.close();
-        return ErrorCode::INVALID_VOLUME_FORMAT;
-    }
     file.seekg(0, std::ios::end);
-    const uint64_t actual_size = static_cast<uint64_t>(file.tellg());
-    if (volume_meta.user_data_offset > actual_size ||
-        volume_meta.user_data_size > actual_size - volume_meta.user_data_offset) {
+    const std::streamoff size = file.tellg();
+    if (size < 0 || !FitsBudget(static_cast<uint64_t>(size), meta.user_data_offset, meta.user_data_size))
         return ErrorCode::INVALID_VOLUME_FORMAT;
-    }
-
-    // 读取文件元数据区
-    file.seekg(volume_meta.metadata_offset);
-    uint64_t cursor = volume_meta.metadata_offset;
-    const uint64_t end = cursor + volume_meta.metadata_size;
-    std::vector<FileIndex> parsed_files;
-    std::unordered_set<uint64_t> inodes;
-    for (uint32_t i = 0; i < volume_meta.file_count; ++i) {
+    file.seekg(meta.metadata_offset);
+    uint64_t cursor = meta.metadata_offset;
+    const uint64_t end = cursor + meta.metadata_size;
+    for (uint32_t i = 0; i < meta.file_count; ++i) {
         FileIndex index;
         if (Serializer::ReadFileIndex(file, cursor, end, index) != ErrorCode::SUCCESS ||
-            !ValidSliceRecord(index, volume_meta) || !inodes.insert(index.inode_id).second)
+            !ValidSliceRecord(index, meta) || !image.files.emplace(index.inode_id, std::move(index)).second)
             return ErrorCode::INVALID_VOLUME_FORMAT;
-        parsed_files.push_back(std::move(index));
     }
     if (cursor != end) return ErrorCode::INVALID_VOLUME_FORMAT;
-
     file.close();
 
-    // 添加到已挂载卷镜像列表
+    // 发布与唤醒共用调度锁，禁止失败通知或新一轮申请插入两者之间。
+    std::lock_guard<std::mutex> reads(read_mutex_);
     {
-        std::lock_guard<std::mutex> mount(mount_mutex_);
-        std::lock_guard<std::mutex> lock(state_mutex_);
-        if (mounted_volumes_.count(volume_meta.volume_id) || writing_ids_.count(volume_meta.volume_id)) {
-            return ErrorCode::INVALID_VOLUME_ID;
-        }
-        for (auto& file_meta : parsed_files) {
-            file_metadata_cache_[{file_meta.volume_id, file_meta.inode_id}] = std::move(file_meta);
-        }
-        mounted_volumes_[volume_meta.volume_id] = volume_meta;
-        mounted_volume_paths_[volume_meta.volume_id] = volume_path;
+        std::lock_guard<std::mutex> lock(read_images_->mutex);
+        read_images_->images.emplace(id, std::move(image));
     }
-
+    ResolveReadVolumeLocked(id, ErrorCode::SUCCESS);
     return ErrorCode::SUCCESS;
+} catch (const std::bad_alloc&) {
+    return ErrorCode::OUT_OF_MEMORY;
 }
 
-ErrorCode VolumeManager::UnmountVolume(uint64_t volume_id) {
-    std::lock_guard<std::mutex> mount(mount_mutex_);
-    std::lock_guard<std::mutex> lock(state_mutex_);
-    if (delivery_ && delivery_->report.volume_id == volume_id) return ErrorCode::INVALID_PARAMETER;
-    return UnmountVolumeLocked(volume_id);
+ReadImageUsageSnapshot VolumeManager::SnapshotReadImageUsage() const {
+    ReadImageUsageSnapshot snapshot;
+    std::lock_guard<std::mutex> lock(read_images_->mutex);
+    for (const auto& [id, usage] : read_images_->usage) {
+        if (usage.required) snapshot.required.insert(id);
+        if (usage.busy) snapshot.busy.insert(id);
+    }
+    return snapshot;
 }
 
-ErrorCode VolumeManager::UnmountVolumeLocked(uint64_t volume_id) {
-    // 查找卷镜像
-    auto it = mounted_volumes_.find(volume_id);
-    if (it == mounted_volumes_.end()) {
-        return ErrorCode::VOLUME_NOT_FOUND;
+ErrorCode VolumeManager::UnregisterReadImage(uint64_t id) {
+    if (!id) return ErrorCode::INVALID_VOLUME_ID;
+    // 从登记表移出后再释放索引，其他卷无需等待本卷全部记录析构。
+    decltype(read_images_->images)::node_type retired;
+    {
+        std::scoped_lock lock(state_mutex_, read_images_->mutex);
+        if (writing_ids_.count(id)) return ErrorCode::INVALID_PARAMETER;
+        if (read_images_->BusyLocked(id)) return ErrorCode::VOLUME_BUSY;
+        retired = read_images_->images.extract(id);
     }
-
-    // 移除属于该卷的文件元数据索引
-    for (auto cache_it = file_metadata_cache_.begin();
-         cache_it != file_metadata_cache_.end(); ) {
-        if (cache_it->second.volume_id == volume_id) {
-            cache_it = file_metadata_cache_.erase(cache_it);
-        } else {
-            ++cache_it;
-        }
-    }
-
-    // 从已挂载列表中移除
-    mounted_volumes_.erase(it);
-    mounted_volume_paths_.erase(volume_id);
-
     return ErrorCode::SUCCESS;
 }
 
 ErrorCode VolumeManager::GetFileMetadata(uint64_t volume_id, uint64_t inode_id,
                                          FileMetadata& metadata) const try {
-    FileIndex index;
-    std::string path;
-    std::unique_lock<std::mutex> mount(mount_mutex_);
-    {
-        std::lock_guard<std::mutex> lock(state_mutex_);
-        auto it = file_metadata_cache_.find({volume_id, inode_id});
-        if (it == file_metadata_cache_.end()) return ErrorCode::INODE_NOT_FOUND;
-        index = it->second;
-        if (index.global_size) path = mounted_volume_paths_.at(volume_id);
-    }
+    ReadImageRegistry::Pin pin(*read_images_, volume_id);
+    const auto* image = pin.FindAndAcquire();
+    if (!image) return ErrorCode::VOLUME_NOT_FOUND;
+    const auto it = image->files.find(inode_id);
+    if (it == image->files.end()) return ErrorCode::INODE_NOT_FOUND;
+    const auto& index = it->second;
     FileMetadata result;
-    static_cast<FileRecord&>(result) = std::move(index);
+    static_cast<FileRecord&>(result) = index;
     if (index.global_size) {
-        std::ifstream file(path, std::ios::binary);
-        mount.unlock(); // 已打开的镜像可在卸载后继续读取，不占用状态锁。
+        std::ifstream file(image->path, std::ios::binary);
         if (!file.seekg(index.global_offset)) return ErrorCode::IO_ERROR;
         result.global_metadata.resize(index.global_size);
         if (!file.read(result.global_metadata.data(), index.global_size)) return ErrorCode::IO_ERROR;
@@ -1707,20 +1663,16 @@ ErrorCode VolumeManager::GetFileMetadata(uint64_t volume_id, uint64_t inode_id,
     return ErrorCode::OUT_OF_MEMORY;
 }
 
-ErrorCode VolumeManager::ReadAllInodesAndDirectories(uint64_t volume_id,
-                                                        std::string& output_path) {
-    std::lock_guard<std::mutex> lock(state_mutex_);
-    if (temp_dir_.empty()) return ErrorCode::INVALID_PATH;
-    // 查找卷镜像
-    auto volume_it = mounted_volumes_.find(volume_id);
-    if (volume_it == mounted_volumes_.end()) {
-        return ErrorCode::VOLUME_NOT_FOUND;
+ErrorCode VolumeManager::ReadAllInodesAndDirectories(uint64_t volume_id, std::string& output_path) {
+    ReadImageRegistry::Pin pin(*read_images_, volume_id);
+    const auto* image = pin.FindAndAcquire();
+    if (!image) return ErrorCode::VOLUME_NOT_FOUND;
+    const VolumeMetadata& volume_meta = image->metadata;
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        if (temp_dir_.empty()) return ErrorCode::INVALID_PATH;
+        output_path = temp_dir_ + "inodes_" + std::to_string(volume_id) + ".txt";
     }
-
-    const VolumeMetadata& volume_meta = volume_it->second;
-
-    // 生成输出文件路径
-    output_path = temp_dir_ + "inodes_" + std::to_string(volume_id) + ".txt";
 
     // 打开输出文件
     // 写入卷镜像信息
@@ -1737,29 +1689,25 @@ ErrorCode VolumeManager::ReadAllInodesAndDirectories(uint64_t volume_id,
     file << "文件列表:\n";
     file << "========================================\n";
 
-    for (const auto& pair : file_metadata_cache_) {
+    for (const auto& pair : image->files) {
         const FileIndex& file_meta = pair.second;
-
-        // 只输出属于该卷镜像的文件
-        if (file_meta.volume_id == volume_id) {
-            file << "Inode ID: " << file_meta.inode_id << "\n";
-            file << "全局元数据大小: " << file_meta.global_size << " 字节\n";
-            file << "原始文件大小: " << file_meta.file_size << " 字节\n";
-            file << "完整文件大小: " << file_meta.total_file_size << " 字节\n";
-            file << "slice 范围: [" << file_meta.slice_start << ", " << file_meta.slice_end << ")\n";
-            file << "卷表:";
-            for (uint64_t id : file_meta.volume_table) file << " " << id;
-            file << "\n";
-            if (file_meta.is_compressed) {
-                file << "压缩文件大小: " << file_meta.compressed_size << " 字节\n";
-                double ratio = file_meta.file_size == 0 ? 0.0 :
-                    100.0 * file_meta.compressed_size / file_meta.file_size;
-                file << "压缩比: " << ratio << "%\n";
-            }
-            file << "是否为目录: " << (file_meta.is_directory ? "是" : "否") << "\n";
-            file << "卷镜像内偏移: " << file_meta.offset_in_volume << "\n";
-            file << "----------------------------------------\n";
+        file << "Inode ID: " << file_meta.inode_id << "\n";
+        file << "全局元数据大小: " << file_meta.global_size << " 字节\n";
+        file << "原始文件大小: " << file_meta.file_size << " 字节\n";
+        file << "完整文件大小: " << file_meta.total_file_size << " 字节\n";
+        file << "slice 范围: [" << file_meta.slice_start << ", " << file_meta.slice_end << ")\n";
+        file << "卷表:";
+        for (uint64_t id : file_meta.volume_table) file << " " << id;
+        file << "\n";
+        if (file_meta.is_compressed) {
+            file << "压缩文件大小: " << file_meta.compressed_size << " 字节\n";
+            double ratio = file_meta.file_size == 0 ? 0.0 :
+                100.0 * file_meta.compressed_size / file_meta.file_size;
+            file << "压缩比: " << ratio << "%\n";
         }
+        file << "是否为目录: " << (file_meta.is_directory ? "是" : "否") << "\n";
+        file << "卷镜像内偏移: " << file_meta.offset_in_volume << "\n";
+        file << "----------------------------------------\n";
     }
 
     file.close();

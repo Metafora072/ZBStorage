@@ -1,6 +1,7 @@
 #pragma once
 
 #include "error_codes.h"
+#include <atomic>
 #include <cstdio>
 #include <cstdint>
 #include <functional>
@@ -23,6 +24,14 @@ struct FrameDecodeResult {
     uint64_t compressed_bytes = 0;
     uint64_t frame_count = 0;
     uint64_t output_bytes = 0;
+};
+
+// 每帧的输入和输出缓冲上限。Zstd 上下文由库单独管理。
+struct FrameDecodeOptions {
+    static constexpr size_t header_bytes = 4096;
+    static constexpr size_t buffer_limit = 640 * 1024;
+    size_t buffer_bytes = buffer_limit;
+    const std::atomic<ErrorCode>* failure = nullptr;
 };
 
 /**
@@ -57,7 +66,7 @@ public:
     // 向已打开的流写一帧。调用方负责关闭流和发布文件。
     static ErrorCode DecodeFrameToStream(const FrameReader& read, uint64_t offset, uint64_t length,
                                          uint64_t output_limit, std::FILE* file,
-                                         FrameDecodeResult& result);
+                                         FrameDecodeResult& result, FrameDecodeOptions options = {});
     static ErrorCode DecodeFrameToFile(const FrameReader& read, uint64_t offset, uint64_t length,
                                        uint64_t output_limit, const std::string& path,
                                        FrameDecodeResult& result);

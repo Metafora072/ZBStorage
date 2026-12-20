@@ -83,7 +83,7 @@ struct FileMetadata : FileRecord {
     std::string global_metadata;     // 上层提供的任意字节，可为空，原样归档
 };
 
-// 挂载索引只记录全局元数据的位置，GetFileMetadata 按需读取。
+// 读镜像索引只记录全局元数据的位置，GetFileMetadata 按需读取。
 struct FileIndex : FileRecord {
     uint32_t global_offset = 0;
     uint32_t global_size = 0;
@@ -92,22 +92,5 @@ struct FileIndex : FileRecord {
 inline std::string FileIdName(uint64_t volume_id, uint64_t inode_id) {
     return "v" + std::to_string(volume_id) + "_i" + std::to_string(inode_id);
 }
-
-struct VolumeInodeKey {
-    uint64_t volume_id;
-    uint64_t inode_id;
-
-    bool operator==(const VolumeInodeKey& other) const {
-        return volume_id == other.volume_id && inode_id == other.inode_id;
-    }
-};
-
-struct VolumeInodeKeyHash {
-    size_t operator()(const VolumeInodeKey& key) const {
-        const size_t a = std::hash<uint64_t>{}(key.volume_id);
-        const size_t b = std::hash<uint64_t>{}(key.inode_id);
-        return a ^ (b + 0x9e3779b9 + (a << 6) + (a >> 2));
-    }
-};
 
 } // namespace volumemanager

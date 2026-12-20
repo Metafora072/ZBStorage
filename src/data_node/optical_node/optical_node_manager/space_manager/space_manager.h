@@ -12,13 +12,14 @@
 #include <vector>
 
 #include <volume_manager/error_codes.h>
+#include <volume_manager/read_image_usage.h>
 
 /**
  * @file space_manager.h
  * @brief image_dir 空间管理器
  *
  * 该模块负责管理 image_dir_ 目录下卷镜像的元信息与容量约束。
- * 镜像以"卷"为单位，按 LRU 替换；写镜像不可被替换，只能由上层刻录完毕后显式删除。
+ * 按需求、实际回收量和 LRU 逐卷替换；写镜像不可被替换，只能由上层刻录完毕后显式删除。
  */
 
 namespace space_manager {
@@ -109,11 +110,18 @@ struct ImageDirStats {
  */
 class SpaceManager {
 public:
+    // 在目录独占锁内调用。回调仅访问卷管理器的内存状态，禁止回调本管理器。
+    // 同卷登记须持目录共享锁，与注销至 unlink 的整个区间互斥。
+    struct ReadImageCallbacks {
+        std::function<volumemanager::ReadImageUsageSnapshot()> snapshot;
+        std::function<volumemanager::ErrorCode(uint64_t)> unregister_image;
+    };
+
     /**
      * @brief 构造函数
      * @param image_dir_path image_dir 目录绝对路径
      */
-    explicit SpaceManager(std::string image_dir_path);
+    SpaceManager(std::string image_dir_path, ReadImageCallbacks callbacks);
 
     /**
      * @brief 析构函数
@@ -147,6 +155,7 @@ public:
         const std::vector<ImageSnapshotEntry>& snapshot,
         RebuildReport* out_report = nullptr);
 
+    // 可回收的卷暂时在使用中时返回 VOLUME_BUSY，调用方等待后重试。
     // 移入 volume_<id>.vimg 文件。与接管卷目录共用容量检查及 READ 淘汰策略。
     volumemanager::ErrorCode MoveFrom(const std::string& abs_path, ImageCategory category);
 
@@ -171,7 +180,7 @@ public:
     volumemanager::ErrorCode ReleaseWriteBundle(uint64_t volume_id);
 
     /**
-     * @brief LRU 换出最久未访问的读镜像
+     * @brief 优先换出无需求的读镜像，同级按 LRU 选择一卷
      *
      * 写镜像不会被换出。若当前没有任何读镜像，返回 VOLUME_NOT_FOUND。
      *
@@ -183,6 +192,7 @@ public:
      * @return volumemanager::ErrorCode
      *         SUCCESS             - 成功换出一个读镜像
      *         VOLUME_NOT_FOUND    - 当前没有读镜像可换出
+     *         VOLUME_BUSY         - 所有候选均在使用中
      *         IO_ERROR            - unlink 镜像文件失败
      */
     volumemanager::ErrorCode RemoveSingleReadImage();
@@ -266,16 +276,17 @@ private:
                                                   const FileIdentity& identity, bool recovering,
                                                   MeasuredFiles& files);
     volumemanager::ErrorCode CheckCapacityLocked(const MeasuredFiles& files, bool bundle) const;
-    volumemanager::ErrorCode EnsureFreeBytesLocked(const MeasuredFiles& incoming);
+    // incoming 为空指针时仅逐出一卷，否则按实际容量缺口逐卷腾出空间。
+    volumemanager::ErrorCode EvictReadImagesLocked(const MeasuredFiles* incoming);
 
     // 由持有独占锁的调用方统一维护管理表和 LRU。
     void InsertEntryLocked(ImageEntry entry, const MeasuredFiles& files);
     void EraseEntryLocked(uint64_t volume_id);
     volumemanager::ErrorCode MoveEntryLocked(int source_dir, const std::string& source_name,
                                              int image_dir, const ImageEntry& entry);
-    volumemanager::ErrorCode RemoveSingleReadImageLocked();
     volumemanager::ErrorCode DeleteFileAndEntry(uint64_t volume_id);
 
+    const ReadImageCallbacks read_callbacks_;
     std::string image_dir_path_;                             // image_dir 绝对路径
     uint64_t capacity_bytes_{0};  // 0 表示尚未设置
     uint64_t read_bytes_{0};

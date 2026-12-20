@@ -273,12 +273,10 @@ private:
     // 任务 attempt_count 是否已达上限（防止重试风暴）。
     bool ShouldGiveUpRetry(uint64_t task_id) const;
 
-    // image_dir_ 下卷镜像的绝对路径：image_dir_ + "volume_<volume_id>.vimg"。
-    std::string VolumeImagePath(const std::string& volume_id) const;
-
-    // 把 volume_id 对应读镜像的 LRU 访问时间推前（命中后推迟淘汰）。
-    // 解析失败 / 未登记时静默跳过（best-effort）；调用方需已持有 space_manager_ 的读锁。
-    void TouchVolume(const std::string& volume_id);
+    volumemanager::ErrorCode ReadCachedFile(uint64_t volume_id, uint64_t inode_id,
+                                             std::string& output_path);
+    volumemanager::ErrorCode RetryBusyImages(
+        const std::function<volumemanager::ErrorCode()>& operation);
 
     // 把即将被清理的终态任务摘要追加写入 log_dir_/task_done_<yyyymmdd>.log；
     // 同一天追加，文件不存在时新建。写入失败仅记录 sidecar 原因，不影响清理主流程。
@@ -556,6 +554,7 @@ private:
     // 下载线程按写镜像字节数节流，raw 空间由卷管理器独立控制。
     mutable std::mutex archive_backpressure_mutex_;
     std::condition_variable archive_backpressure_cv_;
+    std::atomic<uint64_t> read_image_epoch_{0};  // 唤醒因读镜像占用而推迟的目录交接
     std::string archive_failure_;
 
     // 下载断点：当前未下完的 MDS 请求与其下一个待下载文件下标；阻塞时不丢请求。

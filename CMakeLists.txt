@@ -174,6 +174,7 @@ add_library(optical_node_manager STATIC
     src/data_node/optical_node/optical_node_manager/volume_manager/error_codes.cpp
     src/data_node/optical_node/optical_node_manager/volume_manager/utils.cpp
     src/data_node/optical_node/optical_node_manager/volume_manager/async_file_io.cpp
+    src/data_node/optical_node/optical_node_manager/volume_manager/async_read.cpp
     src/data_node/optical_node/optical_node_manager/volume_manager/pack_selector.cpp
     src/data_node/optical_node/optical_node_manager/volume_manager/prepared_file.cpp
     src/data_node/optical_node/optical_node_manager/volume_manager/seal_scope.cpp

@@ -50,6 +50,22 @@ struct Workspace {
     fs::path root;
     fs::path image;
     fs::path temp;
+    volumemanager::ReadImageUsageSnapshot usage;
+    std::vector<uint64_t> unregistered;
+    uint64_t raced = 0;
+    uint64_t error = 0;
+    int snapshots = 0;
+
+    SpaceManager::ReadImageCallbacks Callbacks() {
+        return {
+            [this] { ++snapshots; return usage; },
+            [this](uint64_t id) {
+                unregistered.push_back(id);
+                if (id == raced) return ErrorCode::VOLUME_BUSY;
+                return id == error ? ErrorCode::IO_ERROR : ErrorCode::SUCCESS;
+            }
+        };
+    }
 
     Workspace() {
         auto pattern = (fs::temp_directory_path() / "space-manager-XXXXXX").string();
@@ -108,7 +124,7 @@ void CheckStats(const SpaceManager& space, uint64_t reads, uint64_t writes,
 
 void HandoffAndRelease() {
     Workspace w;
-    SpaceManager space(w.image.string() + "/");
+    SpaceManager space(w.image.string() + "/", w.Callbacks());
     const auto first = w.Publish(1);
     const auto second = w.Publish(2);
     std::ofstream(first / "0.zst") << "shared";
@@ -157,7 +173,7 @@ void HandoffAndRelease() {
 
 void CapacityAndLru() {
     Workspace w;
-    SpaceManager space(w.image.string());
+    SpaceManager space(w.image.string(), w.Callbacks());
     const auto a = w.ReadImage(10);
     const auto b = w.ReadImage(11);
     const auto c = w.ReadImage(12);
@@ -175,6 +191,7 @@ void CapacityAndLru() {
     CHECK(space.CheckWriteBundleCapacity(bundle.string()) == ErrorCode::SUCCESS);
     CHECK(space.SnapshotImageEntries().size() == 3);
     CHECK(space.AdoptWriteBundle(13, bundle.string()) == ErrorCode::SUCCESS);
+    CHECK(w.snapshots == 1 && w.unregistered == (std::vector<uint64_t>{11, 12}));
     CHECK(fs::exists(w.image / a.filename()));
     CHECK(!fs::exists(w.image / b.filename()) && !fs::exists(w.image / c.filename()));
     CheckStats(space, 1, 1, read, write);
@@ -198,7 +215,7 @@ void CapacityAndLru() {
 
 void SharedReadAndRollback() {
     Workspace w;
-    SpaceManager space(w.image.string());
+    SpaceManager space(w.image.string(), w.Callbacks());
     const auto read = w.ReadImage(51);
     const auto bundle = w.Publish(52);
     fs::create_hard_link(read, bundle / "0.zst");
@@ -220,7 +237,7 @@ void SharedReadAndRollback() {
 
 void SparseAndVariableReadSizes() {
     Workspace w;
-    SpaceManager space(w.image.string());
+    SpaceManager space(w.image.string(), w.Callbacks());
     const auto sparse = w.ReadImage(61);
     fs::resize_file(sparse, 8U << 20);
     const auto small = w.ReadImage(62);
@@ -238,9 +255,90 @@ void SparseAndVariableReadSizes() {
     CheckStats(space, 1, 0, bytes, 0);
 }
 
+void UsageAndBestFit() {
+    Workspace w;
+    SpaceManager space(w.image.string(), w.Callbacks());
+    auto file = [&](uint64_t id, size_t kib) {
+        auto path = w.ReadImage(id);
+        std::ofstream(path) << std::string(kib * 1024, 'a');
+        return path;
+    };
+    const auto small = file(1, 16), large = file(2, 128), best = file(3, 64);
+    const auto wanted = file(4, 48), active = file(5, 48), incoming = file(6, 48);
+    const auto capacity = Allocated(small) + Allocated(large) + Allocated(best) +
+                          Allocated(wanted) + Allocated(active);
+    CHECK(space.SetCapacityInBytes(capacity) == ErrorCode::SUCCESS);
+    for (auto& path : {small, large, best, wanted, active})
+        CHECK(space.MoveFrom(path.string(), ImageCategory::READ) == ErrorCode::SUCCESS);
+    CHECK(w.snapshots == 0 && w.unregistered.empty());
+    w.usage.required = {4, 5, 999};
+    w.usage.busy = {5};
+    CHECK(space.MoveFrom(incoming.string(), ImageCategory::READ) == ErrorCode::SUCCESS);
+    CHECK(w.snapshots == 1 && w.unregistered == std::vector<uint64_t>{3});
+    CHECK(!fs::exists(w.image / best.filename()) && fs::exists(w.image / small.filename()));
+    CHECK(fs::exists(w.image / large.filename()) && fs::exists(w.image / wanted.filename()));
+    w.usage.busy = {1, 2, 5, 6};
+    CHECK(space.RemoveSingleReadImage() == ErrorCode::SUCCESS);
+    CHECK(w.snapshots == 2 && w.unregistered.back() == 4);
+    CHECK(space.RemoveSingleReadImage() == ErrorCode::VOLUME_BUSY);
+    CHECK(w.snapshots == 3 && w.unregistered.size() == 2);
+}
+
+void UsageRaceAndRollback() {
+    Workspace w;
+    SpaceManager space(w.image.string(), w.Callbacks());
+    const auto a = w.ReadImage(1), b = w.ReadImage(2), c = w.ReadImage(3);
+    const auto bytes = Allocated(a);
+    CHECK(space.SetCapacityInBytes(2 * bytes) == ErrorCode::SUCCESS);
+    CHECK(space.MoveFrom(a.string(), ImageCategory::READ) == ErrorCode::SUCCESS);
+    CHECK(space.MoveFrom(b.string(), ImageCategory::READ) == ErrorCode::SUCCESS);
+    w.usage.busy = {1, 2};
+    CHECK(space.MoveFrom(c.string(), ImageCategory::READ) == ErrorCode::VOLUME_BUSY);
+    CHECK(w.snapshots == 1 && w.unregistered.empty() && fs::exists(c));
+    CheckStats(space, 2, 0, 2 * bytes, 0);
+    w.usage.busy.clear();
+    w.raced = 1;
+    w.error = 2;
+    CHECK(space.MoveFrom(c.string(), ImageCategory::READ) == ErrorCode::IO_ERROR);
+    CHECK(w.snapshots == 2 && w.unregistered == (std::vector<uint64_t>{1, 2}));
+    CHECK(fs::exists(w.image / a.filename()) && fs::exists(w.image / b.filename()) && fs::exists(c));
+    CheckStats(space, 2, 0, 2 * bytes, 0);
+    w.error = 0;
+    CHECK(space.MoveFrom(c.string(), ImageCategory::READ) == ErrorCode::SUCCESS);
+    CHECK(w.snapshots == 3 && w.unregistered == (std::vector<uint64_t>{1, 2, 1, 2}));
+    CHECK(fs::exists(w.image / a.filename()) && !fs::exists(w.image / b.filename()));
+    // 模拟注销成功、unlink 失败。空间表仍应保留原条目。
+    fs::rename(w.image / a.filename(), a);
+    fs::create_directory(w.image / a.filename());
+    w.raced = 0;
+    CHECK(space.RemoveSingleReadImage() == ErrorCode::IO_ERROR);
+    CheckStats(space, 2, 0, 2 * bytes, 0);
+    fs::remove(w.image / a.filename());
+    fs::rename(a, w.image / a.filename());
+    CHECK(space.RemoveSingleReadImage() == ErrorCode::SUCCESS);
+    CheckStats(space, 1, 0, bytes, 0);
+}
+
+void SharedReadUsage() {
+    Workspace w;
+    SpaceManager space(w.image.string(), w.Callbacks());
+    const auto a = w.ReadImage(1), b = w.temp / "volume_2.vimg", c = w.ReadImage(3);
+    fs::create_hard_link(a, b);
+    CHECK(space.SetCapacityInBytes(Allocated(a)) == ErrorCode::SUCCESS);
+    CHECK(space.MoveFrom(a.string(), ImageCategory::READ) == ErrorCode::SUCCESS);
+    CHECK(space.MoveFrom(b.string(), ImageCategory::READ) == ErrorCode::SUCCESS);
+    w.usage.busy = {2};
+    CHECK(space.MoveFrom(c.string(), ImageCategory::READ) == ErrorCode::VOLUME_BUSY);
+    CHECK(w.unregistered.empty() && fs::exists(w.image / a.filename()));
+    w.usage.busy.clear();
+    CHECK(space.MoveFrom(c.string(), ImageCategory::READ) == ErrorCode::SUCCESS);
+    CHECK(w.snapshots == 2 && w.unregistered == (std::vector<uint64_t>{1, 2}));
+    CheckStats(space, 1, 0, Allocated(w.image / c.filename()), 0);
+}
+
 void IncompleteAndOverCapacity() {
     Workspace w;
-    SpaceManager space(w.image.string());
+    SpaceManager space(w.image.string(), w.Callbacks());
     const auto dir = w.image / "volume_71.bundle";
     fs::create_directory(dir);
     std::ofstream(dir / "0.zst") << "unfinished release";
@@ -259,13 +357,13 @@ void IncompleteAndOverCapacity() {
 void Recovery() {
     Workspace w;
     {
-        SpaceManager space(w.image.string());
+        SpaceManager space(w.image.string(), w.Callbacks());
         CHECK(space.SetCapacityInBytes(1ULL << 20) == ErrorCode::SUCCESS);
         CHECK(space.AdoptWriteBundle(21, w.Publish(21).string()) == ErrorCode::SUCCESS);
         CHECK(space.MoveFrom(w.ReadImage(22).string(), ImageCategory::READ) == ErrorCode::SUCCESS);
         CHECK(space.AdoptWriteBundle(23, w.Publish(23).string()) == ErrorCode::SUCCESS);
     }
-    SpaceManager space(w.image.string());
+    SpaceManager space(w.image.string(), w.Callbacks());
     fs::create_directory_symlink(w.image / "volume_21.bundle", w.image / "volume_24.bundle");
     CHECK(space.RebuildManagementTable() == ErrorCode::SUCCESS);
     CHECK(space.HasWriteBundle(21) && space.HasWriteBundle(23) && !space.HasWriteBundle(24));
@@ -290,7 +388,7 @@ void Recovery() {
 
 void RejectConflictsAndUnsafePaths() {
     Workspace w;
-    SpaceManager space(w.image.string());
+    SpaceManager space(w.image.string(), w.Callbacks());
     CHECK(space.SetCapacityInBytes(1ULL << 20) == ErrorCode::SUCCESS);
     const auto source = w.Publish(31);
     CHECK(space.AdoptWriteBundle(0, source.string()) == ErrorCode::INVALID_VOLUME_ID);
@@ -324,7 +422,7 @@ void RejectConflictsAndUnsafePaths() {
 
 void OversizedBundle() {
     Workspace w;
-    SpaceManager space(w.image.string());
+    SpaceManager space(w.image.string(), w.Callbacks());
     const auto dir = w.Publish(51);
     const auto bytes = BundleBase(dir);
     CHECK(bytes > 1 && space.SetCapacityInBytes(bytes - 1) == ErrorCode::SUCCESS);
@@ -336,7 +434,7 @@ void OversizedBundle() {
 
 void ConcurrentDelivery() {
     Workspace w;
-    SpaceManager space(w.image.string());
+    SpaceManager space(w.image.string(), w.Callbacks());
     const auto source = w.Publish(41).string();
     const auto bytes = BundleBase(source);
     CHECK(space.SetCapacityInBytes(bytes) == ErrorCode::SUCCESS);
@@ -357,12 +455,15 @@ int main() try {
     CapacityAndLru();
     SharedReadAndRollback();
     SparseAndVariableReadSizes();
+    UsageAndBestFit();
+    UsageRaceAndRollback();
+    SharedReadUsage();
     IncompleteAndOverCapacity();
     Recovery();
     RejectConflictsAndUnsafePaths();
     OversizedBundle();
     ConcurrentDelivery();
-    std::cout << "SpaceManager: 9 cases passed\n";
+    std::cout << "SpaceManager: 12 cases passed\n";
     return 0;
 } catch (const std::exception& ex) {
     std::cerr << "SpaceManager: " << ex.what() << '\n';

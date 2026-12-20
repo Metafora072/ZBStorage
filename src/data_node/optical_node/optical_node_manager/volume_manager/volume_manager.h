@@ -1,6 +1,7 @@
 #pragma once
 
 #include "volume_metadata.h"
+#include "read_image_usage.h"
 #include "error_codes.h"
 #include "async_file_io.h"
 #include "thread_pool.h"
@@ -65,6 +66,25 @@ public:
     virtual ErrorCode OnPackFinished(const PackReport& report) = 0;
 };
 
+struct ReadReport {
+    uint64_t task_id = 0;
+    uint64_t volume_id = 0; // 入口卷，跨卷文件为尾卷
+    uint64_t inode_id = 0;
+    uint64_t file_size = 0; // 成功时为完整文件的原始字节数
+    ErrorCode result = ErrorCode::READ_FAILED;
+    std::string prepared_path; // 仅成功时有效，指向单帧文件或分片目录
+};
+
+class IReadReporter {
+public:
+    virtual ~IReadReporter() = default;
+    // 不同任务可并发回调，参数只在调用期间有效。回调中不可销毁管理器。
+    // 多个任务共享同一轮调卷。受理整批后立即返回，加载完成时逐卷登记或通知失败。
+    virtual ErrorCode OnVolumesRequired(const std::vector<uint64_t>& volume_ids) = 0;
+    // 仅对成功报告返回 SUCCESS 才接管产物，其他情况由管理器清理。
+    virtual ErrorCode OnReadFinished(const ReadReport& report) = 0;
+};
+
 struct PackEntry;
 
 // 超出缓存的本地批次逐组等待暂存，整批成功后才允许打包。
@@ -123,7 +143,7 @@ struct CollectFileInfo {
 struct SliceOptions {
     uint64_t slice_bytes = 64ULL << 20;
     uint64_t flight_bytes = 0;  // 0 按窗口和单卷容量选择
-    size_t window = 0;          // 0 取线程池的一半，限于 1～4
+    size_t window = 0;          // 0 取写线程池的一半，限于 1～4
     uint64_t threshold_bytes = 256ULL << 20;
 };
 
@@ -133,11 +153,16 @@ struct VolumeManagerOptions {
     SliceOptions slices{};
     uint64_t processing_bytes = 0;       // 0 按普通文件和压缩上界计算
     uint64_t max_raw_cache_bytes = 256ULL << 20;  // 写缓存常开，0 使用默认上限
-    size_t worker_thread_count = 0;       // 0 由 ThreadPool 自动选择
+    // 两个线程池独立配置，显式设为 0 时由对应线程池按硬件并发数选择。
+    size_t write_worker_thread_count = 16;
+    size_t read_worker_thread_count = 16;
+    size_t read_slice_window = 4;        // 单文件并行解码帧数，0 使用默认值，最多占满读线程池
+    uint64_t read_processing_bytes = 0;  // 读侧帧头及流式输入、输出缓冲总额，0 按读池大小选择
 };
 
 class VolumeManager;
 class SliceCollectHandle;
+struct ReadImageRegistry;
 
 // 一个压缩帧的下载缓冲区。网络请求使用文件绝对偏移，可并发、乱序写入。
 class RawSliceHandle {
@@ -179,7 +204,7 @@ private:
     std::weak_ptr<State> state_;
 };
 
-// 分批挂载镜像时由调用方保留，同一任务串行推进。析构会清理未交付的数据。
+// 分批登记镜像时由调用方保留，同一任务串行推进。析构会释放剩余需求并清理未交付的数据。
 class FileReadTask {
 public:
     FileReadTask();
@@ -193,6 +218,7 @@ private:
     struct State;
     uint64_t task_id_ = 0;
     std::unique_ptr<State> state_;
+    void Reset(bool handed_off);
 };
 
 struct StagedSliceRange {
@@ -218,7 +244,7 @@ struct SliceBudgetStats {
     uint64_t flight_used;
 };
 
-// 本实例写入任务的缓冲区预留，不含驻留的写缓存、Zstd 工作区和临时盘额度。
+// 本实例处理任务的缓冲区预留，不含驻留的写缓存、Zstd 工作区和临时盘额度。
 struct ProcessingMemoryStats {
     uint64_t limit_bytes;
     uint64_t reserved_bytes;
@@ -309,6 +335,18 @@ public:
     ErrorCode FinishSliceCollect(SliceCollectHandle& handle);
     ErrorCode AbortSliceCollect(SliceCollectHandle& handle);
 
+    // 回调在管理器锁外执行。任务绑定受理时的接收方，接收方须存活至最终回调返回。
+    // 传入 nullptr 停止受理新任务，已受理的任务仍向原接收方上报。
+    void SetReadReporter(IReadReporter* reporter);
+    // 先设置读目录并注册回调。任务号非零且在途唯一，SUCCESS 仅表示已受理。
+    ErrorCode SubmitRead(uint64_t task_id, uint64_t volume_id, uint64_t inode_id);
+    // 异步取消，已开始交接的结果不可撤回。取消完成后上报 TASK_CANCELLED。
+    ErrorCode CancelRead(uint64_t task_id);
+    // 将加载失败反馈给仍在等待该卷的任务。error 须为失败码。
+    ErrorCode NotifyVolumeLoadFailed(uint64_t volume_id, ErrorCode error);
+    // 停止异步受理，取消未交接任务并等到回调返回。可重复调用，不能在读回调中调用。
+    ErrorCode StopAsyncReads();
+
     /**
      * @brief 从单卷或尾卷入口还原数据，校验成功后原子发布文件或目录
      * @param volume_id 所属卷，必须为有效卷 ID
@@ -319,11 +357,11 @@ public:
      */
     ErrorCode ReadFile(uint64_t volume_id, uint64_t inode_id, std::string& output_path);
 
-    // 缺卷返回 VOLUME_NOT_FOUND；挂载后用同一任务重试，可复用已验证的帧。
+    // 缺卷返回 VOLUME_NOT_FOUND；登记后用同一任务重试，可复用已验证的帧。
     ErrorCode ReadFile(uint64_t volume_id, uint64_t inode_id, std::string& output_path,
                        FileReadTask& task);
 
-    /** @brief 查询指定分片的元数据。全局元数据从已挂载镜像按需读取。 */
+    /** @brief 查询指定分片的元数据。全局元数据从已登记镜像按需读取。 */
     ErrorCode GetFileMetadata(uint64_t volume_id, uint64_t inode_id,
                               FileMetadata& metadata) const;
 
@@ -336,19 +374,11 @@ public:
     ErrorCode ReadAllInodesAndDirectories(uint64_t volume_id,
                                            std::string& output_path);
 
-    /**
-     * @brief 卸载读侧完整镜像，仅移除映射，保留文件。
-     * @param volume_id 卷镜像ID
-     * @return ErrorCode 操作结果
-     */
-    ErrorCode UnmountVolume(uint64_t volume_id);
-
-    /**
-     * @brief 挂载卷镜像，重建管理资源
-     * @param volume_path 卷镜像文件路径
-     * @return ErrorCode 操作结果
-     */
-    ErrorCode MountVolume(const std::string& volume_path);
+    // 校验卷号和文件内容后发布只读索引，文件归上层管理。
+    ErrorCode RegisterReadImage(uint64_t volume_id, const std::string& image_path);
+    ReadImageUsageSnapshot SnapshotReadImageUsage() const;
+    // 仅撤销登记。正在登记或使用时返回 VOLUME_BUSY，空闲的有效卷号允许重复注销。
+    ErrorCode UnregisterReadImage(uint64_t volume_id);
 
     // ========================================================================
     // 写入侧缓存 API
@@ -379,9 +409,6 @@ public:
      */
     size_t GetCacheFileCount() const;
 
-    std::unordered_map<uint64_t, VolumeMetadata> mounted_volumes_;  // 已挂载的卷镜像
-    std::unordered_map<VolumeInodeKey, FileIndex, VolumeInodeKeyHash> file_metadata_cache_; // 已挂载卷的文件索引
-    std::unordered_map<uint64_t, std::string> mounted_volume_paths_;
     std::unordered_map<uint64_t, RawEntry> raw_pending_files_;   // 未压缩条目
     std::unordered_map<uint64_t, PackEntry> pack_pool_;          // 已压缩、待打包条目
     size_t inflight_count_ = 0;                      // 已选批的条目由 BoundWrite 独占
@@ -419,13 +446,6 @@ public:
      */
     ErrorCode ForceSeal();
 
-    /**
-     * @brief 删除已挂载的完整镜像并卸载。写侧交付目录由接收方清理。
-     * @param volume_id 已挂载卷的 ID
-     * @return ErrorCode 操作结果
-     */
-    ErrorCode ReleaseVolumeImage(uint64_t volume_id);
-
     // ========================================================================
     // 计量与水位数
     // ========================================================================
@@ -457,11 +477,11 @@ public:
     /** @brief 模块临时盘总占用 */
     uint64_t GetTempBytes() const;
 
-    /** @brief 已挂载镜像数 */
-    size_t GetMountedVolumeCount() const;
+    /** @brief 已登记镜像数 */
+    size_t GetRegisteredReadImageCount() const;
 
-    /** @brief 已挂载镜像 ID 列表 */
-    std::vector<uint64_t> GetMountedVolumeIds() const;
+    /** @brief 已登记镜像 ID 列表 */
+    std::vector<uint64_t> GetRegisteredReadImageIds() const;
 
     /** @brief in-flight 条目数 */
     size_t GetInflightCount() const;
@@ -482,6 +502,8 @@ public:
     void ReleaseSliceRange(StagedSliceRange& tail);
     SliceBudgetStats GetSliceBudgetStats() const;
     ProcessingMemoryStats GetProcessingMemoryStats() const;
+    // 同步和异步读取共用的帧头、输入和输出缓冲预留量。Zstd 工作区与索引另计。
+    ProcessingMemoryStats GetReadProcessingMemoryStats() const;
 
 private:
     friend class SliceCollectHandle;
@@ -571,7 +593,8 @@ private:
     std::string input_file_dir_;
     std::string temp_dir_;
     std::string read_dir_;
-    mutable std::mutex mount_mutex_;           // 串行挂载提交和卸载清理，删除文件时释放状态锁
+    // 跨卷任务持有弱引用，可在管理器销毁后安全放弃。
+    std::shared_ptr<ReadImageRegistry> read_images_;
     mutable std::mutex state_mutex_;   // 保护共享元数据和待打包集合
     // 每次只有一个执行者推进写卷/交接。占用期间没有互斥锁跨越回调。
     class PackTurn {
@@ -606,10 +629,70 @@ private:
     };
     std::deque<BoundWrite> writes_; // 仅由当前打包执行者推进
     std::optional<Delivery> delivery_; // 已发布目录，按 report.volume_id 确认
-    std::unordered_set<uint64_t> writing_ids_; // 阻止外部挂载冲突
+    std::unordered_set<uint64_t> writing_ids_; // 阻止外部登记冲突
     std::unordered_set<uint64_t> issued_ids_;  // 已绑定的卷号不能再次分配
     StagingSync staging_sync_;
-    ThreadPool thread_pool_;           // 线程池，用于压缩/I/O 并行化
+    ThreadPool write_thread_pool_;     // 归档源文件采集、普通文件及分片压缩
+    ThreadPool read_thread_pool_;      // 从已登记的卷镜像读取并解压各帧
+    const size_t read_slice_window_;
+    static constexpr size_t read_header_bytes = FrameDecodeOptions::header_bytes;
+    static constexpr size_t read_frame_bytes = read_header_bytes + FrameDecodeOptions::buffer_limit;
+    const uint64_t read_processing_limit_;
+    const size_t read_slot_bytes_;
+    uint64_t read_reserved_ = 0;
+    uint64_t read_peak_ = 0;
+    size_t ReserveReadLocked(size_t slots);
+    void ReleaseReadLocked(size_t slots);
+
+    using VolumeWaiters = std::list<uint64_t>; // 按开始等卷的顺序保存任务号
+    struct AsyncRead {
+        AsyncRead(uint64_t task_id, uint64_t volume_id, uint64_t inode_id, IReadReporter* receiver)
+            : progress(task_id), report{task_id, volume_id, inode_id, 0, ErrorCode::READ_FAILED, {}},
+              reporter(receiver) {}
+
+        FileReadTask progress;
+        ReadReport report;
+        IReadReporter* reporter;
+        std::atomic<ErrorCode> failure{ErrorCode::SUCCESS};
+        enum class Phase { Runnable, Reading, WaitingVolume, Delivering };
+        Phase phase = Phase::Runnable;
+        size_t slots = 0; // 派发前预留，回调或等待前归还
+        std::unordered_map<uint64_t, VolumeWaiters::iterator> waiting_on; // 反向索引，取消时直接摘除
+    };
+    // 任务在受理时分配一次节点。两个链表之间用 splice 转移，索引和工作线程引用保持有效。
+    using ReadIterator = std::list<AsyncRead>::iterator;
+    mutable std::mutex read_mutex_;
+    std::condition_variable read_cv_;
+    std::condition_variable read_space_cv_;
+    std::list<AsyncRead> read_dispatch_queue_; // 正常读取按 FIFO，取消及失败收尾优先
+    std::list<AsyncRead> read_inflight_;       // 读取、等卷或交接中
+    std::unordered_map<uint64_t, ReadIterator> read_tasks_;
+    // 每个缺卷要么等待合批，要么已发起加载。通知只访问对应卷的等待者。
+    std::unordered_map<uint64_t, VolumeWaiters> volume_waiters_;
+    std::set<uint64_t> pending_read_volumes_;
+    std::unordered_map<uint64_t, uint64_t> loading_volumes_; // 卷号 -> 发起该批回调的任务号
+    size_t read_jobs_ = 0; // 已取得执行名额的文件数，不含等卷任务
+    IReadReporter* read_reporter_ = nullptr;
+    bool read_stop_ = false;
+    std::thread read_thread_;
+    std::thread::id read_thread_id_;
+    std::once_flag read_join_once_;
+    ErrorCode StartRead(FileReadTask& task, uint64_t volume_id, uint64_t inode_id);
+    ErrorCode AdvanceRead(FileReadTask& task, std::string& output);
+    void QueueReadLocked(ReadIterator task);
+    void FailReadLocked(ReadIterator task, ErrorCode error);
+    void ReadLoop();
+    void DispatchRead(AsyncRead& task);
+    ErrorCode ReadOneVolume(AsyncRead& task);
+    void YieldReadLocked(AsyncRead& task, bool waiting);
+    void RunRead(AsyncRead& task);
+    void FinishRead(AsyncRead& task, ErrorCode result);
+    bool IndexReadWaitersLocked(AsyncRead& task);
+    void AddReadWaiterLocked(AsyncRead& task, uint64_t volume_id);
+    void RemoveReadWaitersLocked(AsyncRead& task);
+    std::vector<uint64_t> ClaimReadVolumesLocked(const AsyncRead& task);
+    void RequestReadVolumes(AsyncRead& task);
+    ErrorCode ResolveReadVolumeLocked(uint64_t volume_id, ErrorCode result);
 
     // 调度线程只负责合批和预留处理额度，压缩工作线程不等待其他线程池任务。
     struct CompressionGroup;
@@ -665,7 +748,6 @@ private:
     ErrorCode BindVolumeId(IPackReporter* receiver, uint64_t& id);
     ErrorCode WriteBoundVolume();
     ErrorCode DeliverVolume();
-    ErrorCode UnmountVolumeLocked(uint64_t volume_id);
 
     // 生成 V4 前缀和字节区间清单，硬链接暂存数据，等待同步后原子发布。
     ErrorCode PublishBundle(const std::string& directory, const VolumeMetadata& volume,

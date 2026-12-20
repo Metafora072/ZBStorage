@@ -61,10 +61,12 @@ volume images, packs those images onto optical discs, burns the discs, and serve
   `log/runtime_state_snapshot`. On startup the node reconciles these records with local
   manifests, burn receipts and the disc index before starting the workers. A simulator
   file alone cannot confirm a burn. Raw download buffers and simulator operations are
-  in memory and must be restarted if interrupted.
+  in memory and must be restarted if interrupted. Runtime recovery accepts V3 snapshots only.
+  The node reopens validated prepared files and resubmits pending reads with their original
+  task IDs. Read handles and notification streams expire on restart.
 - Scheduler heartbeat reports readiness from `IsArchiveEngineReady()` and now carries a device
   inventory aligned with the profile's three groups: one `hdd-cache` (`OPTICAL_SPACE_CAPACITY_IN_IMAGES ×
-  OPTICAL_VOLUME_SIZE_BYTES`, free derived from `staging_used_images`),
+  OPTICAL_VOLUME_SIZE_BYTES`, free space accounts for allocated blocks and active read reservations),
   one aggregated `disc` (`OPTICAL_DISC_CAPACITY_BYTES × disc_count`, free from `disc_count − disc_used`),
   and one `optical-drive` per drive (`optical-drive-<i>`, per-drive read/write bandwidth).
   Accumulated write bytes are reported only via `ReportNodeMetrics` (`write_bytes`, archive-file
@@ -177,6 +179,8 @@ model and `PROFILE` describes the capabilities reported to the scheduler.
 | `OPTICAL_VOLUME_SLICE_THRESHOLD_BYTES` | 256 MiB | files larger than this use slices. A smaller enabled write cache also lowers this threshold. Zero selects all nonempty files. |
 | `OPTICAL_VOLUME_WRITE_WORKER_THREAD_COUNT` | `16` | workers for archive input, compression and staging |
 | `OPTICAL_VOLUME_READ_WORKER_THREAD_COUNT` | `16` | workers for volume image reads and decompression |
+| `OPTICAL_VOLUME_READ_PROCESSING_BYTES` | `0` | streaming decode buffer budget in bytes. Zero selects a budget based on the volume read pool size. |
+| `OPTICAL_VOLUME_READ_INDEX_CACHE_BYTES` | `268435456` | in-memory volume index budget in bytes. Zero enables sequential lookups without caching. |
 | `OPTICAL_VOLUME_READ_SLICE_WINDOW` | `4` | maximum concurrent frames per file, capped at the read pool size. Zero restores the default. |
 | `OPTICAL_SPACE_CAPACITY_IN_IMAGES` | `1000` | max images kept in `image/` (READ + WRITE share the cap) |
 | `OPTICAL_DISC_CAPACITY_BYTES` | `1099511627776` | max size of one optical disc (bytes, 1 TiB) |
@@ -189,7 +193,7 @@ model and `PROFILE` describes the capabilities reported to the scheduler.
 | --- | --- | --- |
 | `OPTICAL_LIBRARY_TOTAL_DISC_COUNT` | `1000` | configured model disc count; zero is explicitly rejected because the current model cannot represent an empty physical library |
 | `OPTICAL_LIBRARY_SLOT_COUNT` | `100000` | rack slot count; reported as `total_slots` (raised to ≥ `OPTICAL_LIBRARY_TOTAL_DISC_COUNT`) |
-| `OPTICAL_LIBRARY_DRIVE_COUNT` | `20` | number of optical drives |
+| `OPTICAL_LIBRARY_DRIVE_COUNT` | `20` | number of shared drives. The streaming read and burn pools each use one worker per drive. |
 | `OPTICAL_LIBRARY_ARM_COUNT` | `4` | number of mechanical arms |
 | `OPTICAL_LIBRARY_BURN_IMAGE_SIZE_BYTES` | `10737418240` | fallback burn size when the real image size is unknown |
 | `OPTICAL_LIBRARY_BURN_BANDWIDTH_MBPS` | `20.0` | burn bandwidth (MB/s) |

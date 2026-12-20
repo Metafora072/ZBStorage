@@ -39,6 +39,8 @@ struct OpticalNodeConfig {
     uint32_t write_worker_thread_count{16};  // 0 按硬件并发数选择
     uint32_t read_worker_thread_count{16};
     uint32_t read_slice_window{4};  // 单文件并行解码帧数
+    uint64_t read_processing_bytes{0};  // 0 按读池大小确定解码缓冲预算
+    uint64_t read_index_cache_bytes{256ULL << 20};  // 0 关闭索引缓存
 
     // OPTICAL_SPACE_CAPACITY_IN_IMAGES 为 image_dir 可容纳的镜像数上限（硬上限，READ + WRITE 共用；默认盘 1TiB / 卷 10GiB
     // 下单盘约 113 个镜像，故取值需远大于单盘镜像数）。

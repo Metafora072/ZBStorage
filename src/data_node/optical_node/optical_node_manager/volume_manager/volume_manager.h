@@ -275,6 +275,9 @@ public:
      */
     ~VolumeManager();
 
+    // 调用方停止提交后，在保存节点快照前收齐读取、压缩和打包回调。仅用于停机。
+    void Shutdown();
+
     // 禁止拷贝构造和拷贝赋值
     VolumeManager(const VolumeManager&) = delete;
     VolumeManager& operator=(const VolumeManager&) = delete;
@@ -375,13 +378,15 @@ public:
     ErrorCode ReadAllInodesAndDirectories(uint64_t volume_id,
                                            std::string& output_path);
 
-    // 外部通知完整读镜像已落盘。只记录卷号、路径并唤醒等待者，首次读取才校验并挂载索引。
+    // 外部通知完整读镜像已落盘。登记驻留，对仍有需求的新镜像建立首次读取保护后唤醒等待者，首次读取才校验并挂载索引。
     ErrorCode RegisterReadImage(uint64_t volume_id, const std::string& image_path);
     // 仅查询上层通知的磁盘驻留记录，不访问文件系统或索引。
     bool IsReadImageOnDisk(uint64_t volume_id) const;
     ReadIndexCacheStats GetReadIndexCacheStats() const;
     ReadImageUsageSnapshot SnapshotReadImageUsage() const;
-    // 逐出前由空间管理器复核 BUSY 并阻止新读。删除失败时用原路径重新通知驻留。
+    // 在驻留表锁外通知，最后一个使用引用释放时传卷号，首次保护因需求归零而解除时传 0。
+    void SetReadImageReleaseCallback(std::function<void(uint64_t)> callback);
+    // 逐出前复核 BUSY、首次读取保护并阻止新读。删除失败时用原路径重新通知驻留。
     ErrorCode BeginReadImageRemoval(uint64_t volume_id);
     // 外部通知镜像已移出磁盘。先自动卸载索引，再撤销驻留记录。空闲的有效卷号允许重复通知。
     ErrorCode UnregisterReadImage(uint64_t volume_id);

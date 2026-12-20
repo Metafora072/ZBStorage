@@ -5,6 +5,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <functional>
+#include <list>
 #include <map>
 #include <memory>
 #include <optional>
@@ -28,7 +29,8 @@ namespace zb::metrics { class NodeMetricsCollector; }
 namespace optical_node_manager {
 
 // 顶层读写管理：协调 volume_manager 缓存、cd_manager 异步光盘调度与后台工作线程。
-class OpticalNodeManager : private volumemanager::IPackReporter {
+class OpticalNodeManager : private volumemanager::IPackReporter,
+                           private volumemanager::IReadReporter {
 public:
     // #region 1. 构造 / 析构
 
@@ -215,12 +217,12 @@ private:
     };
     bool DiscoverRecoveryFiles(RecoveryIds& reserved);
 
-    // 读回 log/runtime_state_snapshot，恢复关机前的内存态：任务表 / 三个任务队列 /
-    // ID 计数器与可用 ID 池 / 归档队列与下载断点 / 卷读索引 / 镜像管理表。
+    // 读回 log/runtime_state_snapshot，恢复关机前的内存态：任务表 / 刻录队列 /
+    // ID 计数器与可用 ID 池 / 归档队列与下载断点 / 镜像管理表。
     // 这里只加载，所有盘片验证通过后再消费快照。
     //
     // 快照缺失（首次启动 / 上次异常退出）或某段损坏都不阻塞启动：
-    // V2 校验和或分段边界错误时整体舍弃快照，依靠盘上记录恢复。
+    // 只接受 V3。版本、校验和或分段边界错误时舍弃快照，依靠盘上记录恢复。
     //
     // 无论有无快照都会执行 ID 计数与可用 ID 池的对齐：若快照缺失而计数器仍从 1 重来，
     // MoveFrom 的 rename 会直接覆盖 image/ 中已有的 volume_<id>.vimg，故对齐是必须的。
@@ -273,8 +275,6 @@ private:
     // 任务 attempt_count 是否已达上限（防止重试风暴）。
     bool ShouldGiveUpRetry(uint64_t task_id) const;
 
-    volumemanager::ErrorCode ReadCachedFile(uint64_t volume_id, uint64_t inode_id,
-                                             std::string& output_path);
     volumemanager::ErrorCode RetryBusyImages(
         const std::function<volumemanager::ErrorCode()>& operation);
 
@@ -287,13 +287,11 @@ private:
     // 只用 task_id 重新取任务，不使用可能已被 Update(std::move(...)) 移空的本地副本。
     void NotifyPreparedFileReady(uint64_t task_id);
 
-    // 准备引用与读取引用都归零后清理该任务的准备产物：
-    // unlink 提取出来的临时文件，并把任务置 FINISH（交由清理线程移除记录）。
-    // 只清理本任务产物，不删除光盘归档原件、不改元数据。调用方须已确认引用归零。
+    // 准备和会话引用归零后结束业务任务，最后一个共享引用退出后删除产物。
     void CleanupPreparedArtifact(uint64_t task_id);
 
-    // 重建阶段（单线程、起线程之前）扫描 read_dir_，删除没有被任何 READ 任务
-    // file_path 认领的孤儿产物文件。只删普通文件，不删目录。
+    // 单线程恢复 READY 共享关系，清理无人认领的读取产物，再启动工作线程重提等待任务。
+    volumemanager::ErrorCode RestoreReadyRead(const WR_task::WRTask& task);
     void CleanupOrphanReadArtifacts();
     // #endregion
 
@@ -302,8 +300,6 @@ private:
     // 消费 cd_read_task_queue_，把 CD_READ 任务提交给 cd_manager。
     void CDReadTaskProcessor();
 
-    // 消费 zip_task_queue_ 中的读任务及旧快照中尚未处理的批尾请求。
-    void ZipTaskProcessor();
 
     // 按交接序号检查卷清单、上报文件入口并持久化排盘结果。
     void ProcessPackResults();
@@ -320,15 +316,18 @@ private:
 
     // #region 8. cd_read 线程辅助与回调
 
-    // 构造一个 CD_READ 任务（光盘库读请求）并登记入 task_map_ / cd_read_task_queue_；
-    // 仅 ZipTaskProcessor 调用（单线程），无需加锁。
-    void EnqueueCDReadTask(const std::string& disk_id, const std::string& volume_id);
-
-    // 把 CD_READ 任务包装为 cd_manager 的 ReadRequest 并提交。
-    bool SubmitCDReadTaskToCDManager(const WR_task::WRTask& task);
-
-    // cd_manager 读完成回调（对应 CD_READ 任务）：镜像转移 + 触发按卷批量读。
+    struct CDReadTask;
+    volumemanager::ErrorCode OnVolumesRequired(const std::vector<uint64_t>& volumes) override;
+    volumemanager::ErrorCode OnReadFinished(const volumemanager::ReadReport& report) override;
+    CDReadTask* FindCDRead(uint64_t task_id);
+    // 真实装盘占用共享光驱时不能阻塞刻录。仿真器的独立流线程不占用光驱。
+    enum class ReadDrive { Simulated, Mounted };
+    bool OnCDReadReady(uint64_t task_id, ReadDrive drive);
+    bool OnCDReadData(uint64_t task_id, const uint8_t* data, size_t size);
     void OnCDReadComplete(const cd_manager_sim::ReadCompleteEvent& event);
+    void SubmitCDRead(std::list<CDReadTask>& task);
+    void FinishCDRead(CDReadTask& task);
+    void NotifyReadSpace();
     // #endregion
 
     // #region 9. 压缩 / 打包与封盘
@@ -409,10 +408,13 @@ private:
 
     // 状态查询在 Run 前和 Shutdown 后也需要卷容量。
     const volumemanager::VolumeManagerOptions volume_options_;
-    // 等待提交 cd_manager 的光盘库读（镜像加载）任务队列，仅承载 CD_READ。
-    WR_task::WRTaskQueue* cd_read_task_queue_;
-    // 等待压缩 / 缓存查询的任务队列。
-    WR_task::WRTaskQueue* zip_task_queue_;
+    // 每次调卷只有一个上下文。提交、传输和完成在三条链表间转移同一个节点。
+    std::mutex cd_read_mutex_;
+    std::condition_variable cd_read_cv_;
+    std::list<CDReadTask> cd_read_task_queue_, cd_read_active_, cd_read_completed_;
+    std::list<CDReadTask> cd_read_waiting_for_space_;
+    std::unordered_map<uint64_t, std::list<CDReadTask>::iterator> cd_read_by_id_;
+    bool cd_reads_closed_ = false;
     // 等待归档消费线程处理的任务队列（MDS 下发的批次）。
     ArchiveRequestQueue* archive_task_queue_;
     // scheduler 服务地址，构造注入；供归档线程查询节点视图。
@@ -432,6 +434,31 @@ private:
     // 读会话表：read_handle -> 会话，并跟踪每个任务的读取引用数。
     ReadSessionTable read_sessions_;
 
+    // 入口卷号和 inode 决定产物路径。同一路径只允许一份相同版本和大小的产物。
+    using ReadKey = std::pair<uint64_t, uint64_t>;
+    struct SharedRead {
+        explicit SharedRead(const WR_task::WRTask& task)
+            : execution_id(task.task_id), size(task.expected_file_size),
+              has_version(task.has_file_version), version(task.file_version) {}
+        bool Matches(const WR_task::WRTask& task) const {
+            return size == task.expected_file_size && has_version == task.has_file_version &&
+                   (!has_version || version == task.file_version);
+        }
+        uint64_t execution_id;
+        uint64_t size;
+        bool has_version;
+        uint64_t version;
+        std::unordered_set<uint64_t> tasks;
+        std::shared_ptr<ReadArtifact> artifact;
+        bool removing = false;
+        bool retry_remove = false;
+    };
+    std::mutex prepared_mutex_;
+    std::map<ReadKey, SharedRead> shared_reads_;
+    volumemanager::ErrorCode SubmitFileRead(WR_task::WRTask task);
+    void TryRemoveArtifact(const ReadKey& key);
+    void RetryArtifactCleanup();
+
     // 启动前恢复、停机后快照。运行期间补号线程和打包回调共用这把锁。
     std::queue<uint64_t> available_volume_ids;
     std::mutex volume_id_mutex_;
@@ -445,10 +472,6 @@ private:
     std::queue<uint64_t> available_disk_ids;
     // 两个可用 ID 池共用的容量上限（OPTICAL_ARCHIVE_AVAILABLE_ID_COUNT）。
     uint8_t available_id_count_{0};
-
-    // 按 volume_id 索引的挂起读任务映射（线程安全）；
-    // 用于"卷镜像就绪时批量推进"以及"新读请求搭便车"判定。
-    VolumeTaskMap volume_read_index_{};
 
     // 负责缓存未命中的底层光盘读 / 刻录调度。
     std::unique_ptr<cd_manager_sim::CDManager> cd_manager_;
@@ -465,11 +488,10 @@ private:
     // 在启动节点线程前配置好 input/、temp/、read/，在线程退出后释放。
     std::unique_ptr<volumemanager::VolumeManager> volume_manager_;
 
-    // 后台工作线程：卷号预取 / 打包结果 / 光盘库读 / 压缩 / 刻录 / 归档。
+    // 后台工作线程：卷号预取 / 打包结果 / 调卷 / 刻录 / 归档。
     std::thread volume_id_thread_;
     std::thread pack_result_thread_;
     std::thread cd_read_task_thread_;
-    std::thread zip_task_thread_;
     std::thread cd_burn_task_thread_;
     std::thread burn_result_thread_;
     std::thread archive_task_thread_;
@@ -554,7 +576,10 @@ private:
     // 下载线程按写镜像字节数节流，raw 空间由卷管理器独立控制。
     mutable std::mutex archive_backpressure_mutex_;
     std::condition_variable archive_backpressure_cv_;
-    std::atomic<uint64_t> read_image_epoch_{0};  // 唤醒因读镜像占用而推迟的目录交接
+    // 等待期间不持有目录锁、任务锁或卷索引锁。
+    std::mutex read_space_mutex_;
+    std::condition_variable read_space_cv_;
+    std::atomic<uint64_t> read_image_epoch_{0};
     std::string archive_failure_;
 
     // 下载断点：当前未下完的 MDS 请求与其下一个待下载文件下标；阻塞时不丢请求。

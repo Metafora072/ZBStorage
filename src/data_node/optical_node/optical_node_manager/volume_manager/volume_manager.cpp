@@ -160,6 +160,11 @@ VolumeManager::VolumeManager(const VolumeManagerOptions& options)
 }
 
 VolumeManager::~VolumeManager() {
+    Shutdown();
+}
+
+void VolumeManager::Shutdown() {
+    if (!compression_thread_.joinable()) return;
     StopAsyncReads();
     // 在压缩线程池和暂存同步线程仍可用时收齐网络任务。
     if (auto session = network_session_) EndSliceCollect(session, ErrorCode::READ_FAILED);
@@ -1555,7 +1560,12 @@ ErrorCode VolumeManager::RegisterReadImage(uint64_t id, const std::string& path)
         std::scoped_lock lock(state_mutex_, read_images_->mutex);
         if (writing_ids_.count(id)) return ErrorCode::INVALID_VOLUME_ID;
         auto [it, inserted] = read_images_->disk_images.try_emplace(id, id, path);
-        if (!inserted) {
+        if (inserted) {
+            // 与驻留登记原子生效，先保护再唤醒。最后一个需求已退出时只保留缓存。
+            auto usage = read_images_->usage.find(id);
+            if (usage != read_images_->usage.end() && usage->second.required)
+                usage->second.first_read_protected = true;
+        } else {
             // 删除失败后，上层以同一路径恢复可读状态。
             if (!it->second.removing || it->second.path != path) return ErrorCode::VOLUME_ALREADY_EXISTS;
             it->second.removing = false;
@@ -1576,7 +1586,7 @@ ErrorCode VolumeManager::BeginReadImageRemoval(uint64_t id) {
     if (!id) return ErrorCode::INVALID_VOLUME_ID;
     std::scoped_lock lock(state_mutex_, read_images_->mutex);
     if (writing_ids_.count(id)) return ErrorCode::INVALID_PARAMETER;
-    if (read_images_->BusyLocked(id)) return ErrorCode::VOLUME_BUSY;
+    if (read_images_->RemovalBlockedLocked(id)) return ErrorCode::VOLUME_BUSY;
     auto it = read_images_->disk_images.find(id);
     if (it == read_images_->disk_images.end()) return ErrorCode::VOLUME_NOT_FOUND;
     if (it->second.removing) return ErrorCode::VOLUME_BUSY;
@@ -1589,12 +1599,20 @@ ReadIndexCacheStats VolumeManager::GetReadIndexCacheStats() const {
     return read_images_->stats;
 }
 
+void VolumeManager::SetReadImageReleaseCallback(std::function<void(uint64_t)> callback) {
+    ReadImageRegistry::ReleaseCallback registered;
+    if (callback) registered = std::make_shared<std::function<void(uint64_t)>>(std::move(callback));
+    std::lock_guard<std::mutex> lock(read_images_->mutex);
+    registered.swap(read_images_->released);
+}
+
 ReadImageUsageSnapshot VolumeManager::SnapshotReadImageUsage() const {
     ReadImageUsageSnapshot snapshot;
     std::lock_guard<std::mutex> lock(read_images_->mutex);
     for (const auto& [id, usage] : read_images_->usage) {
         if (usage.required) snapshot.required.insert(id);
         if (usage.busy) snapshot.busy.insert(id);
+        if (usage.first_read_protected) snapshot.first_read_protected.insert(id);
     }
     return snapshot;
 }
@@ -1607,7 +1625,7 @@ ErrorCode VolumeManager::UnregisterReadImage(uint64_t id) {
     {
         std::scoped_lock lock(state_mutex_, read_images_->mutex);
         if (writing_ids_.count(id)) return ErrorCode::INVALID_PARAMETER;
-        if (read_images_->BusyLocked(id)) return ErrorCode::VOLUME_BUSY;
+        if (read_images_->RemovalBlockedLocked(id)) return ErrorCode::VOLUME_BUSY;
         const auto it = read_images_->disk_images.find(id);
         if (it == read_images_->disk_images.end()) return ErrorCode::SUCCESS;
         // 锁内先卸载索引再撤销驻留，锁外释放索引数组并归还额度。

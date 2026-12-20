@@ -40,6 +40,8 @@ volumemanager::VolumeManagerOptions BuildVolumeManagerOptions(const OpticalNodeC
     options.write_worker_thread_count = cfg.write_worker_thread_count;
     options.read_worker_thread_count = cfg.read_worker_thread_count;
     options.read_slice_window = cfg.read_slice_window;
+    options.read_processing_bytes = cfg.read_processing_bytes;
+    options.read_index_cache_bytes = cfg.read_index_cache_bytes;
     return options;
 }
 
@@ -204,8 +206,7 @@ volumemanager::ErrorCode OpticalStorageServiceImpl::ReadPreparedFile(
         uint64_t read_handle, uint64_t offset, uint64_t size, std::string* out,
         optical_node_manager::ReadPreparedFileResult* result) {
     std::shared_lock<zb::rpc_support::FiberSharedMutex> gate(handoff_mu_);
-    // 缓存命中路径记账：区间读由本地 image/ 镜像（HDD 缓存）提供，成功时累计实际返回字节。
-    // 需要回读光盘时的镜像加载另行计入 disc 采集器（见 OnCDReadComplete）。
+    // 区间读累计 PreparedFile 实际返回字节。调卷由 FinishCDRead 单独计入光驱。
     auto operation = metrics_cache_hit_.Start(zb::metrics::OperationKind::kRead);
     const volumemanager::ErrorCode ret =
         optical_node_manager_->ReadPreparedFile(read_handle, offset, size, out, result);

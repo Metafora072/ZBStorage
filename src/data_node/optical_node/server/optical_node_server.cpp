@@ -299,7 +299,7 @@ private:
         status->set_background_valid(inv.background_valid &&
             inv.pending_write_tasks <= 0xFFFFFFFFull && inv.pending_read_tasks <= 0xFFFFFFFFull);
         status->set_physical_health_observed(false); // 当前没有 SMART/光驱/坏盘硬件探测源。
-        status->set_observation_source("cd_manager_sim; staging=allocated_blocks; health=software/model");
+        status->set_observation_source("cd_manager_sim; staging=allocated_blocks+read_reservations; health=software/model");
         status->set_collection_error(inv.collection_error + (valid ? "" : "inventory unverified; "));
         status->set_pending_archive_batches(inv.pending_archive_batches);
         status->set_background_tasks(inv.background_tasks);

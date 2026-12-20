@@ -45,9 +45,9 @@ using namespace volumemanager;
 constexpr uint64_t MiB = 1ULL << 20;
 constexpr uint64_t firstVolume = (1ULL << 32) + 1;
 constexpr uint64_t cacheBytes = 256 * MiB;
-constexpr uint64_t scaledCapacity = 100'000'000;
+uint64_t scaledCapacity = 100 * MiB;
 constexpr uint64_t baseCapacity = 10 * 1024 * MiB;
-constexpr uint64_t ScaleBytes(uint64_t bytes) {
+uint64_t ScaleBytes(uint64_t bytes) {
     return (bytes * scaledCapacity + baseCapacity / 2) / baseCapacity;
 }
 bool scaled = false;
@@ -886,6 +886,53 @@ void CheckReadShutdown(uint64_t first) {
             vm.SubmitRead(3, 55, 2) == ErrorCode::MANAGER_NOT_READY, "shutdown did not drain");
 }
 
+void CheckFirstReadProtection(uint64_t first) {
+    std::atomic<int> released{0}, abandoned{0};
+    ReadReceiver reader;
+    VolumeManager vm(ReadOptions(1));
+    vm.SetReadImageReleaseCallback([&](uint64_t id) {
+        // 回调须在驻留表锁外执行，首次保护转 BUSY 不可触发。
+        const auto state = vm.SnapshotReadImageUsage();
+        if (id == first && state.busy.empty()) ++released;
+        if (!id && state.first_read_protected.empty()) ++abandoned;
+    });
+    ConfigureDirectories(vm);
+    std::string file;
+    {
+        FileReadTask one(71);
+        Require(vm.ReadFile(first, 1, file, one) == ErrorCode::VOLUME_NOT_FOUND, "first demand");
+        {
+            FileReadTask two(72);
+            Require(vm.ReadFile(first, 2, file, two) == ErrorCode::VOLUME_NOT_FOUND, "second demand");
+            Check(vm.RegisterReadImage(first, Image(first)), "register demanded image");
+            auto usage = vm.SnapshotReadImageUsage();
+            Require(usage.required.count(first) && usage.first_read_protected.count(first) &&
+                    usage.busy.empty() && vm.BeginReadImageRemoval(first) == ErrorCode::VOLUME_BUSY &&
+                    vm.UnregisterReadImage(first) == ErrorCode::VOLUME_BUSY, "evicted before first read");
+        }
+        Require(vm.SnapshotReadImageUsage().first_read_protected.count(first),
+                "second demand dropped shared protection");
+    }
+    auto usage = vm.SnapshotReadImageUsage();
+    Require(usage.required.empty() && usage.first_read_protected.empty() && abandoned == 1, "abandoned protection");
+    Check(vm.UnregisterReadImage(first), "evict unused image");
+    Check(vm.RegisterReadImage(first, Image(first)), "late arrival without demand");
+    Require(vm.SnapshotReadImageUsage().first_read_protected.empty(), "late arrival protected");
+    Check(vm.UnregisterReadImage(first), "evict late arrival");
+
+    vm.SetReadReporter(&reader);
+    reader.load = [&](const auto&) { return vm.RegisterReadImage(first, Image(first)); };
+    PauseRead(vm, first);
+    usage = vm.SnapshotReadImageUsage();
+    const bool busy = !released && usage.busy.count(first) && usage.first_read_protected.empty() &&
+                      vm.BeginReadImageRemoval(first) == ErrorCode::VOLUME_BUSY;
+    resume_read.set_value();
+    RemovePrepared(reader.Wait(1, ErrorCode::SUCCESS).prepared_path);
+    Check(vm.StopAsyncReads(), "drain first read");
+    Require(busy && released == 1 && reader.requests.size() == 1, "protection to busy transition");
+    Check(vm.UnregisterReadImage(first), "evict after first read");
+}
+
 void CheckReadDuringRemoval(uint64_t first, uint64_t second) {
     ReadReceiver reader;
     VolumeManager vm(ReadOptions(1));
@@ -1070,6 +1117,7 @@ void CheckAsyncReads() {
         Check(writer.ForceSeal(), "seal third fixture");
         third = AssembleLocal(writer);
     }
+    CheckFirstReadProtection(first);
     CheckReadDuringRemoval(first, second);
     CheckReadIndexCache(first, second, third);
     CheckReadDispatch(first, second);
@@ -2172,13 +2220,24 @@ void CheckSingleFrameTail() {
             "completed tail stayed pinned or missing front was lost");
     // 前一轮解压完成的帧随任务保存，补齐前卷时尾卷已被移除。
     RemoveImage(vm, tail);
-    Check(vm.RegisterReadImage(firstVolume, Image(firstVolume)), "mount one-frame front");
+    Check(vm.RegisterReadImage(firstVolume, Image(firstVolume)), "register one-frame front");
+    usage = vm.SnapshotReadImageUsage();
+    Require(usage.required.count(firstVolume) && usage.first_read_protected.count(firstVolume) &&
+            usage.busy.empty() && vm.UnregisterReadImage(firstVolume) == ErrorCode::VOLUME_BUSY,
+            "front evicted before its first use");
+    // 另一读取先使用前卷，释放后原任务仍需此卷，此时才允许逐出。
+    FileMetadata probe;
+    Check(vm.GetFileMetadata(firstVolume, 8, probe), "first use of front");
+    usage = vm.SnapshotReadImageUsage();
+    Require(usage.required.count(firstVolume) && usage.first_read_protected.empty() && usage.busy.empty(),
+            "idle front retained protection after first use");
     Check(vm.UnregisterReadImage(firstVolume), "evict required but idle front");
     Require(vm.SnapshotReadImageUsage().required.count(firstVolume), "eviction lost demand");
     Check(vm.RegisterReadImage(firstVolume, Image(firstVolume)), "re-register front");
     Check(vm.ReadFile(tail, 8, path, task), "resume two-frame task");
     usage = vm.SnapshotReadImageUsage();
-    Require(usage.required.empty() && usage.busy.empty(), "resumed task leaked usage");
+    Require(usage.required.empty() && usage.first_read_protected.empty() && usage.busy.empty(),
+            "resumed task leaked usage");
     Require(path == "read/" + Id(tail, 8), "wrong two-frame path");
     RemoveImage(vm, firstVolume);
     Verify(path, "input/pair", 8, tail, 2);
@@ -2321,7 +2380,11 @@ void Restore(VolumeManager& vm, bool cross, size_t count) {
 } // namespace
 
 int main(int argc, char** argv) try {
-    if ((argc == 2 || (argc == 3 && std::string(argv[2]) == "100MB")) && std::string(argv[1]) == "async") {
+    if (argc >= 3 && std::string(argv[argc - 1]) == "100MB") scaledCapacity = 100'000'000;
+    const auto scaledProfile = [](const std::string& value) {
+        return value == "100MiB" || value == "100MB";
+    };
+    if ((argc == 2 || (argc == 3 && scaledProfile(argv[2]))) && std::string(argv[1]) == "async") {
         scaled = argc == 3;
         CheckAsyncReads();
         std::cout << "PASS async\n";
@@ -2368,8 +2431,8 @@ int main(int argc, char** argv) try {
     Require(argc == 3 || argc == 4, "expected scenario, phase and optional capacity in GiB");
     const std::string scenario = argv[1], phase = argv[2];
     const std::string profile = argc == 4 ? argv[3] : "10";
-    scaled = profile == "100MB";
-    Require(scaled || profile == "1" || profile == "10", "expected 100MB, 1 or 10 GiB");
+    scaled = scaledProfile(profile);
+    Require(scaled || profile == "1" || profile == "10", "expected 100MiB, 100MB, 1 or 10 GiB");
     auto options = scaled ? ScaledOptions() : VolumeManagerOptions{};
     if (!scaled) options.volume_size = profile == "1" ? (1ULL << 30) : baseCapacity;
     const auto capacity = options.volume_size;

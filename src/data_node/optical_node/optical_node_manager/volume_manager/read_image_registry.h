@@ -11,7 +11,7 @@
 
 namespace volumemanager {
 
-// 磁盘驻留由外部通知。索引只在持有 Pin 时按需挂载，淘汰不影响磁盘驻留。
+// 磁盘驻留由外部通知。索引只在持有 Pin 时按需挂载，卸载不影响磁盘驻留。
 struct ReadImageRegistry {
     explicit ReadImageRegistry(uint64_t limit) { stats.limit_bytes = limit; }
     struct CachedIndex {
@@ -33,12 +33,19 @@ struct ReadImageRegistry {
     struct Usage {
         size_t required = 0;
         size_t busy = 0;
+        bool first_read_protected = false;
     };
 
     std::mutex mutex;
     std::unordered_map<uint64_t, Image> disk_images; // 卷号是唯一驻留记录，路径由上层提供
     std::unordered_map<uint64_t, Usage> usage;
     ReadIndexCacheStats stats;
+    using ReleaseCallback = std::shared_ptr<const std::function<void(uint64_t)>>;
+    ReleaseCallback released;
+    static void NotifyReleased(const ReleaseCallback& callback, uint64_t id) noexcept {
+        if (!callback) return;
+        try { (*callback)(id); } catch (...) {} // 析构路径不能传播上层异常
+    }
 
     // 构建或回收中的索引也计入预算。锁内只转移链表节点，锁外析构数组后再归还额度。
     struct PendingIndex {
@@ -67,10 +74,19 @@ struct ReadImageRegistry {
         return it != usage.end() && it->second.busy;
     }
 
-    void ReleaseLocked(uint64_t id, size_t Usage::*counter) {
+    bool RemovalBlockedLocked(uint64_t id) const {
+        const auto it = usage.find(id);
+        return it != usage.end() && (it->second.busy || it->second.first_read_protected);
+    }
+
+    bool ReleaseLocked(uint64_t id, size_t Usage::*counter) {
         auto it = usage.find(id);
         --(it->second.*counter);
+        // 首次取得引用前所有需求消失时，随最后一个需求一并解除保护。
+        const bool released = !it->second.busy &&
+            (counter == &Usage::busy || (!it->second.required && it->second.first_read_protected));
         if (!it->second.required && !it->second.busy) usage.erase(it);
+        return released;
     }
 
     // 引用覆盖挂载、查找、读取及所有失败路径。仅通知磁盘驻留时不取引用。
@@ -81,11 +97,17 @@ struct ReadImageRegistry {
         Pin& operator=(const Pin&) = delete;
         ~Pin() {
             if (!held_) return;
-            std::lock_guard<std::mutex> lock(registry_.mutex);
-            registry_.ReleaseLocked(id_, &Usage::busy);
+            ReleaseCallback callback;
+            {
+                std::lock_guard<std::mutex> lock(registry_.mutex);
+                if (registry_.ReleaseLocked(id_, &Usage::busy)) callback = registry_.released;
+            }
+            NotifyReleased(callback, id_);
         }
         void AcquireLocked() {
-            ++registry_.usage[id_].busy;
+            auto& usage = registry_.usage[id_];
+            ++usage.busy;
+            usage.first_read_protected = false;
             held_ = true;
         }
         const Image* FindAndAcquire() {

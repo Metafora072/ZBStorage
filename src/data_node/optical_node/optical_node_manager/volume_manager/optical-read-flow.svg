@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="800" height="1150" viewBox="0 0 800 1150" role="img" aria-labelledby="title desc">
   <title id="title">光盘节点异步读取流程</title>
-  <desc id="desc">卷镜像管理器按卷号查驻留表。缺卷时，节点先在 SpaceManager 预留位置，再提交任务号、光盘号、卷偏移和大小。仿真器受理后立即分块输出，节点边写入边计算摘要。预测读取完成与实际传输完成两者均满足后，CDManager 报告成功。节点校验并发布镜像，最后通知已落盘。读任务访问时复用索引或按需挂载索引，解压并恢复文件。</desc>
+  <desc id="desc">卷镜像管理器按卷号查驻留表。缺卷时，节点登记上下文并提交任务号、光盘号、卷偏移和大小。CDManager 的读取池与刻录池独立运行，各自的线程数等于对应光驱数。仿真器受理后立即投递读取池，真实光盘库在装盘后投递。读取工作线程触发就绪回调，节点向 SpaceManager 申请空间，成功后分块接收并计算摘要。仿真器在预测到期且传输成功后报告完成。节点校验并发布镜像，通知驻留。读任务按需挂载索引，解压并恢复文件。</desc>
   <defs>
     <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="9" markerHeight="9" markerUnits="userSpaceOnUse" orient="auto">
       <path d="M0 0 10 5 0 10Z" fill="#526b80"/>
@@ -46,16 +46,17 @@
 
   <rect class="node" x="414" y="313" width="344" height="91" rx="10"/>
   <text class="api" x="586" y="339">OnVolumesRequired(volume_ids)</text>
-  <text x="586" y="365">节点定位卷镜像，向 SpaceManager</text>
-  <text x="586" y="390">申请空间和临时文件句柄</text>
+  <text x="586" y="365">节点定位卷镜像，登记调卷上下文</text>
+  <text class="api" x="586" y="390">SubmitReadTask(request)</text>
   <path class="edge" d="M586 404V425"/>
   <rect class="disc" x="414" y="427" width="344" height="190" rx="10"/>
-  <text class="title brown" x="586" y="455">节点提交光盘区间读请求</text>
-  <text class="api" x="586" y="481">task_id, disc_id,</text>
-  <text class="api" x="586" y="503">offset_in_disc, image_size_bytes</text>
-  <text x="586" y="536">仿真器受理后立即分块输出</text>
-  <text x="586" y="564">节点边写入边计算摘要</text>
-  <text class="label brown" x="586" y="595">预测时刻已到且传输成功，报告完成</text>
+  <text class="title brown" x="586" y="453">CDManager 流式读取线程池</text>
+  <text x="586" y="478">仿真器受理后立即入队</text>
+  <text x="586" y="501">真实光盘库装盘后入队</text>
+  <text class="api" x="586" y="527">OnCDReadReady(task_id)</text>
+  <text x="586" y="552">节点向 SpaceManager 申请空间</text>
+  <text x="586" y="576">就绪后分块接收并计算摘要</text>
+  <text class="label brown" x="586" y="601">仿真预测到期且传输成功后通知</text>
   <path class="edge" d="M586 617V638"/>
   <rect class="node" x="414" y="640" width="344" height="134" rx="10"/>
   <text class="title" x="586" y="668">节点核对接收长度和摘要</text>

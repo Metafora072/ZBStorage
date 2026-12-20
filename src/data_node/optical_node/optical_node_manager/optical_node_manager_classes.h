@@ -111,7 +111,6 @@ inline constexpr const char* kRebuildDiscImageIndex = "RebuildDiscImageIndex";
 
 // 后台线程创建失败的细分 phase。
 inline constexpr const char* kThreadRead    = "StartBackgroundWorkers.thread=read";
-inline constexpr const char* kThreadZip     = "StartBackgroundWorkers.thread=zip";
 inline constexpr const char* kThreadBurn    = "StartBackgroundWorkers.thread=burn";
 inline constexpr const char* kThreadArchive = "StartBackgroundWorkers.thread=archive";
 
@@ -126,7 +125,6 @@ inline constexpr const char* kSendArchiveMetadata = "SendArchiveMetadata";
 inline constexpr const char* kArchiveTaskProcessor = "ArchiveTaskProcessor";
 inline constexpr const char* kOnCDReadComplete  = "OnCDReadComplete";
 inline constexpr const char* kOnCDBurnComplete  = "OnCDBurnComplete";
-inline constexpr const char* kZipTaskProcessor  = "ZipTaskProcessor";
 inline constexpr const char* kCDReadTaskProcessor = "CDReadTaskProcessor";
 inline constexpr const char* kCDBurnTaskProcessor = "CDBurnTaskProcessor";
 inline constexpr const char* kCleanupTaskProcessor = "CleanupTaskProcessor";
@@ -150,9 +148,9 @@ inline constexpr const char* kCleanupOrphanReadArtifacts = "CleanupOrphanReadArt
 
 namespace WR_task {
 
-// 任务生命周期状态：START 等待 zip；WAITING 等底层调度；LOADING 已下发 cd_manager（仅 CD_READ）；
+// 任务生命周期状态：START 已登记；WAITING 等底层调度；LOADING 已下发 cd_manager（仅 CD_READ）；
 // READY 读产物已解压可读（仅 READ）；ZIPPED 压缩完成；CD_BURNING 刻录中（仅 CD_BURN / DISC_BURN）；
-// FINISH 已消费完毕（READ 读完 / WRITE 压缩完 / CD_BURN 烧完 / DISC_BURN 刻录完 / batch 处理完 / CD_READ 加载完）；FAILED 终态。
+// FINISH 已消费完毕（READ 读完 / WRITE 压缩完 / CD_BURN 烧完 / DISC_BURN 刻录完 / CD_READ 调卷完成）；FAILED 终态。
 // BURN_FINALIZING 表示刻录已确认，正在登记索引、上报或释放。追加枚举值以保留已有快照编号。
 // FINISH / FAILED 为终态，由清理线程周期性从 task_map_ 移除 FINISH 任务。
 enum class WRTaskState { START, WAITING, LOADING, READY, ZIPPED, CD_BURNING, FINISH, FAILED, BURN_FINALIZING };
@@ -177,9 +175,9 @@ inline const char* WRTaskStateToString(WRTaskState state) {
 //   WRITE                写任务（压缩并封装进卷镜像）
 //   CD_BURN              单卷刻录任务（旧链路保留）
 //   DISC_BURN            光盘级刻录任务：一张光盘包含多个卷镜像，volume_ids 有效
-//   READ_BATCH_BY_VOLUME 仅 volume_id 有效，镜像就绪后批量推进该卷下挂起的 READ 任务
-//   CD_READ              光盘库读请求：让光盘库把某卷镜像加载回 image_dir_（不产出用户数据）
-enum class WRTaskType { READ, WRITE, CD_BURN, DISC_BURN, READ_BATCH_BY_VOLUME, CD_READ, ARCHIVE_FLUSH };
+//   CD_READ              调卷任务，完成后在 image_dir_ 登记驻留
+// 编号 4 已停用，保留其余任务在快照中的原编号。
+enum class WRTaskType { READ, WRITE, CD_BURN, DISC_BURN, CD_READ = 5, ARCHIVE_FLUSH };
 
 inline const char* WRTaskTypeToString(WRTaskType type) {
     switch (type) {
@@ -187,7 +185,6 @@ inline const char* WRTaskTypeToString(WRTaskType type) {
         case WRTaskType::WRITE:                return "WRITE";
         case WRTaskType::CD_BURN:              return "CD_BURN";
         case WRTaskType::DISC_BURN:            return "DISC_BURN";
-        case WRTaskType::READ_BATCH_BY_VOLUME: return "READ_BATCH_BY_VOLUME";
         case WRTaskType::CD_READ:              return "CD_READ";
         case WRTaskType::ARCHIVE_FLUSH:        return "ARCHIVE_FLUSH";
     }
@@ -219,7 +216,7 @@ public:
     std::string file_path;
 
     // 仅 READ 有效：上层 PrepareRead 请求的关联与核对信息。
-    // 本层不解释这些字段，仅在 READY 时回传给协调层用于发送 ReadReady。
+    // V3 保存请求标识和文件身份。通知会话只在本次进程有效，重启后按原任务号重新打开。
     std::string request_id;              // 客户端准备请求编号
     uint64_t session_id{0};              // 通知会话（0 表示无/未关联）
     uint64_t expected_file_size{0};      // 提交时给出的逻辑大小，用于就绪时核对
@@ -310,7 +307,7 @@ public:
         this->file_version = file_version;
     }
 
-    // 设置写任务载荷；disk_id/volume_id 留空，由 ZipTaskProcessor 分配。
+    // 旧写任务的快照载荷。
     void SetWriteTask(const std::string& inode_id) {
         this->disk_id.clear();
         this->volume_id.clear();
@@ -349,18 +346,6 @@ public:
         this->volume_ids = volume_ids;
         this->expected_image_size_bytes = expected_image_size_bytes;
         this->type = WRTaskType::DISC_BURN;
-        state = WRTaskState::START;
-        state_changed_at_ms = NowMs();
-    }
-
-    // 设置按镜像批量读请求载荷；仅 volume_id 有效。
-    void SetReadBatchByVolumeTask(const std::string& volume_id) {
-        this->disk_id.clear();
-        this->volume_id = volume_id;
-        this->inode_id.clear();
-        this->inode_id_num = INVALID_INODE_ID;
-        this->file_path.clear();
-        this->type = WRTaskType::READ_BATCH_BY_VOLUME;
         state = WRTaskState::START;
         state_changed_at_ms = NowMs();
     }
@@ -743,164 +728,22 @@ private:
 }  // namespace WR_task
 
 // ============================================================================
-// 以下内容来自 volume_task_map.h，以及归档接口的领域结构
+// 读取产物、会话与归档接口
 // ============================================================================
 
 namespace optical_node_manager {
 
-/**
- * @brief 按 volume_id 索引 task_id 集合的线程安全映射。
- *
- * 一个 volume_id 可同时被多个 task 引用（读 / 写 / 刻录），
- * 用于"按卷批量推进"和"新读请求搭便车"判定。
- */
-class VolumeTaskMap {
-public:
-    VolumeTaskMap() = default;
-    ~VolumeTaskMap() = default;
-
-    VolumeTaskMap(const VolumeTaskMap&) = delete;
-    VolumeTaskMap& operator=(const VolumeTaskMap&) = delete;
-    VolumeTaskMap(VolumeTaskMap&&) = delete;
-    VolumeTaskMap& operator=(VolumeTaskMap&&) = delete;
-
-    /**
-     * @brief 将 task_id 登记到指定 volume_id 下；task_id 已存在则返回 false。
-     */
-    bool AddTask(const std::string& volume_id, uint64_t task_id) {
-        std::lock_guard<std::mutex> lock(mutex_);
-        auto& vec = map_[volume_id];
-        if (std::find(vec.begin(), vec.end(), task_id) != vec.end()) {
-            return false;
-        }
-        vec.push_back(task_id);
-        return true;
-    }
-
-    /**
-     * @brief 从指定 volume_id 下移除 task_id；移除后该 volume 项自动回收。
-     * @return true 表示成功移除；false 表示未找到。
-     */
-    bool RemoveTask(const std::string& volume_id, uint64_t task_id) {
-        std::lock_guard<std::mutex> lock(mutex_);
-        auto it = map_.find(volume_id);
-        if (it == map_.end()) {
-            return false;
-        }
-        auto& vec = it->second;
-        auto vit = std::find(vec.begin(), vec.end(), task_id);
-        if (vit == vec.end()) {
-            return false;
-        }
-        vec.erase(vit);
-        if (vec.empty()) {
-            map_.erase(it);
-        }
-        return true;
-    }
-
-    /**
-     * @brief 返回指定 volume_id 下所有 task_id（拷贝）；volume 不存在返回空。
-     */
-    std::vector<uint64_t> GetTasks(const std::string& volume_id) const {
-        std::lock_guard<std::mutex> lock(mutex_);
-        auto it = map_.find(volume_id);
-        if (it == map_.end()) {
-            return {};
-        }
-        return it->second;
-    }
-
-    /**
-     * @brief 判断指定 volume_id 下是否登记了 task_id。
-     */
-    bool Contains(const std::string& volume_id, uint64_t task_id) const {
-        std::lock_guard<std::mutex> lock(mutex_);
-        auto it = map_.find(volume_id);
-        if (it == map_.end()) {
-            return false;
-        }
-        const auto& vec = it->second;
-        return std::find(vec.begin(), vec.end(), task_id) != vec.end();
-    }
-
-    /**
-     * @brief 判断指定 volume_id 下是否登记了任意 task。
-     *
-     * 用于"搭便车"预查询：若为 true，新任务直接登记即可，
-     * 由 cd_manager / 镜像回灌链路负责后续唤醒。
-     */
-    bool ContainsVolume(const std::string& volume_id) const {
-        std::lock_guard<std::mutex> lock(mutex_);
-        auto it = map_.find(volume_id);
-        return it != map_.end() && !it->second.empty();
-    }
-
-    /**
-     * @brief 返回当前管理的 volume_id 数量。
-     */
-    size_t Size() const {
-        std::lock_guard<std::mutex> lock(mutex_);
-        return map_.size();
-    }
-
-    /**
-     * @brief 清空整张表（用于 Stop / Reset 流程）。
-     */
-    void Clear() {
-        std::lock_guard<std::mutex> lock(mutex_);
-        map_.clear();
-    }
-
-    /**
-     * @brief 导出整张表的副本（volume_id → task_id 集合），供关机快照落盘。
-     *
-     * 返回的 vector 按 map_ 的遍历顺序排列；恢复时不依赖该顺序（每个 volume_id
-     * 内部的 task_id 顺序被保留，决定批量推进的先后）。
-     */
-    std::vector<std::pair<std::string, std::vector<uint64_t>>> SnapshotAll() const {
-        std::lock_guard<std::mutex> lock(mutex_);
-        std::vector<std::pair<std::string, std::vector<uint64_t>>> out;
-        out.reserve(map_.size());
-        for (const auto& kv : map_) {
-            out.emplace_back(kv.first, kv.second);
-        }
-        return out;
-    }
-
-    /**
-     * @brief 恢复整张表（重启恢复用）：直接覆盖当前内容。
-     *
-     * 与逐条 AddTask 的区别：AddTask 对已存在的 task_id 返回 false，而恢复场景下
-     * 表应被快照内容整体替换，因此这里先 Clear 再批量写入。
-     * 重复的 task_id（同一 volume_id 下）会被去重，空 task_id 列表的 volume 不登记。
-     */
-    void RestoreAll(const std::vector<std::pair<std::string, std::vector<uint64_t>>>& entries) {
-        std::lock_guard<std::mutex> lock(mutex_);
-        map_.clear();
-        for (const auto& kv : entries) {
-            if (kv.first.empty() || kv.second.empty()) {
-                continue;
-            }
-            auto& vec = map_[kv.first];
-            for (uint64_t task_id : kv.second) {
-                if (std::find(vec.begin(), vec.end(), task_id) == vec.end()) {
-                    vec.push_back(task_id);
-                }
-            }
-        }
-    }
-
-private:
-    mutable std::mutex mutex_;
-    std::unordered_map<std::string, std::vector<uint64_t>> map_;
+// 多个 READ 准备引用、打开的会话及正在执行的区间读取共享一个已校验的产物。
+struct ReadArtifact {
+    volumemanager::PreparedFile file;
+    std::string path;
 };
 
 // 一次独立打开的读取会话记录。
 struct ReadSession {
     uint64_t read_handle{0};
     uint64_t task_id{0};
-    std::string artifact_path;   // 服务端本地产物路径（不对外暴露）
+    std::shared_ptr<ReadArtifact> artifact;
     uint64_t file_size{0};
     uint32_t max_read_bytes{0};
 };
@@ -940,7 +783,8 @@ public:
     // 检查 released、插入会话、递增引用在同一把锁内完成。
     AcquireOutcome Acquire(uint64_t task_id, const std::string& artifact_path,
                            uint64_t file_size, uint32_t max_read_bytes,
-                           uint64_t* out_read_handle) {
+                           uint64_t* out_read_handle,
+                           std::shared_ptr<ReadArtifact> artifact = {}) {
         if (out_read_handle == nullptr) {
             return AcquireOutcome::kInvalidArgument;
         }
@@ -957,7 +801,7 @@ public:
         ReadSession session;
         session.read_handle = read_handle;
         session.task_id = task_id;
-        session.artifact_path = artifact_path;
+        session.artifact = std::move(artifact);
         session.file_size = file_size;
         session.max_read_bytes = max_read_bytes;
         sessions_[read_handle] = std::move(session);
@@ -1038,13 +882,26 @@ public:
         return false;
     }
 
-    // 关闭全部读会话（关机时调用）。
-    void CloseAll() {
+    // 清理线程已删除对应任务，不再有新的准备或打开操作。
+    void Forget(uint64_t task_id) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        prepare_released_.erase(task_id);
+        artifact_cleaned_.erase(task_id);
+    }
+
+    // 快照只保存下一个可用句柄号，重启后不复用已失效的旧句柄。
+    uint64_t NextHandle() const { return next_read_handle_.load(); }
+    void RestoreNextHandle(uint64_t next) {
+        next_read_handle_.store(std::max(next, NextHandle()));
+    }
+
+    // 关机关闭会话。已释放准备引用的业务任务不能随快照复活。
+    std::unordered_set<uint64_t> CloseAll() {
         std::lock_guard<std::mutex> lock(mutex_);
         sessions_.clear();
         task_read_refs_.clear();
-        prepare_released_.clear();
         artifact_cleaned_.clear();
+        return std::exchange(prepare_released_, {});
     }
 
 private:
@@ -1060,7 +917,10 @@ private:
         return it == task_read_refs_.end() || it->second == 0;
     }
 
-    std::atomic<uint64_t> next_read_handle_{1};
+    // 无正常关机快照时也避免每次进程启动都从相同的句柄号开始。
+    std::atomic<uint64_t> next_read_handle_{static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count())};
     mutable std::mutex mutex_;
     // read_handle -> 会话。
     std::unordered_map<uint64_t, ReadSession> sessions_;
@@ -2700,7 +2560,7 @@ struct DiscSuperblock {
 //
 // 编码约定与 volume_manager/Serializer、DiscMetaHeader 一致：定长字段按本机字节序
 // memcpy，变长字符串用「u32 长度 + 字节」；解析侧全部带边界检查，截断 / 越界一律
-// 返回 false。V2 在应用任何段之前先核验整个段区的 CRC32，仍兼容 V1。
+// 返回 false。V3 在应用任何段之前先核验整个段区的 CRC32，仅接受当前版本。
 //
 // 段缺失即表示对应状态为空，因此新增段天然向后兼容；字段布局变化时递增
 // RUNTIME_STATE_FORMAT_VERSION。
@@ -2718,7 +2578,7 @@ enum class RuntimeStateLoadResult {
 // 快照文件魔数标识 "ZBRS"。
 constexpr uint32_t RUNTIME_STATE_MAGIC = 0x5A425253u;
 // 快照格式版本；字段布局或编码方式变化时必须递增。
-constexpr uint32_t RUNTIME_STATE_FORMAT_VERSION = 2;
+constexpr uint32_t RUNTIME_STATE_FORMAT_VERSION = 3;
 // 快照文件头固定大小（字节），须与 RuntimeStateMetaHeader::Serialize 的写入顺序一致。
 constexpr uint32_t RUNTIME_STATE_HEADER_SIZE = 4 + 4 + 4 + 4 + 8;
 // 单个 section 头固定大小（字节）：[tag u32][payload_len u64]。
@@ -2726,12 +2586,11 @@ constexpr uint32_t RUNTIME_STATE_SECTION_HEADER_SIZE = 4 + 8;
 
 // section 标识：每段承载一类相互独立的状态，便于按需扩展与容错降级。
 enum class RuntimeStateSectionTag : uint32_t {
-    kCounters = 1,         // next_task_id_ / next_volume_id_ / next_disk_id_
+    kCounters = 1,         // task / volume / disk / read_handle 的下一可用编号
     kAvailableIds = 2,     // available_volume_ids + available_disk_ids
     kTasks = 3,            // task_map_ 中的非终态任务（WRTask blob 序列）
-    kQueues = 4,           // zip / cd_read / cd_burn 三个任务队列的 FIFO 内容
+    kQueues = 4,           // 刻录队列的 FIFO 内容
     kArchiveQueue = 5,     // archive_task_queue_ + 归档下载断点
-    kVolumeReadIndex = 6,  // volume_read_index_（volume_id → task_id 集合）
     kPendingFiles = 7,     // 旧 WRITE 快照保留编号
     kImages = 8,           // space_manager_ 管理表全量快照（volume_id + category，按 LRU 由旧到新）
     kDiscUsage = 9,        // cd_manager 的已使用光盘数（总光盘数由启动配置决定，不落盘）
@@ -2744,7 +2603,7 @@ struct RuntimeStateMetaHeader {
     uint32_t magic_number{RUNTIME_STATE_MAGIC};        // 魔数 "ZBRS"
     uint32_t format_version{RUNTIME_STATE_FORMAT_VERSION};  // 格式版本
     uint32_t section_count{0};                         // section 数量
-    uint32_t reserved{0};                              // V2 为全部 section 的 CRC32，V1 保留
+    uint32_t reserved{0};                              // 全部 section 的 CRC32
     uint64_t created_at_ms{0};                         // 快照生成时刻（epoch 毫秒）
 
     // 序列化为固定 RUNTIME_STATE_HEADER_SIZE 字节。
@@ -2779,7 +2638,7 @@ struct RuntimeStateMetaHeader {
         std::memcpy(&out.created_at_ms, p, sizeof(out.created_at_ms));
 
         return out.magic_number == RUNTIME_STATE_MAGIC &&
-               (out.format_version == 1 || out.format_version == RUNTIME_STATE_FORMAT_VERSION);
+               out.format_version == RUNTIME_STATE_FORMAT_VERSION;
     }
 };
 
@@ -2935,6 +2794,12 @@ inline std::vector<uint8_t> SerializeWRTaskBlob(const WR_task::WRTask& task) {
     AppendString(out, task.last_error_detail);
     AppendU32(out, task.attempt_count);
     AppendU8(out, task.is_failed_terminal ? 1 : 0);
+    if (task.type == WR_task::WRTaskType::READ) {
+        AppendString(out, task.request_id);
+        AppendU64(out, task.expected_file_size);
+        AppendU8(out, task.has_file_version ? 1 : 0);
+        AppendU64(out, task.file_version);
+    }
     return out;
 }
 
@@ -2973,7 +2838,7 @@ inline bool ParseWRTaskBlob(const uint8_t* data, size_t size, WR_task::WRTask& o
         !reader.ReadU32(&volume_ids_count)) {
         return false;
     }
-    if (type > static_cast<uint32_t>(WR_task::WRTaskType::ARCHIVE_FLUSH) ||
+    if (type == 4 || type > static_cast<uint32_t>(WR_task::WRTaskType::ARCHIVE_FLUSH) ||
         state > static_cast<uint32_t>(WR_task::WRTaskState::BURN_FINALIZING)) {
         return false;
     }
@@ -2999,8 +2864,7 @@ inline bool ParseWRTaskBlob(const uint8_t* data, size_t size, WR_task::WRTask& o
         !reader.ReadI32(&last_error_code) ||
         !reader.ReadString(&last_error_detail) ||
         !reader.ReadU32(&attempt_count) ||
-        !reader.ReadU8(&is_failed_terminal) ||
-        reader.remaining() != 0) {
+        !reader.ReadU8(&is_failed_terminal) || is_failed_terminal > 1) {
         return false;
     }
 
@@ -3020,6 +2884,14 @@ inline bool ParseWRTaskBlob(const uint8_t* data, size_t size, WR_task::WRTask& o
     parsed.last_error_detail = std::move(last_error_detail);
     parsed.attempt_count = attempt_count;
     parsed.is_failed_terminal = (is_failed_terminal != 0);
+    if (parsed.type == WR_task::WRTaskType::READ) {
+        uint8_t has_version = 0;
+        if (!reader.ReadString(&parsed.request_id) ||
+            !reader.ReadU64(&parsed.expected_file_size) || !reader.ReadU8(&has_version) ||
+            has_version > 1 || !reader.ReadU64(&parsed.file_version)) return false;
+        parsed.has_file_version = has_version != 0;
+    }
+    if (reader.remaining()) return false;
 
     out = std::move(parsed);
     return true;

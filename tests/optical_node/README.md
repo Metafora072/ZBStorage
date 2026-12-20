@@ -1,5 +1,34 @@
 # optical_node 集成测试
 
+## 100 MiB 单卷读取闭环
+
+在仓库根目录执行以下命令。测试需要允许在 `127.0.0.1` 上监听临时端口，并建议在
+`${TMPDIR:-/tmp}` 预留 2 GiB 空间。目标为手动入口，使用 Linux 的 `pread` 链接包装注入短读和传输暂停。
+
+```bash
+cmake -S . -B build -DBUILD_TESTING=ON
+cmake --build build --target optical_node_read_loop_test optical_disc_assembly_test cd_manager_sim_test -j4
+timeout 150s build/optical_node_read_loop_test
+build/optical_disc_assembly_test
+build/cd_manager_sim_test
+```
+
+`optical_node_read_loop_test` 在进程内启动光盘节点服务，生产读客户端通过 brpc 访问节点。
+归档下发、热节点和 Scheduler 使用测试替身，刻录和调卷使用光盘库仿真器。每次运行生成独立语料和临时目录，
+成功时输出 `PASS optical node 100 MiB read loop` 并删除该目录，断言失败时输出保留路径。
+
+| 场景 | 验证内容 |
+| --- | --- |
+| 100 MiB 卷、10 GiB 盘 | 归档、两卷同盘刻录、按偏移调卷、按需挂载、同卷并发、同文件共享与独立释放、空文件、缓存复用 |
+| 100 MiB 卷、101 MiB 盘 | 将 227 MiB + 173 字节文件分到三张盘，分别限制为一卷和两卷缓存，检查乱序恢复、跨分片读、文件末尾和全文件逐字节比对 |
+| 单光驱竞争和停机恢复 | 刻录释放写镜像后继续调卷，预测到期前停机，重启后接管 READY 产物、恢复原任务号并拒绝旧句柄 |
+| 传输中断和载荷损坏 | 检查重试、预留回滚和临时文件清理，确认未发布残缺镜像、未发送 READY。失败状态通过 `AcquireReadSession` 查询 |
+
+`optical_disc_assembly_test` 另用受控装盘回调检查共享光驱的让出和重试，并检查首次读取保护、
+空间等待和停机清理。`cd_manager_sim_test` 检查单、双光驱下的读写池并发、排队和预测时刻。
+
+## 原有 10 MiB 单卷归档集成测试
+
 进程内起真光节点服务 + 假 real_node / 假 scheduler，通过 brpc 走完
 **归档下发（四种批次形态）→ 下载侧背压节流 → 256KiB 分片下载重组 → 压缩 → 卷镜像封装 → 打包汇报
 → 按容量积攒 → 封印为光盘 → CD_BURN 刻录 → 物化 vdisc → 逐个释放写镜像 → 刻录汇报

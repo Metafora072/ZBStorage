@@ -264,7 +264,7 @@ struct DiscAssemblyTest {
         // 暂不启动排盘线程。第一批尚未排盘时，下一批必须留在下载队列。
         CHECK(WaitUntil([&] { return node.pack_handoff_.PendingCount() == 1; }));
         CHECK(node.archive_task_queue_->Size() == 1 && node.telemetry_archive_batches_.load() == 2);
-        CHECK(node.zip_task_queue_->Empty() && node.cd_burn_task_queue_->Empty());
+        CHECK(node.cd_burn_task_queue_->Empty());
         node.pack_result_thread_ = std::thread([this] { node.ProcessPackResults(); });
         CHECK(WaitUntil([&] { return node.telemetry_archive_batches_.load() == 0; }));
         node.archive_task_thread_.join();
@@ -364,6 +364,175 @@ struct DiscAssemblyTest {
         config.time_drive_load_seconds = config.time_burn_fixed_seconds = 0;
     }
 
+    // 受控装盘替身。介质目录只交给光盘库，节点本地 disc_sim 为空。
+    void MountedDrive() {
+        using namespace std::chrono_literals;
+        using namespace cd_manager_sim;
+        ConfigureRestart(node, root);
+        node.capacity_bytes_ = 100ULL << 20;
+        CHECK(node.InitializeDir());
+        auto cfg = node.cd_manager_config_;
+        cfg.workspace_root = (root / "drive").string();
+        cfg.time_read_fixed_seconds = 0.02;
+        fs::create_directory(cfg.workspace_root);
+        node.cd_manager_ = std::make_unique<CDManager>(cfg);
+        auto& drive = *node.cd_manager_;
+        auto& space = *node.space_manager_;
+        const auto occupied = root / "volume_91.vimg";
+        int fd = ::open(occupied.c_str(), O_CREAT | O_EXCL | O_RDWR, 0600);
+        CHECK(fd >= 0 && !::posix_fallocate(fd, 0, node.capacity_bytes_) && !::close(fd));
+        CHECK(space.MoveFrom(occupied, space_manager::ImageCategory::WRITE) == ErrorCode::SUCCESS);
+        node.task_map_->Insert(WR_task::WRTask(809, WR_task::WRTaskType::DISC_BURN));
+
+        const std::string bytes = "range-only";
+        std::ofstream(root / "drive/disc_31.vdisc") << "head" << bytes << "trailer";
+        Sha256 sha;
+        sha.Update(reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size());
+        node.disc_image_index_[51] = {"31", 4, bytes.size(), sha.FinalHex()};
+
+        std::promise<void> loading, loaded, yielded, burned;
+        auto gate = loaded.get_future().share();
+        std::atomic<unsigned> attempts{0}, blocks{0}, completions{0};
+        std::atomic<uint64_t> first{0}, retry{0};
+        drive.SetReadReadyCallback([&](uint64_t id) {
+            if (++attempts == 1) {
+                first = id;
+                loading.set_value();
+                if (gate.wait_for(3s) != std::future_status::ready) return false;
+            } else {
+                retry = id;
+            }
+            return node.OnCDReadReady(id, OpticalNodeManager::ReadDrive::Mounted);
+        });
+        drive.SetReadDataCallback([&](auto id, auto data, auto size) {
+            ++blocks;
+            return node.OnCDReadData(id, data, size);
+        });
+        drive.SetReadCompleteCallback([&](const ReadCompleteEvent& event) {
+            ++completions;
+            node.OnCDReadComplete(event);
+            if (event.task_id == first && event.status == ReadStatus::SinkRejected)
+                yielded.set_value();
+        });
+        drive.SetBurnCompleteCallback([&](const auto& event) {
+            if (event.stream_written) burned.set_value();
+        });
+        drive.Start();
+        node.cd_read_task_thread_ = std::thread([this] { node.CDReadTaskProcessor(); });
+        struct Guard {
+            OpticalNodeManager& manager;
+            ~Guard() { manager.StopBackgroundWorkers(); }
+        } guard{node};
+        CHECK(node.OnVolumesRequired({51}) == ErrorCode::SUCCESS);
+        CHECK(loading.get_future().wait_for(2s) == std::future_status::ready);
+        space_manager::ImageDirStats stats;
+        CHECK(space.GetStats(stats) == ErrorCode::SUCCESS && !stats.read_reserved_bytes && !blocks);
+        loaded.set_value();
+        // 只有确认读请求让出唯一的光驱，才允许刻录开始。
+        CHECK(yielded.get_future().wait_for(2s) == std::future_status::ready);
+        CHECK(!blocks && !node.OnCDReadReady(first, OpticalNodeManager::ReadDrive::Mounted) &&
+              !node.OnCDReadData(first, nullptr, 0));
+        CHECK(drive.SubmitBurnTask({809, "32", {}, {}, 1, [](const auto& sink) {
+            const uint8_t data = 1;
+            return sink(&data, 1);
+        }}));
+        CHECK(burned.get_future().wait_for(2s) == std::future_status::ready);
+        CHECK(attempts == 1 && !blocks && !node.volume_manager_->IsReadImageOnDisk(51));
+        CHECK(space.RemoveWriteImage(91) == ErrorCode::SUCCESS);
+        CHECK(node.MarkTaskState(809, WR_task::WRTaskState::FINISH));
+        node.NotifyArchiveCompressionProgress();
+        CHECK(WaitUntil([&] { return node.volume_manager_->IsReadImageOnDisk(51); }));
+        CHECK(attempts == 2 && completions == 2 && first != retry && retry && blocks == 1);
+        node.OnCDReadComplete({first, ReadStatus::MediaError, 0});
+        CHECK(!node.OnCDReadData(retry, nullptr, 0) && fs::is_empty(node.disc_sim_dir_));
+        CHECK(space.GetStats(stats) == ErrorCode::SUCCESS && !stats.read_reserved_bytes && stats.used_images == 1);
+        std::ifstream file(root / "image/volume_51.vimg");
+        CHECK(std::string(std::istreambuf_iterator<char>(file), {}) == bytes);
+
+        // 保持区间和摘要正确，分别多送一个字节、少报一个交付字节。
+        for (uint64_t volume : {52, 53}) {
+            {
+                std::lock_guard<std::mutex> lock(node.disc_image_index_mutex_);
+                const auto location = node.disc_image_index_.at(51);
+                node.disc_image_index_[volume] = location;
+            }
+            drive.SetReadDataCallback([&, volume](auto id, auto data, auto size) {
+                if (!node.OnCDReadData(id, data, size)) return false;
+                return volume != 52 || node.OnCDReadData(id, data, 1);
+            });
+            drive.SetReadCompleteCallback([&, volume](ReadCompleteEvent event) {
+                if (volume == 53 && event.bytes_delivered) --event.bytes_delivered;
+                ++completions;
+                node.OnCDReadComplete(event);
+            });
+            retry = 0;
+            CHECK(node.OnVolumesRequired({volume}) == ErrorCode::SUCCESS);
+            CHECK(WaitUntil([&] {
+                const auto task = node.task_map_->Get(retry.load());
+                return task && task->last_error_code == ErrorCode::INVALID_VOLUME_FORMAT;
+            }));
+            CHECK(!node.volume_manager_->IsReadImageOnDisk(volume));
+            CHECK(space.GetStats(stats) == ErrorCode::SUCCESS && !stats.read_reserved_bytes &&
+                  stats.used_images == 1);
+            CHECK(std::distance(fs::directory_iterator(root / "image"), fs::directory_iterator{}) == 1);
+        }
+        CHECK(attempts == 4 && completions == 4);
+    }
+
+    void StopDuringReads() {
+        using namespace cd_manager_sim;
+        ConfigureRestart(node, root);
+        node.capacity_bytes_ = 100ULL << 20;
+        node.cd_manager_config_.num_drives = 2;
+        node.cd_manager_config_.time_drive_load_seconds = 30;
+        std::atomic<unsigned> ready{0}, blocks{0}, completed{0}, success{0};
+        CHECK(node.Run());
+        struct Guard {
+            OpticalNodeManager& manager;
+            ~Guard() { if (manager.cd_read_task_thread_.joinable()) manager.StopBackgroundWorkers(); }
+        } guard{node};
+        auto& drive = *node.cd_manager_;
+        // 首个任务预留全部容量，传完首块后暂停，第二个等空间，第三个在读池排队。
+        const auto media = root / "disc_sim/disc_41.vdisc";
+        std::ofstream(media).put('x');
+        fs::resize_file(media, node.capacity_bytes_);
+        {
+            std::lock_guard<std::mutex> lock(node.disc_image_index_mutex_);
+            for (auto id : {61, 62, 63})
+                node.disc_image_index_[id] = {"41", 0, node.capacity_bytes_, std::string(64, '0')};
+        }
+        drive.SetReadReadyCallback([&](uint64_t id) {
+            ++ready;
+            return node.OnCDReadReady(id, OpticalNodeManager::ReadDrive::Simulated);
+        });
+        drive.SetReadDataCallback([&](auto id, auto data, auto size) {
+            if (!node.OnCDReadData(id, data, size)) return false;
+            ++blocks;
+            return WaitUntil([&] { return node.stop_requested_.load(); });
+        });
+        drive.SetReadCompleteCallback([&](const ReadCompleteEvent& event) {
+            ++completed;
+            if (event.status == ReadStatus::Success) ++success;
+            node.OnCDReadComplete(event);
+        });
+        CHECK(node.OnVolumesRequired({61}) == ErrorCode::SUCCESS);
+        CHECK(WaitUntil([&] { return blocks == 1; }));
+        CHECK(node.OnVolumesRequired({62, 63}) == ErrorCode::SUCCESS);
+        CHECK(WaitUntil([&] { return ready == 2 && drive.ActiveTaskCount() == 3; }));
+        space_manager::ImageDirStats stats;
+        CHECK(node.space_manager_->GetStats(stats) == ErrorCode::SUCCESS &&
+              stats.read_reserved_bytes == node.capacity_bytes_ && !stats.used_images);
+        auto entries = fs::directory_iterator(root / "image");
+        CHECK(entries != fs::directory_iterator{} && entries->path().extension() == ".part");
+        CHECK(entries->file_size() == (1U << 20) && ++entries == fs::directory_iterator{});
+        CHECK(!completed && node.volume_manager_->GetRegisteredReadImageCount() == 0);
+        node.StopBackgroundWorkers();
+        CHECK(blocks == 1 && completed == 3 && !success && !drive.ActiveTaskCount());
+        CHECK(node.space_manager_->GetStats(stats) == ErrorCode::SUCCESS &&
+              !stats.read_reserved_bytes && !stats.used_images);
+        CHECK(fs::is_empty(root / "image") && !node.volume_manager_->GetRegisteredReadImageCount());
+    }
+
     void ReadImageEviction() {
         using namespace std::chrono_literals;
         ConfigureRestart(node, root);
@@ -387,47 +556,151 @@ struct DiscAssemblyTest {
         }) == ErrorCode::SUCCESS);
         out.close();
 
-        // 真实启动扫描仅通知磁盘驻留。第一个读线程停在 pread，第二个先读完。
+        // 启动扫描仅登记磁盘驻留。暂停首次挂载期间的 pread，验证在途任务阻止逐出。
         const auto restored = root / image.filename();
         fs::copy_file(image, restored);
-        CHECK(node.InitializeDir());
+        node.capacity_bytes_ = 100ULL << 20;
+        CHECK(node.Run());
         CHECK(node.volume_manager_->IsReadImageOnDisk(id));
         CHECK(!node.volume_manager_->GetReadIndexCacheStats().peak_bytes);
+        CHECK(node.space_manager_->RemoveSingleReadImage() == ErrorCode::SUCCESS);
+        const auto media = root / "disc_sim/disc_81.vdisc";
+        fs::copy_file(restored, media);
+        std::ifstream source(media, std::ios::binary);
+        const std::vector<uint8_t> payload(std::istreambuf_iterator<char>(source), {});
+        Sha256 digest;
+        digest.Update(payload.data(), payload.size());
+        {
+            std::lock_guard<std::mutex> lock(node.disc_image_index_mutex_);
+            node.disc_image_index_[id] = {"81", 0, payload.size(), digest.FinalHex()};
+        }
+        // 把真实缺卷请求交给调卷线程，暂缓当前文件再次调度，直到首次保护已被检查。
+        struct Paused : volumemanager::IReadReporter {
+            volumemanager::IReadReporter& next;
+            std::atomic<unsigned> requests{0};
+            std::promise<void> resume;
+            explicit Paused(volumemanager::IReadReporter& receiver) : next(receiver) {}
+            ErrorCode OnVolumesRequired(const std::vector<uint64_t>& ids) override {
+                const auto result = next.OnVolumesRequired(ids);
+                if (++requests == 1 && resume.get_future().wait_for(10s) != std::future_status::ready)
+                    return ErrorCode::READ_FAILED;
+                return result;
+            }
+            ErrorCode OnReadFinished(const volumemanager::ReadReport& report) override {
+                return next.OnReadFinished(report);
+            }
+        } paused(node);
+        struct StopBeforeReporterDestruction {
+            OpticalNodeManager& node;
+            ~StopBeforeReporterDestruction() { node.StopBackgroundWorkers(); }
+        } guard{node};
+        node.volume_manager_->SetReadReporter(&paused);
+        auto submit = [&](uint64_t inode, const std::string& request) {
+            uint64_t task = 0;
+            PrepareReadParams params{"", std::to_string(id), std::to_string(inode), request, 7, 4, true, 3};
+            CHECK(node.SubmitPrepareTask(params, &task) == ErrorCode::READ_DELAY);
+            return task;
+        };
+        auto ready = [&](uint64_t task) {
+            CHECK(WaitUntil([&] {
+                auto record = node.task_map_->Get(task);
+                return record && record->isReadTaskReady();
+            }));
+            return node.task_map_->Get(task)->file_path;
+        };
+        const auto first = submit(1, "first");
+        CHECK(WaitUntil([&] { return node.volume_manager_->IsReadImageOnDisk(id); }));
+        const auto protected_usage = node.volume_manager_->SnapshotReadImageUsage();
+        CHECK(protected_usage.required.count(id) && protected_usage.first_read_protected.count(id) &&
+              !protected_usage.busy.count(id));
+        CHECK(node.volume_manager_->BeginReadImageRemoval(id) == ErrorCode::VOLUME_BUSY);
+        space_manager::ReadImageHandle next;
+        auto reserve = [&] {
+            return node.space_manager_->BeginReadImage(900, id + 1, node.capacity_bytes_, next);
+        };
+        CHECK(reserve() == ErrorCode::VOLUME_BUSY && next.fd() == -1);
         CHECK(::stat(image.c_str(), &tracked_source) == 0);
         pause_image_read = true;
-        std::string first, second;
-        auto reading = std::async(std::launch::async, [&] { return node.ReadCachedFile(id, 1, first); });
+        paused.resume.set_value();
         CHECK(image_read_started.get_future().wait_for(3s) == std::future_status::ready);
-        CHECK(node.ReadCachedFile(id, 2, second) == ErrorCode::SUCCESS);
+        const auto shared = submit(1, "shared");
+        CHECK(shared != first);
         const auto usage = node.volume_manager_->SnapshotReadImageUsage();
-        CHECK(usage.required.count(id) && usage.busy.count(id));
+        CHECK(usage.required.count(id) && usage.busy.count(id) && usage.first_read_protected.empty());
         CHECK(node.space_manager_->RemoveSingleReadImage() == ErrorCode::VOLUME_BUSY);
         std::atomic<unsigned> attempts{0};
         auto evict = std::async(std::launch::async, [&] {
             return node.RetryBusyImages([&] {
-                const auto result = node.space_manager_->RemoveSingleReadImage();
+                const auto result = reserve();
                 ++attempts;
                 return result;
             });
         });
         const auto blocked = WaitUntil([&] { return attempts.load() == 1; }) && fs::exists(image);
         resume_image_read.set_value();
-        const auto result = reading.get();
         if (evict.wait_for(3s) != std::future_status::ready) node.StopBackgroundWorkers();
-        CHECK(blocked && result == ErrorCode::SUCCESS && evict.get() == ErrorCode::SUCCESS);
-        CHECK(attempts.load() == 2 && !fs::exists(image));
+        CHECK(blocked && evict.get() == ErrorCode::SUCCESS);
+        CHECK(attempts.load() == 2 && !fs::exists(image) && next.fd() >= 0 && paused.requests == 1);
+        CHECK(node.space_manager_->AbortReadImage(next) == ErrorCode::SUCCESS);
+        node.volume_manager_->SetReadReporter(&node);
+        {
+            std::lock_guard<std::mutex> lock(node.disc_image_index_mutex_);
+            node.disc_image_index_.erase(id);
+        }
+        CHECK(fs::remove(media));
         CHECK(node.volume_manager_->GetRegisteredReadImageCount() == 0);
-        CHECK(fs::file_size(first) == 4 && fs::file_size(second) == 4);
-        // 释放上一次准备的同名产物后再验证重新调卷，避免覆盖已有文件。
-        CHECK(fs::remove(first));
-        CHECK(node.ReadCachedFile(id, 1, first) == ErrorCode::FILE_NOT_FOUND);
+        const auto path = ready(first);
+        CHECK(fs::file_size(path) == 4 && path == ready(shared));
+        CHECK(node.ReleasePreparedRead(first) == ErrorCode::SUCCESS && fs::exists(path));
+        CHECK(node.ReleasePreparedRead(shared) == ErrorCode::SUCCESS && !fs::exists(path));
+
+        const auto missing = submit(1, "missing");
+        CHECK(WaitUntil([&] {
+            auto task = node.task_map_->Get(missing);
+            return task && task->last_error_code == ErrorCode::VOLUME_NOT_FOUND;
+        }));
         CHECK(!node.volume_manager_->IsReadImageOnDisk(id));
         CHECK(node.space_manager_->MoveFrom(restored.string(), space_manager::ImageCategory::READ)
               == ErrorCode::SUCCESS);
         CHECK(node.volume_manager_->IsReadImageOnDisk(id));
         CHECK(!node.volume_manager_->GetReadIndexCacheStats().cached_images);
-        CHECK(node.ReadCachedFile(id, 1, first) == ErrorCode::SUCCESS);
+        const auto again = submit(1, "again");
+        const auto second = submit(2, "second");
+        CHECK(ready(again) == path && fs::file_size(ready(second)) == 4);
         CHECK(node.volume_manager_->GetReadIndexCacheStats().cached_images == 1);
+
+        // 同一产物的发起者释放准备引用但仍持有会话。关机后只恢复其他持有者。
+        const auto keep = submit(1, "keep");
+        AcquireReadSessionResult old_session, fresh;
+        CHECK(node.AcquireReadSession(again, &old_session) == ErrorCode::SUCCESS);
+        CHECK(node.ReleasePreparedRead(again) == ErrorCode::SUCCESS);
+        CHECK(node.ReleasePreparedRead(second) == ErrorCode::SUCCESS);
+        // 模拟关机收齐取消回调后仍有效的 READ，重启后应按原任务号从本地镜像恢复。
+        const auto pending_id = node.GenerateTaskId();
+        WR_task::WRTask pending(pending_id, WR_task::WRTaskType::READ);
+        pending.SetReadTask("", std::to_string(id), "2");
+        pending.SetPrepareContext("pending", 7, 4, true, 3);
+        pending.state = WR_task::WRTaskState::WAITING;
+        node.task_map_->Insert(pending);
+        CHECK(node.Shutdown());
+        const auto partial = root / "read" / (".vm-restore-v" + std::to_string(id) + "_i2");
+        std::ofstream(partial) << "incomplete";
+        std::ofstream(root / "read" / "unrelated") << "keep";
+        CHECK(node.Run());
+        CHECK(!fs::exists(partial) && fs::exists(root / "read" / "unrelated"));
+        CHECK(fs::file_size(ready(pending_id)) == 4 && !node.task_map_->Get(pending_id)->session_id);
+        CHECK(!node.task_map_->Get(again) && ready(keep) == path);
+        CHECK(node.task_map_->Get(keep)->session_id == 0);
+        CHECK(node.AcquireReadSession(keep, &fresh) == ErrorCode::SUCCESS);
+        std::string bytes;
+        ReadPreparedFileResult result;
+        CHECK(node.ReadPreparedFile(old_session.read_handle, 0, 4, &bytes, &result) == ErrorCode::TASK_NOT_FOUND);
+        CHECK(node.ReadPreparedFile(fresh.read_handle, 0, 4, &bytes, &result) == ErrorCode::SUCCESS);
+        CHECK(bytes == "data" && result.eof);
+        CHECK(node.ReleaseReadSession(fresh.read_handle) == ErrorCode::SUCCESS);
+        CHECK(node.ReleasePreparedRead(keep) == ErrorCode::SUCCESS && !fs::exists(path));
+        CHECK(node.ReleasePreparedRead(pending_id) == ErrorCode::SUCCESS);
+        CHECK(node.Shutdown());
     }
 
     void RecoverPublished() {
@@ -864,6 +1137,10 @@ int main() try {
     DiscAssemblyTest(5120).Seal();
     DiscAssemblyTest().SealFailure();
     DiscAssemblyTest().Pressure();
+    DiscAssemblyTest().MountedDrive();
+    std::cout << "Mounted drive yielded, burn completed, range retried with a new ID\n";
+    DiscAssemblyTest().StopDuringReads();
+    std::cout << "Shutdown during transfer, space wait and queued read passed\n";
     DiscAssemblyTest().ReadImageEviction();
     std::cout << "Read image busy protection, wakeup and eviction passed\n";
     std::cout << "Disc sealing and pressure passed\n";

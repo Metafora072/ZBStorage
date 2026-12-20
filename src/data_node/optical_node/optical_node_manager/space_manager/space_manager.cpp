@@ -12,6 +12,7 @@
 #include <memory>
 #include <string_view>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <unistd.h>
 #include <utility>
 
@@ -36,6 +37,18 @@ bool TryParseVolumeId(std::string_view name, std::string_view suffix, uint64_t& 
     const auto end = name.data() + name.size();
     const auto result = std::from_chars(name.data(), end, id);
     return result.ec == std::errc{} && result.ptr == end;
+}
+
+bool IsReadImagePart(std::string_view name) {
+    constexpr std::string_view prefix = ".volume_";
+    if (name.substr(0, prefix.size()) != prefix) return false;
+    name.remove_prefix(prefix.size());
+    const auto end = name.data() + name.size();
+    uint64_t volume = 0, task = 0;
+    const auto first = std::from_chars(name.data(), end, volume);
+    if (!volume || name.front() == '0' || first.ptr == end || *first.ptr != '_') return false;
+    const auto second = std::from_chars(first.ptr + 1, end, task);
+    return task && first.ptr[1] != '0' && std::string_view(second.ptr, end - second.ptr) == ".part";
 }
 
 std::string WithoutTrailingSlash(std::string path) {
@@ -176,6 +189,8 @@ ErrorCode SpaceManager::CheckCapacityLocked(const MeasuredFiles& files, bool bun
     uint64_t standalone = capacity_bytes_;
     bool blocked = write_bytes_ > capacity_bytes_;
     uint64_t remaining = blocked ? 0 : capacity_bytes_ - write_bytes_;
+    if (read_reserved_bytes_ > remaining) blocked = true;
+    else remaining -= read_reserved_bytes_;
     for (const auto& [key, bytes] : files) {
         const auto it = allocations_.find(key);
         const auto required = it == allocations_.end() ? bytes : it->second.bytes;
@@ -313,7 +328,7 @@ void SpaceManager::InsertEntryLocked(ImageEntry entry, const MeasuredFiles& file
 
 ErrorCode SpaceManager::EvictReadImagesLocked(const MeasuredFiles* incoming) try {
     // 移入前已预检 WRITE 占用并暂登记新卷。主动逐出没有字节目标。
-    const uint64_t limit = incoming ? capacity_bytes_ - write_bytes_ : 0;
+    const uint64_t limit = incoming ? capacity_bytes_ - write_bytes_ - read_reserved_bytes_ : 0;
     if (incoming && read_bytes_ <= limit) return ErrorCode::SUCCESS;
     if (entries_.size() == write_images_) return ErrorCode::VOLUME_NOT_FOUND;
     if (!read_callbacks_.snapshot || !read_callbacks_.begin_remove ||
@@ -343,7 +358,7 @@ ErrorCode SpaceManager::EvictReadImagesLocked(const MeasuredFiles* incoming) try
         if (index == candidates.size()) candidates.push_back({file.bytes, false, false, {}});
         auto& group = candidates[index];
         group.required |= usage.required.count(*it) != 0;
-        group.busy |= usage.busy.count(*it) != 0;
+        group.busy |= usage.busy.count(*it) || usage.first_read_protected.count(*it);
         group.ids.push_back(*it);
     }
 
@@ -391,7 +406,8 @@ ErrorCode SpaceManager::EvictReadImagesLocked(const MeasuredFiles* incoming) try
 ErrorCode SpaceManager::MoveEntryLocked(int source_dir, const std::string& source_name,
                                         int image_dir, const ImageEntry& entry) {
     if (!capacity_bytes_) return ErrorCode::INVALID_PARAMETER;
-    if (entries_.count(entry.volume_id)) return ErrorCode::VOLUME_ALREADY_EXISTS;
+    if (entries_.count(entry.volume_id) || receiving_.count(entry.volume_id))
+        return ErrorCode::VOLUME_ALREADY_EXISTS;
 
     // 先检查未登记的同号文件或目录，避免冲突时白白换出 READ。
     const std::string other = "volume_" + std::to_string(entry.volume_id) +
@@ -442,7 +458,12 @@ ErrorCode SpaceManager::MoveEntryLocked(int source_dir, const std::string& sourc
         return error == EEXIST ? ErrorCode::VOLUME_ALREADY_EXISTS : ErrorCode::IO_ERROR;
     }
     if (notify) {
-        const auto ret = read_callbacks_.register_image(entry.volume_id, target_path);
+        ErrorCode ret;
+        try {
+            ret = read_callbacks_.register_image(entry.volume_id, target_path);
+        } catch (...) {
+            ret = ErrorCode::IO_ERROR;
+        }
         if (ret != ErrorCode::SUCCESS) {
             if (::renameat2(image_dir, entry.filename.c_str(), source_dir, source_name.c_str(),
                             RENAME_NOREPLACE) != 0) return ErrorCode::IO_ERROR;
@@ -451,6 +472,119 @@ ErrorCode SpaceManager::MoveEntryLocked(int source_dir, const std::string& sourc
         }
     }
     return ErrorCode::SUCCESS;
+}
+
+ReadImageHandle::~ReadImageHandle() {
+    if (owner_) owner_->AbortReadImage(*this);
+}
+
+ErrorCode SpaceManager::BeginReadImage(uint64_t task_id, uint64_t volume_id,
+                                       uint64_t expected_size, ReadImageHandle& handle) try {
+    if (!task_id || !volume_id || !expected_size || handle.owner_) return ErrorCode::INVALID_PARAMETER;
+    if (!read_callbacks_.register_image) return ErrorCode::MANAGER_NOT_READY;
+
+    auto dir = OpenDirectory(AT_FDCWD, WithoutTrailingSlash(image_dir_path_));
+    struct statvfs fs {};
+    if (!dir || ::fstatvfs(::dirfd(dir.get()), &fs) != 0 || !fs.f_frsize) return ErrorCode::IO_ERROR;
+    const uint64_t unit = fs.f_frsize;
+    const auto padding = (unit - expected_size % unit) % unit;
+    if (expected_size > UINT64_MAX - padding || expected_size > INT64_MAX) return ErrorCode::VOLUME_FULL;
+    const auto reserved = expected_size + padding;
+    const auto base = "volume_" + std::to_string(volume_id);
+    handle.name_ = "." + base + "_" + std::to_string(task_id) + ".part";
+
+    std::unique_lock<std::shared_mutex> lock(mutex_);
+    if (!capacity_bytes_) return ErrorCode::INVALID_PARAMETER;
+    if (reserved > capacity_bytes_) return ErrorCode::VOLUME_FULL;
+    if (entries_.count(volume_id) || receiving_.count(volume_id)) return ErrorCode::VOLUME_ALREADY_EXISTS;
+    const int parent = ::dirfd(dir.get());
+    struct stat st {};
+    for (const auto& name : {base + ".vimg", base + ".bundle", handle.name_}) {
+        if (::fstatat(parent, name.c_str(), &st, AT_SYMLINK_NOFOLLOW) == 0)
+            return ErrorCode::VOLUME_ALREADY_EXISTS;
+        if (errno != ENOENT) return ErrorCode::IO_ERROR;
+    }
+
+    // 在同一目录锁下扣除在途预留，随后按剩余 READ 额度逐出。
+    const auto available = capacity_bytes_ - reserved;
+    if (write_bytes_ > available || read_reserved_bytes_ > available - write_bytes_)
+        return ErrorCode::VOLUME_FULL_NO_READABLE;
+    const MeasuredFiles incoming;
+    receiving_.insert(volume_id);
+    read_reserved_bytes_ += reserved;
+    auto status = EvictReadImagesLocked(&incoming);
+    if (status == ErrorCode::SUCCESS) {
+        handle.directory_ = ::fcntl(parent, F_DUPFD_CLOEXEC, 0);
+        if (handle.directory_ >= 0) {
+            handle.fd_ = ::openat(parent, handle.name_.c_str(),
+                                  O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
+            if (handle.fd_ >= 0) {
+                handle.owner_ = this;
+                handle.volume_id_ = volume_id;
+                handle.expected_ = expected_size;
+                handle.reserved_ = reserved;
+                return ErrorCode::SUCCESS;
+            }
+            ::close(handle.directory_);
+            handle.directory_ = -1;
+        }
+        status = ErrorCode::IO_ERROR;
+    }
+    read_reserved_bytes_ -= reserved;
+    receiving_.erase(volume_id);
+    return status;
+} catch (const std::bad_alloc&) {
+    return ErrorCode::OUT_OF_MEMORY;
+}
+
+ErrorCode SpaceManager::CommitReadImage(ReadImageHandle& handle) {
+    std::unique_lock<std::shared_mutex> lock(mutex_);
+    if (handle.owner_ != this) return ErrorCode::INVALID_PARAMETER;
+    return FinishReadImageLocked(handle, true);
+}
+
+ErrorCode SpaceManager::AbortReadImage(ReadImageHandle& handle) {
+    std::unique_lock<std::shared_mutex> lock(mutex_);
+    if (!handle.owner_) return ErrorCode::SUCCESS;
+    if (handle.owner_ != this) return ErrorCode::INVALID_PARAMETER;
+    return FinishReadImageLocked(handle, false);
+}
+
+ErrorCode SpaceManager::FinishReadImageLocked(ReadImageHandle& handle, bool commit) {
+    // 从预留转为实际占用的全过程在独占锁内，对其他申请者不可见。
+    const auto id = handle.volume_id_;
+    receiving_.erase(id);
+    read_reserved_bytes_ -= handle.reserved_;
+    handle.owner_ = nullptr;
+    const int dir = std::exchange(handle.directory_, -1);
+    const int fd = std::exchange(handle.fd_, -1);
+    struct stat written {}, named {};
+    const bool same_file = ::fstat(fd, &written) == 0 &&
+        ::fstatat(dir, handle.name_.c_str(), &named, AT_SYMLINK_NOFOLLOW) == 0 &&
+        Identity(written) == Identity(named);
+    ErrorCode result = ErrorCode::SUCCESS;
+    if (::close(fd) != 0 || !same_file) result = ErrorCode::IO_ERROR;
+    if (commit && result == ErrorCode::SUCCESS) {
+        if (written.st_size < 0 || static_cast<uint64_t>(written.st_size) != handle.expected_) {
+            result = ErrorCode::INVALID_VOLUME_FORMAT;
+        } else {
+            try {
+                ImageEntry entry{id, ImageCategory::READ, "volume_" + std::to_string(id) + ".vimg",
+                                 std::chrono::steady_clock::now(), std::nullopt, {}};
+                // 复核实际分配块、硬链接及容量，以不覆盖方式发布，再登记驻留。
+                result = MoveEntryLocked(dir, handle.name_, dir, entry);
+            } catch (const std::bad_alloc&) {
+                result = ErrorCode::OUT_OF_MEMORY;
+            } catch (...) {
+                result = ErrorCode::IO_ERROR;
+            }
+        }
+    }
+    if (same_file && (!commit || result != ErrorCode::SUCCESS) &&
+        ::unlinkat(dir, handle.name_.c_str(), 0) != 0 && errno != ENOENT)
+        result = ErrorCode::IO_ERROR;
+    ::close(dir);
+    return result;
 }
 
 ErrorCode SpaceManager::MoveFrom(const std::string& abs_path, ImageCategory category) {
@@ -589,7 +723,9 @@ ErrorCode SpaceManager::GetStats(ImageDirStats& out_stats) const {
     out_stats.read_bytes = read_bytes_;
     out_stats.write_bytes = write_bytes_;
     out_stats.used_bytes = read_bytes_ + write_bytes_;
+    out_stats.read_reserved_bytes = read_reserved_bytes_;
     out_stats.free_bytes = capacity_bytes_ - std::min(capacity_bytes_, out_stats.used_bytes);
+    out_stats.free_bytes -= std::min(out_stats.free_bytes, read_reserved_bytes_);
     out_stats.used_images = entries_.size();
     out_stats.read_images = entries_.size() - write_images_;
     out_stats.write_images = write_images_;
@@ -631,6 +767,7 @@ ErrorCode SpaceManager::RebuildManagementTable(
     const std::vector<ImageSnapshotEntry>& snapshot,
     RebuildReport* out_report) {
     std::unique_lock<std::shared_mutex> lock(mutex_);
+    if (!receiving_.empty()) return ErrorCode::VOLUME_BUSY;
 
     auto dir = OpenDirectory(AT_FDCWD, WithoutTrailingSlash(image_dir_path_));
     if (!dir) return ErrorCode::IO_ERROR;
@@ -641,6 +778,14 @@ ErrorCode SpaceManager::RebuildManagementTable(
     RebuildReport report;
     const auto restored_at = std::chrono::steady_clock::now();
     const auto scan = ForEachName(dir.get(), [&](const char* name) {
+        // 持独占锁且没有在途接收。仅回收 BeginReadImage 创建的普通临时文件。
+        if (IsReadImagePart(name)) {
+            struct stat part {};
+            const int fd = ::dirfd(dir.get());
+            if (::fstatat(fd, name, &part, AT_SYMLINK_NOFOLLOW)) return ErrorCode::IO_ERROR;
+            if (S_ISREG(part.st_mode) && ::unlinkat(fd, name, 0)) return ErrorCode::IO_ERROR;
+            return ErrorCode::SUCCESS;
+        }
         uint64_t id = 0;
         const bool bundle = TryParseVolumeId(name, kBundleSuffix, id);
         if (!bundle && !TryParseVolumeId(name, kFileSuffix, id)) return ErrorCode::SUCCESS;

@@ -38,7 +38,7 @@ bool ForEachDataLine(const std::string& path,
 
 }  // namespace
 
-bool Corpus::Load(const std::string& corpus_dir, std::string* error) {
+bool Corpus::LoadObjects(const std::string& corpus_dir, std::string* error) {
     std::string dir = corpus_dir;
     if (!dir.empty() && dir.back() != '/') {
         dir += '/';
@@ -46,7 +46,7 @@ bool Corpus::Load(const std::string& corpus_dir, std::string* error) {
 
     // manifest.tsv: inode_id, file_size, object_unit_size, object_count,
     //               node_id, disk_id, volume_index, object_dir
-    const bool manifest_ok = ForEachDataLine(
+    return ForEachDataLine(
         dir + "manifest.tsv",
         [this, error](const std::string& line) {
             const std::vector<std::string> fields = SplitBy(line, '\t');
@@ -89,13 +89,13 @@ bool Corpus::Load(const std::string& corpus_dir, std::string* error) {
             return true;
         },
         error);
-    if (!manifest_ok) {
-        return false;
-    }
+}
 
+bool Corpus::Load(const std::string& corpus_dir, std::string* error) {
+    if (!LoadObjects(corpus_dir, error)) return false;
     // expected_pack_plan.tsv: volume_index, count, inode_id,inode_id,...
     const bool plan_ok = ForEachDataLine(
-        dir + "expected_pack_plan.tsv",
+        corpus_dir + "/expected_pack_plan.tsv",
         [this, error](const std::string& line) {
             const std::vector<std::string> fields = SplitBy(line, '\t');
             if (fields.size() < 3) {
@@ -119,7 +119,7 @@ bool Corpus::Load(const std::string& corpus_dir, std::string* error) {
     }
 
     if (files_.empty() || plan_.empty()) {
-        *error = "语料为空: " + dir;
+        *error = "语料为空: " + corpus_dir;
         return false;
     }
     return true;

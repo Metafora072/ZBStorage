@@ -104,10 +104,16 @@ struct FileReadTask::State {
     ~State() {
         // 缺卷期间调用方可以直接放弃任务，也可以比管理器更晚析构。
         if (auto images = registry.lock()) {
-            std::lock_guard<std::mutex> lock(images->mutex);
-            for (const auto& part : parts) {
-                if (!part.done) images->ReleaseLocked(part.id, &ReadImageRegistry::Usage::required);
+            ReadImageRegistry::ReleaseCallback callback;
+            {
+                std::lock_guard<std::mutex> lock(images->mutex);
+                for (const auto& part : parts) {
+                    if (!part.done && images->ReleaseLocked(part.id, &ReadImageRegistry::Usage::required))
+                        callback = images->released;
+                }
             }
+            // 同一任务放弃多卷时只唤醒一次，不更新这些未读卷的 LRU。
+            ReadImageRegistry::NotifyReleased(callback, 0);
         }
     }
 

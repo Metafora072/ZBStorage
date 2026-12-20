@@ -40,7 +40,8 @@ FakeMdsDriver::FakeMdsDriver(const std::string& node_address) : stub_(&channel_)
 
 bool FakeMdsDriver::SendBatch(uint64_t batch_id,
                               const std::vector<zb::rpc::ArchiveFile>& files,
-                              std::string* error) {
+                              std::string* error,
+                              bool end_of_batch) {
     if (!init_ok_) {
         if (error != nullptr) {
             *error = "channel init failed";
@@ -49,6 +50,7 @@ bool FakeMdsDriver::SendBatch(uint64_t batch_id,
     }
     zb::rpc::SendArchiveMetadataRequest request;
     request.set_batch_id(batch_id);
+    request.set_end_of_batch(end_of_batch);
     for (const zb::rpc::ArchiveFile& file : files) {
         *request.add_files() = file;
     }

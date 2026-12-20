@@ -13,6 +13,7 @@
 #include <stdexcept>
 #include <sys/stat.h>
 #include <thread>
+#include <unistd.h>
 
 namespace fs = std::filesystem;
 using space_manager::ImageCategory;
@@ -282,17 +283,19 @@ void UsageAndBestFit() {
     for (auto& path : {small, large, best, wanted, active})
         CHECK(space.MoveFrom(path.string(), ImageCategory::READ) == ErrorCode::SUCCESS);
     CHECK(w.snapshots == 0 && w.attempts.empty());
-    w.usage.required = {4, 5, 999};
+    w.usage.required = {1, 4, 5, 999};
+    w.usage.first_read_protected = {1};
     w.usage.busy = {5};
     CHECK(space.MoveFrom(incoming.string(), ImageCategory::READ) == ErrorCode::SUCCESS);
     CHECK(w.snapshots == 1 && w.attempts == std::vector<uint64_t>{3});
     CHECK(!fs::exists(w.image / best.filename()) && fs::exists(w.image / small.filename()));
     CHECK(fs::exists(w.image / large.filename()) && fs::exists(w.image / wanted.filename()));
-    w.usage.busy = {1, 2, 5, 6};
+    w.usage.busy = {2, 5, 6};
     CHECK(space.RemoveSingleReadImage() == ErrorCode::SUCCESS);
     CHECK(w.snapshots == 2 && w.attempts.back() == 4);
     CHECK(space.RemoveSingleReadImage() == ErrorCode::VOLUME_BUSY);
     CHECK(w.snapshots == 3 && w.attempts.size() == 2);
+    CHECK(fs::exists(w.image / small.filename()) && fs::exists(w.image / active.filename()));
 }
 
 void UsageRaceAndRollback() {
@@ -386,7 +389,13 @@ void Recovery() {
     }
     SpaceManager space(w.image.string(), w.Callbacks());
     fs::create_directory_symlink(w.image / "volume_21.bundle", w.image / "volume_24.bundle");
+    std::ofstream(w.image / ".volume_24_3.part") << "interrupted";
+    std::ofstream(w.image / ".volume_24_other.part") << "foreign";
+    fs::create_symlink(w.image / "volume_22.vimg", w.image / ".volume_25_4.part");
     CHECK(space.RebuildManagementTable() == ErrorCode::SUCCESS);
+    CHECK(!fs::exists(w.image / ".volume_24_3.part"));
+    CHECK(fs::exists(w.image / ".volume_24_other.part"));
+    CHECK(fs::is_symlink(w.image / ".volume_25_4.part"));
     CHECK(space.HasWriteBundle(21) && space.HasWriteBundle(23) && !space.HasWriteBundle(24));
     CHECK(space.GetWriteImageCount() == 2);
     space_manager::RebuildReport report;
@@ -463,6 +472,98 @@ void OversizedBundle() {
     CheckStats(space, 0, 0, 0, 0);
 }
 
+void ReadReservation() {
+    Workspace w;
+    SpaceManager space(w.image.string(), w.Callbacks());
+    const auto bundle = w.Publish(90);
+    const auto capacity = BundleBase(bundle);
+    CHECK(space.SetCapacityInBytes(capacity) == ErrorCode::SUCCESS);
+    space_manager::ReadImageHandle a, b;
+    CHECK(space.BeginReadImage(1, 10, UINT64_MAX, a) == ErrorCode::VOLUME_FULL);
+    CHECK(space.BeginReadImage(1, 10, 4, a) == ErrorCode::SUCCESS);
+    CHECK(fs::exists(w.image / ".volume_10_1.part") && w.arrived.empty());
+    CHECK(space.BeginReadImage(2, 10, 4, b) == ErrorCode::VOLUME_ALREADY_EXISTS);
+    CHECK(space.BeginReadImage(2, 11, capacity, b) == ErrorCode::VOLUME_FULL_NO_READABLE);
+    CHECK(space.CheckWriteBundleCapacity(bundle) == ErrorCode::VOLUME_FULL_NO_READABLE);
+    CHECK(space.AdoptWriteBundle(90, bundle) == ErrorCode::VOLUME_FULL_NO_READABLE);
+    CHECK(space.RebuildManagementTable() == ErrorCode::VOLUME_BUSY);
+    space_manager::ImageDirStats stats;
+    CHECK(space.GetStats(stats) == ErrorCode::SUCCESS && !stats.used_bytes &&
+          stats.read_reserved_bytes && stats.free_bytes + stats.read_reserved_bytes == capacity);
+    CHECK(::write(a.fd(), "abcd", 4) == 4 && ::fsync(a.fd()) == 0);
+    CHECK(space.CommitReadImage(a) == ErrorCode::SUCCESS);
+    CHECK(a.fd() < 0 && !fs::exists(w.image / ".volume_10_1.part"));
+    CHECK(space.GetStats(stats) == ErrorCode::SUCCESS && !stats.read_reserved_bytes);
+    CHECK(w.arrived == std::vector<uint64_t>{10});
+    CheckStats(space, 1, 0, Allocated(w.image / "volume_10.vimg"), 0);
+    w.usage.first_read_protected.insert(10);
+    w.usage.required.insert(10);
+    CHECK(space.BeginReadImage(2, 11, capacity, b) == ErrorCode::VOLUME_BUSY);
+    CHECK(space.RemoveSingleReadImage() == ErrorCode::VOLUME_BUSY && w.attempts.empty());
+    w.usage.first_read_protected.clear();
+    w.usage.busy.insert(10);
+    CHECK(space.BeginReadImage(2, 11, capacity, b) == ErrorCode::VOLUME_BUSY);
+    w.usage.busy.clear();
+    CHECK(space.BeginReadImage(2, 11, capacity, b) == ErrorCode::SUCCESS);
+    CHECK(w.removed == std::vector<uint64_t>{10});
+    CHECK(space.AbortReadImage(b) == ErrorCode::SUCCESS && fs::is_empty(w.image));
+    CHECK(space.AbortReadImage(b) == ErrorCode::SUCCESS);
+    CHECK(space.AdoptWriteBundle(90, bundle) == ErrorCode::SUCCESS);
+    CHECK(space.BeginReadImage(3, 12, 1, a) == ErrorCode::VOLUME_FULL_NO_READABLE);
+}
+
+void ReadRollback() {
+    Workspace w;
+    SpaceManager space(w.image.string(), w.Callbacks());
+    CHECK(space.SetCapacityInBytes(100ULL << 20) == ErrorCode::SUCCESS);
+    {
+        space_manager::ReadImageHandle abandoned;
+        CHECK(space.BeginReadImage(1, 10, 100ULL << 20, abandoned) == ErrorCode::SUCCESS);
+    }
+    CHECK(fs::is_empty(w.image));
+    space_manager::ReadImageHandle h;
+    CHECK(space.BeginReadImage(2, 10, 4, h) == ErrorCode::SUCCESS);
+    CHECK(::write(h.fd(), "abc", 3) == 3);
+    CHECK(space.CommitReadImage(h) == ErrorCode::INVALID_VOLUME_FORMAT);
+    CHECK(space.BeginReadImage(3, 10, 4, h) == ErrorCode::SUCCESS);
+    CHECK(::write(h.fd(), "abcd", 4) == 4);
+    w.reject_arrival = 10;
+    CHECK(space.CommitReadImage(h) == ErrorCode::OUT_OF_MEMORY);
+    CHECK(w.arrived.empty() && fs::is_empty(w.image));
+    CHECK(space.BeginReadImage(4, 10, 4, h) == ErrorCode::SUCCESS);
+    CHECK(::write(h.fd(), "abcd", 4) == 4);
+    std::ofstream(w.image / "volume_10.vimg") << "existing";
+    CHECK(space.CommitReadImage(h) == ErrorCode::VOLUME_ALREADY_EXISTS);
+    CHECK(fs::file_size(w.image / "volume_10.vimg") == 8);
+    CHECK(!fs::exists(w.image / ".volume_10_4.part"));
+    CheckStats(space, 0, 0, 0, 0);
+}
+
+void ConcurrentReadReservations() {
+    Workspace w;
+    SpaceManager space(w.image.string(), w.Callbacks());
+    CHECK(space.SetCapacityInBytes(100ULL << 20) == ErrorCode::SUCCESS);
+    std::array<space_manager::ReadImageHandle, 8> handles;
+    std::array<ErrorCode, 8> results{};
+    std::vector<std::thread> threads;
+    for (size_t i = 0; i < handles.size(); ++i)
+        threads.emplace_back([&, i] {
+            results[i] = space.BeginReadImage(i + 1, i + 1, 50ULL << 20, handles[i]);
+        });
+    for (auto& thread : threads) thread.join();
+    size_t accepted = 0;
+    for (auto result : results) {
+        if (result == ErrorCode::SUCCESS) ++accepted;
+        else CHECK(result == ErrorCode::VOLUME_FULL_NO_READABLE);
+    }
+    space_manager::ImageDirStats stats;
+    CHECK(accepted == 2 && space.GetStats(stats) == ErrorCode::SUCCESS);
+    CHECK(stats.read_reserved_bytes == (100ULL << 20) && stats.free_bytes == 0);
+    for (auto& handle : handles) CHECK(space.AbortReadImage(handle) == ErrorCode::SUCCESS);
+    CHECK(fs::is_empty(w.image));
+    CheckStats(space, 0, 0, 0, 0);
+}
+
 void ConcurrentDelivery() {
     Workspace w;
     SpaceManager space(w.image.string(), w.Callbacks());
@@ -494,7 +595,10 @@ int main() try {
     RejectConflictsAndUnsafePaths();
     OversizedBundle();
     ConcurrentDelivery();
-    std::cout << "SpaceManager: 12 cases passed\n";
+    ReadReservation();
+    ReadRollback();
+    ConcurrentReadReservations();
+    std::cout << "SpaceManager: 15 cases passed\n";
     return 0;
 } catch (const std::exception& ex) {
     std::cerr << "SpaceManager: " << ex.what() << '\n';

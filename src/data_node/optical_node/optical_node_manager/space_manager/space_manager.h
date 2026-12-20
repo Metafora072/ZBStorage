@@ -9,6 +9,7 @@
 #include <shared_mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include <volume_manager/error_codes.h>
@@ -96,9 +97,32 @@ struct ImageDirStats {
     uint64_t free_bytes{0};
     uint64_t read_bytes{0};
     uint64_t write_bytes{0};
+    uint64_t read_reserved_bytes{0}; // 已承诺给在途调卷的额度，从 free_bytes 中扣除
     uint64_t used_images{0};  // 数量仅用于诊断和判空
     uint64_t read_images{0};
     uint64_t write_images{0};
+};
+
+class SpaceManager;
+
+// 句柄只属于一次调卷，由接收上下文持有。管理器必须存活至所有句柄提交或回滚。
+class ReadImageHandle {
+public:
+    ReadImageHandle() = default;
+    ~ReadImageHandle();
+    ReadImageHandle(const ReadImageHandle&) = delete;
+    ReadImageHandle& operator=(const ReadImageHandle&) = delete;
+    int fd() const { return fd_; }
+
+private:
+    friend class SpaceManager;
+    SpaceManager* owner_ = nullptr;
+    int fd_ = -1;
+    int directory_ = -1;
+    std::string name_;
+    uint64_t volume_id_ = 0;
+    uint64_t expected_ = 0;
+    uint64_t reserved_ = 0;
 };
 
 /**
@@ -156,6 +180,13 @@ public:
     volumemanager::ErrorCode RebuildManagementTable(
         const std::vector<ImageSnapshotEntry>& snapshot,
         RebuildReport* out_report = nullptr);
+
+    // 每次只尝试一次，不在目录锁内等待。单卷过大返回 VOLUME_FULL。
+    volumemanager::ErrorCode BeginReadImage(uint64_t task_id, uint64_t volume_id,
+                                           uint64_t expected_size, ReadImageHandle& handle);
+    // 调用方完成实际字节数、摘要校验及文件同步后提交。提交失败也会回滚并归还额度。
+    volumemanager::ErrorCode CommitReadImage(ReadImageHandle& handle);
+    volumemanager::ErrorCode AbortReadImage(ReadImageHandle& handle);
 
     // 可回收的卷暂时在使用中时返回 VOLUME_BUSY，调用方等待后重试。
     // 移入 volume_<id>.vimg 文件。与接管卷目录共用容量检查及 READ 淘汰策略。
@@ -293,6 +324,9 @@ private:
     uint64_t capacity_bytes_{0};  // 0 表示尚未设置
     uint64_t read_bytes_{0};
     uint64_t write_bytes_{0};
+    uint64_t read_reserved_bytes_{0};
+    std::unordered_set<uint64_t> receiving_;
+    volumemanager::ErrorCode FinishReadImageLocked(ReadImageHandle& handle, bool commit);
     std::unordered_map<FileIdentity, FileAllocation, FileIdentityHash> allocations_;
 
     // 管理表：volume_id -> ImageEntry

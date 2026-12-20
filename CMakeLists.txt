@@ -1246,6 +1246,19 @@ if(BUILD_TESTING)
         tests/mds/simple_archive_optical_peer.cpp ${ZB_SIMPLE_OPTICAL_SOURCES})
     target_include_directories(simple_archive_optical_peer PRIVATE ${ZB_SIMPLE_OPTICAL_INCLUDES})
     target_link_libraries(simple_archive_optical_peer PRIVATE ${ZB_SIMPLE_OPTICAL_LIBS})
+    # 手动运行的 100 MiB 闭环用例。直接编译光盘读客户端，无需 FUSE 挂载。
+    add_executable(optical_node_read_loop_test EXCLUDE_FROM_ALL
+        tests/optical_node/optical_node_read_loop_test.cpp
+        tests/optical_node/fake_services.cpp
+        tests/optical_node/fake_client.cpp
+        tests/optical_node/fake_real_node_data.cpp
+        src/client/optical/OpticalReadClient.cpp
+        src/client/metrics/IoLatency.cpp
+        ${ZB_SIMPLE_OPTICAL_SOURCES})
+    target_include_directories(optical_node_read_loop_test PRIVATE ${ZB_SIMPLE_OPTICAL_INCLUDES})
+    target_link_libraries(optical_node_read_loop_test PRIVATE ${ZB_SIMPLE_OPTICAL_LIBS})
+    target_link_options(optical_node_read_loop_test PRIVATE -Wl,--wrap=pread)
+
     add_executable(optical_node_archive_integration_test EXCLUDE_FROM_ALL
         tests/optical_node/optical_node_archive_integration_test.cpp
         tests/optical_node/fake_services.cpp

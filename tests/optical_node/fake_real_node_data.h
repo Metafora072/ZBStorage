@@ -41,6 +41,8 @@ class Corpus {
 public:
     // 载入 <corpus_dir>/manifest.tsv 与 <corpus_dir>/expected_pack_plan.tsv。
     bool Load(const std::string& corpus_dir, std::string* error);
+    // 按实际刻录结果定位文件的测试仅需对象清单。
+    bool LoadObjects(const std::string& corpus_dir, std::string* error);
 
     const CorpusFile* Find(uint64_t inode_id) const;
     const ObjectInfo* FindObject(const std::string& object_id) const;

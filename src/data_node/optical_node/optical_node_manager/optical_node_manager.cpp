@@ -14,13 +14,13 @@
 #include <system_error>
 #include <utility>
 #include <vector>
-#include <sys/mman.h>
 #include <sys/stat.h>
 #include <fcntl.h>
 #include <unistd.h>
 #include <optical_node_manager_classes.h>
 #include <utils/sha256.h>
 #include <volume_manager/serializer.h>
+#include <volume_manager/volume_metadata.h>
 #include <zlib.h>
 
 #include <brpc/channel.h>
@@ -30,6 +30,24 @@
 #include "scheduler.pb.h"
 
 namespace optical_node_manager {
+
+// 读回调按任务串行。完成事件入队后，接收句柄和摘要独占交给调卷线程。
+struct OpticalNodeManager::CDReadTask {
+    explicit CDReadTask(uint64_t volume, uint32_t retries = 0)
+        : volume_id(volume), attempt_count(retries) {}
+
+    const uint64_t volume_id;
+    const uint32_t attempt_count;
+    uint64_t task_id = 0;
+    DiscImageLocation location;
+    std::optional<uint64_t> retry_after_epoch;
+    space_manager::ReadImageHandle handle;
+    std::optional<Sha256> digest;
+    uint64_t written = 0;
+    volumemanager::ErrorCode error = volumemanager::ErrorCode::SUCCESS;
+    cd_manager_sim::ReadCompleteEvent result;
+    zb::metrics::NodeMetricsCollector::ScopedOperation metric;
+};
 
 namespace {
 template<class Request, class Reply, class Method>
@@ -96,12 +114,6 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
 
 // #region 0. 文件级内部工具（static 辅助函数）
 
-    volumemanager::ErrorCode ReadFileToStringMmap(const std::string& file_path,
-                                                  std::string* out,
-                                                  uint64_t offset,
-                                                  uint64_t read_size,
-                                                  bool* out_is_last);
-
     // 循环写直到写满 len 字节；处理短写与 EINTR。失败返回 false。
     static bool WriteAll(int fd, const char* data, size_t len) {
         size_t written = 0;
@@ -119,12 +131,6 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
             written += static_cast<size_t>(n);
         }
         return true;
-    }
-
-    // 路径是否为「存在的普通文件」；空路径 / 目录 / 不存在都返回 false。
-    static bool IsRegularFile(const std::string& path) {
-        struct stat st {};
-        return !path.empty() && ::stat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode);
     }
 
     // 读取元数据区编码的镜像清单：DiscMetaHeader + entry_count 条定长记录。
@@ -235,69 +241,6 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
                 !S_ISREG(st.st_mode)) return false;
             out_ids->insert(id);
         }
-    }
-
-    // 从光盘文件中复制出 [offset, offset+size) 区间，写入 dst_path（O_TRUNC 新建）。
-    // 光盘文件缺失、越界或读写失败时返回 false 并清理半成品。
-    static bool ExtractRangeFromDisc(const std::string& disc_path,
-                                     const std::string& dst_path,
-                                     uint64_t offset,
-                                     uint64_t size) {
-        if (size == 0) {
-            return false;
-        }
-        const int src_fd = ::open(disc_path.c_str(), O_RDONLY);
-        if (src_fd < 0) {
-            return false;
-        }
-        struct stat st {};
-        if (::fstat(src_fd, &st) != 0 || st.st_size <= 0 ||
-            offset + size > static_cast<uint64_t>(st.st_size)) {
-            // 元数据记录的区间超出光盘文件范围：不读、不写半成品。
-            ::close(src_fd);
-            return false;
-        }
-
-        const int dst_fd = ::open(dst_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
-        if (dst_fd < 0) {
-            ::close(src_fd);
-            return false;
-        }
-
-        std::vector<char> buffer(1u << 20);
-        uint64_t remaining = size;
-        bool ok = true;
-        while (remaining > 0) {
-            const size_t want =
-                (remaining < buffer.size()) ? static_cast<size_t>(remaining) : buffer.size();
-            const ssize_t n = ::pread(src_fd, buffer.data(), want,
-                                      static_cast<off_t>(offset + (size - remaining)));
-            if (n < 0) {
-                if (errno == EINTR) {
-                    continue;
-                }
-                ok = false;
-                break;
-            }
-            if (n == 0) {
-                ok = false;
-                break;
-            }
-            if (!WriteAll(dst_fd, buffer.data(), static_cast<size_t>(n))) {
-                ok = false;
-                break;
-            }
-            remaining -= static_cast<uint64_t>(n);
-        }
-        ::close(src_fd);
-        if (::close(dst_fd) != 0) {
-            ok = false;
-        }
-        if (!ok) {
-            ::unlink(dst_path.c_str());
-            return false;
-        }
-        return true;
     }
 
     // 把 value 向上对齐到 alignment 的整数倍；alignment 为 0 时原样返回。
@@ -454,65 +397,6 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
         return detail;
     }
 
-    // mmap 文件的 [offset, offset+read_size) 区间，追加到 *out 末尾；
-    // 越界时 clamp 到文件剩余；out_is_last 非空时写入 offset+read_size>=file_size；
-    // 不 unlink；产物释放由调用方（ReadPreparedFile / 清理线程）自行处理。
-    volumemanager::ErrorCode ReadFileToStringMmap(const std::string& file_path,
-                                                  std::string* out,
-                                                  uint64_t offset,
-                                                  uint64_t read_size,
-                                                  bool* out_is_last) {
-        if (!out) {
-            return volumemanager::ErrorCode::INVALID_PARAMETER;
-        }
-
-        int fd = open(file_path.c_str(), O_RDONLY);
-        if (fd < 0) return volumemanager::ErrorCode::FILE_NOT_FOUND;
-
-        struct stat st;
-        if (fstat(fd, &st) < 0) {
-            close(fd);
-            return volumemanager::ErrorCode::IO_ERROR;
-        }
-
-        const uint64_t file_size = static_cast<uint64_t>(st.st_size);
-
-        // 末片判定：用原始 (offset, read_size)，不能用 effective_size（clamp 后会丢失"原意读到末片"的信号）。
-        // offset >= file_size 也算末片（早返回路径下也能正确标识）。
-        if (out_is_last) {
-            *out_is_last = (offset + read_size >= file_size);
-        }
-
-        // offset 已在文件末尾或之后：空区间。
-        if (offset >= file_size) {
-            close(fd);
-            return volumemanager::ErrorCode::SUCCESS;
-        }
-
-        // read_size=0 不再有"读到末尾"语义：直接返回 SUCCESS（mmap(0) 无效）。
-        if (read_size == 0) {
-            close(fd);
-            return volumemanager::ErrorCode::SUCCESS;
-        }
-
-        // 实际可读字节数：clamp 到文件剩余。
-        const uint64_t file_remaining = file_size - offset;
-        const uint64_t effective_size = (read_size > file_remaining)
-            ? file_remaining
-            : read_size;
-
-        void* addr = mmap(nullptr, effective_size, PROT_READ, MAP_PRIVATE, fd,
-                          static_cast<off_t>(offset));
-        if (addr == MAP_FAILED) {
-            close(fd);
-            return volumemanager::ErrorCode::IO_ERROR;
-        }
-
-        out->append(static_cast<const char*>(addr), effective_size);
-        munmap(addr, effective_size);
-        close(fd);
-        return volumemanager::ErrorCode::SUCCESS;
-    }
 // #endregion
 
 // #region 1. 构造 / 析构 / 状态查询
@@ -528,8 +412,6 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
                                            const std::string& scheduler_addr,
                                            cd_manager_sim::CDManagerConfig cd_manager_config)
         : volume_options_(volume_options),
-          cd_read_task_queue_(new WR_task::WRTaskQueue()),
-          zip_task_queue_(new WR_task::WRTaskQueue()),
           archive_task_queue_(new ArchiveRequestQueue()),
           scheduler_addr_(scheduler_addr),
           cd_burn_task_queue_(new WR_task::WRTaskQueue()),
@@ -553,11 +435,6 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
         volume_manager_.reset();
         cd_manager_.reset();
 
-        // 清理 volume_read_index_ 残留 mapping，避免外部观察到指向已 Stop task 的引用。
-        volume_read_index_.Clear();
-
-        delete cd_read_task_queue_;
-        delete zip_task_queue_;
         delete archive_task_queue_;
         delete cd_burn_task_queue_;
         delete task_map_;
@@ -653,11 +530,13 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
             space_manager::ImageDirStats stats{};
             if (space_manager_->GetStats(stats) == volumemanager::ErrorCode::SUCCESS) {
                 inv.staging_capacity_bytes = stats.capacity_bytes;
-                inv.staging_used_bytes = stats.used_bytes;
+                // 调卷预留在提交时转为驻留占用，两者在同一份快照中互斥。
+                inv.staging_used_bytes = stats.used_bytes + stats.read_reserved_bytes;
                 inv.staging_used_images = stats.used_images;
                 inv.staging_write_bytes = stats.write_bytes;
-                inv.staging_read_bytes = stats.read_bytes;
+                inv.staging_read_bytes = stats.read_bytes + stats.read_reserved_bytes;
                 inv.staging_valid = stats.capacity_bytes && stats.used_bytes <= stats.capacity_bytes &&
+                                    stats.read_reserved_bytes <= stats.capacity_bytes - stats.used_bytes &&
                                     stats.read_bytes <= stats.used_bytes &&
                                     stats.write_bytes == stats.used_bytes - stats.read_bytes;
                 inv.cache_healthy = inv.staging_valid;
@@ -710,12 +589,12 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
     // 未完成的恢复结果再叠加到快照上，也不能沿用已关闭的队列。
     void OpticalNodeManager::ResetForRestart() {
         volume_manager_.reset();
-        cd_read_task_queue_->Reset();
-        zip_task_queue_->Reset();
+        cd_reads_closed_ = false;
+        shared_reads_.clear();
+        read_sessions_.CloseAll();
         cd_burn_task_queue_->Reset();
         archive_task_queue_->Reset();
         task_map_->Clear();
-        volume_read_index_.Clear();
         available_volume_ids = {};
         available_disk_ids = {};
         pending_archive_request_.reset();
@@ -793,7 +672,17 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
             StopBackgroundWorkers();
             return false;
         }
-        // 清理 read/ 中无任务认领的孤儿读产物（单线程重建阶段，与恢复结果一致）。
+        std::vector<WR_task::WRTask> waiting;
+        for (const auto& task : task_map_->SnapshotAll()) {
+            if (task.type != WR_task::WRTaskType::READ || task.isTaskTerminal()) continue;
+            if (!task.isReadTaskReady()) {
+                waiting.push_back(task);
+                continue;
+            }
+            const auto result = RestoreReadyRead(task);
+            if (result != volumemanager::ErrorCode::SUCCESS)
+                MarkTaskFailed(task.task_id, result, "restore prepared file failed");
+        }
         CleanupOrphanReadArtifacts();
 
         telemetry_archive_batches_.store(
@@ -809,6 +698,14 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
                           (log_dir_ + "runtime_state_snapshot").c_str()) || !SyncDiscDirectory(log_dir_)))
                 last_sidecar_failure_reason_buf_ = "restore runtime snapshot after worker startup failed";
             return false;
+        }
+        // 按原业务号重提，缺卷由 VolumeManager 按需重新上报。
+        for (auto& task : waiting) {
+            const auto result = SubmitFileRead(task);
+            if (result != volumemanager::ErrorCode::SUCCESS) {
+                task.SetFailed(result, volumemanager::GetErrorMessage(result));
+                task_map_->Insert(std::move(task));
+            }
         }
         telemetry_metadata_ready_.store(load_result != RuntimeStateLoadResult::kLoadFailed);
         // 保留 LoadRuntimeState 的结果：区分「无快照的正常退化」与「有快照但加载失败」。
@@ -850,11 +747,10 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
 
         SetStatus(manager_status::kStopping, "Shutdown entered");
         // 先停线程再落盘：join 之后没有任何线程会再改 task_map_ / 队列 / 中间态，
-        // 这是唯一的全局静止点（cd_manager 的活跃任务被 abandon，不触发回调）。
+        // CDManager 收齐终态回调后，调卷线程和 VolumeManager 依次退出。
         StopBackgroundWorkers();
 
-        // 线程已 join，无并发访问：清空读会话表，避免下次 Run() 残留旧 read_handle。
-        read_sessions_.CloseAll();
+        for (const auto id : read_sessions_.CloseAll()) CleanupPreparedArtifact(id);
 
         // 内部打包线程也可能停在发布目录与交接回调之间，先等其完全退出。
         std::unique_ptr<volumemanager::VolumeManager> stopping_manager;
@@ -862,8 +758,9 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
             std::lock_guard<std::mutex> lock(archive_backpressure_mutex_);
             stopping_manager = std::move(volume_manager_);
         }
-        stopping_manager.reset();
+        if (stopping_manager) stopping_manager->Shutdown();
         const bool persisted = PersistRuntimeState();
+        stopping_manager.reset();
         SetStatus(manager_status::kStopped,
                   persisted ? "Shutdown completed, runtime state persisted"
                             : "Shutdown completed, runtime state NOT persisted (see sidecar)");
@@ -884,6 +781,12 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
 
         stop_requested_.store(false, std::memory_order_relaxed);
 
+        cd_manager_->SetReadReadyCallback([this](uint64_t id) {
+            return OnCDReadReady(id, ReadDrive::Simulated);
+        });
+        cd_manager_->SetReadDataCallback([this](uint64_t id, const uint8_t* data, size_t size) {
+            return OnCDReadData(id, data, size);
+        });
         cd_manager_->SetReadCompleteCallback(
             [this](const cd_manager_sim::ReadCompleteEvent& event) {
                 OnCDReadComplete(event);
@@ -931,16 +834,6 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
                 cd_read_task_thread_ = std::thread(&OpticalNodeManager::CDReadTaskProcessor, this);
             } catch (const std::system_error& e) {
                 last_failure_reason_buf_ = FormatFailureDetail(start_failure_phase::kStartWorkers, start_failure_phase::kThreadRead,
-                    std::string("what=") + e.what());
-                return false;
-            }
-        }
-
-        if (!zip_task_thread_.joinable()) {
-            try {
-                zip_task_thread_ = std::thread(&OpticalNodeManager::ZipTaskProcessor, this);
-            } catch (const std::system_error& e) {
-                last_failure_reason_buf_ = FormatFailureDetail(start_failure_phase::kStartWorkers, start_failure_phase::kThreadZip,
                     std::string("what=") + e.what());
                 return false;
             }
@@ -1016,6 +909,7 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
             SetStatus(manager_status::kStopping, "StopBackgroundWorkers entered");
         }
 
+        NotifyReadSpace();
         // 先停止下载和批尾交接，关机快照保留未处理的请求。
         if (archive_task_queue_ != nullptr) {
             archive_task_queue_->Close();
@@ -1029,23 +923,6 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
 
         if (archive_task_thread_.joinable()) {
             archive_task_thread_.join();
-        }
-
-        if (cd_read_task_queue_ != nullptr) {
-            cd_read_task_queue_->Close();
-        }
-
-        if (cd_read_task_thread_.joinable()) {
-            cd_read_task_thread_.join();
-        }
-
-        // 必须在 cd_manager_->Stop() 之前关闭 zip_task_queue_，OnCDReadComplete 仍在写入。
-        if (zip_task_queue_ != nullptr) {
-            zip_task_queue_->Close();
-        }
-
-        if (zip_task_thread_.joinable()) {
-            zip_task_thread_.join();
         }
 
         if (pack_result_thread_.joinable()) {
@@ -1072,6 +949,21 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
         if (cd_manager_ != nullptr) {
             cd_manager_->Stop();
         }
+
+        // 光盘库已收齐所有传输回调，调卷线程处理完终态事件后才能释放接收上下文。
+        {
+            std::lock_guard<std::mutex> lock(cd_read_mutex_);
+            cd_reads_closed_ = true;
+            cd_read_task_queue_.clear();
+            cd_read_waiting_for_space_.clear();
+        }
+        cd_read_cv_.notify_all();
+        if (cd_read_task_thread_.joinable()) cd_read_task_thread_.join();
+        // 接收回调与调卷线程均已退出。即使终态事件遗漏，残留句柄也须在快照前归还预留。
+        cd_read_by_id_.clear();
+        cd_read_active_.clear();
+        cd_read_completed_.clear();
+        if (volume_manager_) volume_manager_->StopAsyncReads();
 
         if (burn_result_thread_.joinable()) burn_result_thread_.join();
         streamed_discs_.clear();
@@ -1176,6 +1068,15 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
 
             stage = "VolumeManager_init";
             auto volume_manager = std::make_unique<volumemanager::VolumeManager>(volume_options_);
+            volume_manager->SetReadReporter(this);
+            volume_manager->SetReadImageReleaseCallback([this](uint64_t id) {
+                if (id && space_manager_) {
+                    space_manager_->ReadLock();
+                    space_manager_->Touch(id);
+                    space_manager_->ReadUnlock();
+                }
+                NotifyReadSpace();
+            });
             stage = "SpaceManager_init";
             // 停机先关闭交接、停止光盘库并回收工作线程，再销毁卷管理器。
             auto* vm = volume_manager.get();
@@ -1544,7 +1445,7 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
 
     // 把运行期内存态写入 log/runtime_state_snapshot：
     //   [RuntimeStateMetaHeader][kCounters][kAvailableIds][kTasks][kQueues]
-    //   [kArchiveQueue][kVolumeReadIndex][kImages][kDiscUsage]
+    //   [kArchiveQueue][kImages][kDiscUsage]
     // 不落盘的状态（重启后由任务 + 磁盘产物重放恢复）：
     //   待排盘卷（由交接记录和上报结果恢复）、cd_manager 活跃任务与总光盘数。
     bool OpticalNodeManager::PersistRuntimeState() {
@@ -1561,12 +1462,13 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
             ++section_count;
         };
 
-        // ① ID 计数器：三个单调递增序列，重启后必须续用（复用会导致文件名互相覆盖）。
+        // ① ID 计数器：任务、卷、光盘及读句柄序列都跨重启续用。
         {
             std::vector<uint8_t> payload;
             AppendU64(payload, next_task_id_.load(std::memory_order_relaxed));
             AppendU64(payload, next_volume_id_.load(std::memory_order_relaxed));
             AppendU64(payload, next_disk_id_.load(std::memory_order_relaxed));
+            AppendU64(payload, read_sessions_.NextHandle());
             append_section(RuntimeStateSectionTag::kCounters, payload);
         }
 
@@ -1593,7 +1495,9 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
         std::vector<WR_task::WRTask> tasks;
         if (task_map_ != nullptr) {
             for (const WR_task::WRTask& task : task_map_->SnapshotAll()) {
-                if (!task.isTaskTerminal()) {
+                // 停机时未完成的调卷没有可复用的传输状态，由 READ 按需重新申请。
+                if (!task.isTaskTerminal() && task.type != WR_task::WRTaskType::CD_READ &&
+                    task.type != WR_task::WRTaskType::WRITE) {
                     tasks.push_back(task);
                 }
             }
@@ -1612,7 +1516,7 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
             append_section(RuntimeStateSectionTag::kTasks, payload);
         }
 
-        // ④ 三个任务队列的 FIFO 顺序。只落 (task_id, type)：任务详情在 kTasks 段，
+        // ④ 刻录队列的 FIFO 顺序。只落 (task_id, type)：任务详情在 kTasks 段，
         //    队列只需保留「谁、什么类型、什么顺序」。
         //    指向未落盘任务（终态 / 已被清理）的队列项直接丢弃——恢复后它们只会被
         //    消费者跳过，落盘也没有意义。
@@ -1635,8 +1539,6 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
         };
         {
             std::vector<uint8_t> payload;
-            append_task_queue(zip_task_queue_, payload);
-            append_task_queue(cd_read_task_queue_, payload);
             append_task_queue(cd_burn_task_queue_, payload);
             append_section(RuntimeStateSectionTag::kQueues, payload);
         }
@@ -1664,22 +1566,6 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
             }
             AppendU64(payload, static_cast<uint64_t>(pending_archive_file_index_));
             append_section(RuntimeStateSectionTag::kArchiveQueue, payload);
-        }
-
-        // ⑥ 卷 → 挂起读任务索引（决定镜像就绪后批量推进哪些读任务）。
-        {
-            std::vector<uint8_t> payload;
-            const std::vector<std::pair<std::string, std::vector<uint64_t>>> index =
-                volume_read_index_.SnapshotAll();
-            AppendU32(payload, static_cast<uint32_t>(index.size()));
-            for (const auto& kv : index) {
-                AppendString(payload, kv.first);
-                AppendU32(payload, static_cast<uint32_t>(kv.second.size()));
-                for (uint64_t task_id : kv.second) {
-                    AppendU64(payload, task_id);
-                }
-            }
-            append_section(RuntimeStateSectionTag::kVolumeReadIndex, payload);
         }
 
         // 段 7 保留给旧快照。新卷由 VolumeManager 管理，已交接的卷由 pack_*.state 恢复。
@@ -1821,8 +1707,7 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
                     load_result = RuntimeStateLoadResult::kLoadFailed;
                     last_sidecar_failure_reason_buf_ = FormatFailureDetail(
                         start_failure_phase::kLoadRuntimeState, "bad_header", "path=" + path);
-                } else if (header.format_version >= 2 &&
-                           header.reserved != ::crc32_z(0, buffer.data() + RUNTIME_STATE_HEADER_SIZE,
+                } else if (header.reserved != ::crc32_z(0, buffer.data() + RUNTIME_STATE_HEADER_SIZE,
                                                          buffer.size() - RUNTIME_STATE_HEADER_SIZE)) {
                     load_result = RuntimeStateLoadResult::kLoadFailed;
                     last_sidecar_failure_reason_buf_ = FormatFailureDetail(
@@ -1858,8 +1743,11 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
             uint64_t task_id = 0;
             uint64_t volume_id = 0;
             uint64_t disk_id = 0;
+            uint64_t next_handle = 0;
             if (it->second.ReadU64(&task_id) && it->second.ReadU64(&volume_id) &&
-                it->second.ReadU64(&disk_id)) {
+                it->second.ReadU64(&disk_id) && it->second.ReadU64(&next_handle) &&
+                next_handle && !it->second.remaining()) {
+                read_sessions_.RestoreNextHandle(next_handle);
                 // 计数器从 1 起用；快照出现 0 说明数据异常，退回 1 而不是复用 0。
                 next_task_id_.store(task_id == 0 ? 1 : task_id, std::memory_order_relaxed);
                 next_volume_id_.store(volume_id == 0 ? 1 : volume_id, std::memory_order_relaxed);
@@ -1930,9 +1818,8 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
                             "index=" + std::to_string(i) + " of=" + std::to_string(count));
                         break;
                     }
-                    if (task.isTaskTerminal()) {
-                        continue;
-                    }
+                    if (task.isTaskTerminal() || task.type == WR_task::WRTaskType::CD_READ ||
+                        task.type == WR_task::WRTaskType::WRITE) continue;
                     // 重建时刷新读产物有效期（不检查是否超时）：重启后重新计时。
                     if (task.type == WR_task::WRTaskType::READ &&
                         task.state == WR_task::WRTaskState::READY) {
@@ -1943,102 +1830,21 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
             }
         }
 
-        // ⑤ 队列内容：只把「任务表里确实存在」的项重新入队，并按类型路由到对应队列。
-        //    同时做存在性校验：所需磁盘产物已消失的任务置 FAILED 而不是重新入队
-        //    （否则会反复失败重试，直到 attempt 超限）。
-        auto enqueue_by_type = [&](const WR_task::WRTask& task) {
-            WR_task::WRTaskShort short_task(task.task_id, task.type);
-            switch (task.type) {
-                case WR_task::WRTaskType::CD_READ:
-                    cd_read_task_queue_->Push(short_task);
-                    break;
-                case WR_task::WRTaskType::DISC_BURN:
-                    // 由 ReconcileAndReplay 按刻录回执分流，不能直接重提给光驱。
-                    break;
-                case WR_task::WRTaskType::CD_BURN:
-                    cd_burn_task_queue_->Push(short_task);
-                    break;
-                default:
-                    zip_task_queue_->Push(short_task);
-                    break;
-            }
-        };
-
+        // 只重放保留的刻录队列。DISC_BURN 由 ReconcileAndReplay 按刻录回执分流。
         if (auto it = find_section(RuntimeStateSectionTag::kQueues); it != sections.end()) {
             RuntimeStateReader& payload = it->second;
             std::unordered_set<uint64_t> enqueued;
-            bool ok = true;
-            // 三个队列（zip / cd_read / cd_burn）顺序与落盘一致；路由以任务类型为准，
-            // 避免将来队列划分变化时恢复串台。
-            for (int group = 0; ok && group < 3; ++group) {
-                uint32_t count = 0;
-                if (!payload.ReadU32(&count) ||
-                    count > payload.remaining() / (sizeof(uint64_t) + sizeof(uint32_t))) {
-                    ok = false;
-                    break;
-                }
-                for (uint32_t i = 0; i < count; ++i) {
-                    uint64_t task_id = 0;
-                    uint32_t type = 0;
-                    if (!payload.ReadU64(&task_id) || !payload.ReadU32(&type)) {
-                        ok = false;
-                        break;
-                    }
-                    if (enqueued.count(task_id) != 0) {
-                        continue;
-                    }
-                    const auto task_opt = task_map_->Get(task_id);
-                    if (!task_opt.has_value()) {
-                        // 落盘时已过滤；仍出现说明快照被改写，丢弃该队列项。
-                        continue;
-                    }
-                    WR_task::WRTask task = *task_opt;
-                    if (task.isTaskTerminal()) {
-                        continue;
-                    }
-
-                    bool usable = true;
-                    switch (task.type) {
-                        case WR_task::WRTaskType::READ:
-                            // READY：读产物必须还在（末片读成功后会被 unlink，但那时已 FINISH）。
-                            if (task.state == WR_task::WRTaskState::READY) {
-                                usable = IsRegularFile(task.file_path);
-                            }
-                            break;
-                        case WR_task::WRTaskType::WRITE:
-                            // 原始文件（待压缩）或压缩产物至少要有其一。
-                            usable = IsRegularFile(input_file_dir_ + task.file_path) ||
-                                     (task.inode_id_num != WR_task::WRTask::INVALID_INODE_ID &&
-                                      IsRegularFile(temp_dir_ + "temp_" +
-                                                    std::to_string(task.inode_id_num) +
-                                                    ".compressed"));
-                            break;
-                        case WR_task::WRTaskType::CD_READ:
-                            // cd_manager 侧状态已丢：LOADING 一律降级为 START 重新提交。
-                            if (task.state == WR_task::WRTaskState::LOADING) {
-                                MarkTaskState(task_id, WR_task::WRTaskState::START);
-                            }
-                            break;
-                        default:
-                            // CD_BURN / DISC_BURN / READ_BATCH_BY_VOLUME：直接重演。
-                            break;
-                    }
-
-                    if (!usable) {
-                        MarkTaskFailed(task_id,
-                                       volumemanager::ErrorCode::WRITE_FAILED,
-                                       FormatFailureDetail(start_failure_phase::kLoadRuntimeState,
-                                                           "artifact_missing",
-                                                           "task_id=" + std::to_string(task_id) +
-                                                           " type=" +
-                                                           std::string(WR_task::WRTaskTypeToString(
-                                                               task.type)) +
-                                                           " file_path=" + task.file_path));
-                        continue;
-                    }
-                    enqueued.insert(task_id);
-                    enqueue_by_type(task);
-                }
+            uint32_t count = 0;
+            bool ok = payload.ReadU32(&count) &&
+                      payload.remaining() == uint64_t{count} * (sizeof(uint64_t) + sizeof(uint32_t));
+            for (uint32_t i = 0; ok && i < count; ++i) {
+                uint64_t id = 0;
+                uint32_t type = 0;
+                ok = payload.ReadU64(&id) && payload.ReadU32(&type);
+                if (!ok || !enqueued.insert(id).second) continue;
+                auto task = task_map_->Get(id);
+                if (task && !task->isTaskTerminal() && task->type == WR_task::WRTaskType::CD_BURN &&
+                    type == static_cast<uint32_t>(task->type)) cd_burn_task_queue_->Push(*task);
             }
             if (!ok) {
                 load_result = RuntimeStateLoadResult::kLoadFailed;
@@ -2104,60 +1910,6 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
             }
         }
 
-        // ⑦ 卷 → 挂起读任务索引（整体覆盖）。
-        if (auto it = find_section(RuntimeStateSectionTag::kVolumeReadIndex);
-            it != sections.end()) {
-            RuntimeStateReader& payload = it->second;
-            std::vector<std::pair<std::string, std::vector<uint64_t>>> index;
-            bool ok = true;
-            uint32_t volume_count = 0;
-            if (!payload.ReadU32(&volume_count) ||
-                volume_count > payload.remaining() / sizeof(uint32_t)) {
-                ok = false;
-            }
-            for (uint32_t i = 0; ok && i < volume_count; ++i) {
-                std::string volume_id;
-                uint32_t task_count = 0;
-                if (!payload.ReadString(&volume_id) || !payload.ReadU32(&task_count) ||
-                    task_count > payload.remaining() / sizeof(uint64_t)) {
-                    ok = false;
-                    break;
-                }
-                std::vector<uint64_t> task_ids;
-                task_ids.reserve(task_count);
-                for (uint32_t j = 0; j < task_count; ++j) {
-                    uint64_t task_id = 0;
-                    if (!payload.ReadU64(&task_id)) {
-                        ok = false;
-                        break;
-                    }
-                    task_ids.push_back(task_id);
-                }
-                if (!ok) {
-                    break;
-                }
-                index.emplace_back(std::move(volume_id), std::move(task_ids));
-            }
-            if (!ok) {
-                load_result = RuntimeStateLoadResult::kLoadFailed;
-                last_sidecar_failure_reason_buf_ = FormatFailureDetail(
-                    start_failure_phase::kLoadRuntimeState, "volume_read_index_truncated");
-            } else {
-                volume_read_index_.RestoreAll(index);
-            }
-        }
-
-        // 挂起（WAITING）的读任务必须登记在卷读索引里，否则镜像就绪后的批量推进
-        // 找不到它们（kVolumeReadIndex 段损坏 / 缺失时会让这些读任务永久挂起）。
-        // AddTask 对已存在的 task_id 返回 false，可安全重复调用。
-        for (const WR_task::WRTask& task : task_map_->SnapshotAll()) {
-            if (task.type == WR_task::WRTaskType::READ &&
-                task.state == WR_task::WRTaskState::WAITING && !task.volume_id.empty()) {
-                volume_read_index_.AddTask(task.volume_id, task.task_id);
-            }
-        }
-
-        // 不向新版卷管理器注入旧 WRITE 的未封卷文件集。
         // ⑨ 镜像管理表：与 image/ 的实际文件合并重建（快照提供 category 与 LRU 顺序，
         //    目录提供存在性）。InitializeDir 已按「空快照」重建过一次，这里用真快照覆盖。
         if (auto it = find_section(RuntimeStateSectionTag::kImages); it != sections.end()) {
@@ -2693,13 +2445,102 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
         task.SetPrepareContext(params.request_id, params.session_id, params.expected_file_size,
                                params.has_file_version, params.file_version);
 
-        // 先登记（含 session_id / request_id 关联），再入队：
-        // 保证后台线程开始执行前，通知关系已经就绪。
-        task_map_->Insert(std::move(task));
-        zip_task_queue_->Push(WR_task::WRTaskShort(generated_task_id, WR_task::WRTaskType::READ));
+        const auto result = SubmitFileRead(std::move(task));
+        if (result == volumemanager::ErrorCode::SUCCESS) {
+            *task_id = generated_task_id;
+            return volumemanager::ErrorCode::READ_DELAY;
+        }
+        return result;
+    }
 
-        *task_id = generated_task_id;
-        return volumemanager::ErrorCode::READ_DELAY;
+    volumemanager::ErrorCode OpticalNodeManager::SubmitFileRead(WR_task::WRTask task) {
+        using volumemanager::ErrorCode;
+        uint64_t volume = 0;
+        if (!ParseUint64Decimal(task.volume_id, volume) || !volume ||
+            !task.inode_id_num || task.inode_id_num == WR_task::WRTask::INVALID_INODE_ID)
+            return ErrorCode::INVALID_PARAMETER;
+        const ReadKey key{volume, task.inode_id_num};
+        const auto id = task.task_id;
+        std::unique_lock<std::mutex> lock(prepared_mutex_);
+        if (stop_requested_ || !volume_manager_) return ErrorCode::MANAGER_NOT_READY;
+        auto [it, first] = shared_reads_.try_emplace(key, task);
+        auto& shared = it->second;
+        if (!shared.Matches(task)) return ErrorCode::INVALID_PARAMETER;
+        if (shared.removing || shared.retry_remove) return ErrorCode::VOLUME_BUSY;
+
+        // 先登记业务任务，再提交唯一一次异步执行。共享者保留各自的会话和有效期。
+        const bool ready = static_cast<bool>(shared.artifact);
+        task.state_changed_at_ms = WR_task::NowMs();
+        task.state = ready ? WR_task::WRTaskState::READY : WR_task::WRTaskState::WAITING;
+        if (ready) {
+            task.file_path = shared.artifact->path;
+            task.read_expire_at_ms = task.state_changed_at_ms + kReadTaskTtlMs;
+        }
+        shared.tasks.insert(id);
+        task_map_->Insert(std::move(task));
+        if (first) {
+            const auto result = volume_manager_->SubmitRead(id, key.first, key.second);
+            if (result != ErrorCode::SUCCESS) {
+                task_map_->Erase(id);
+                shared_reads_.erase(it);
+                return result;
+            }
+        }
+        lock.unlock();
+        if (ready) NotifyPreparedFileReady(id);
+        return ErrorCode::SUCCESS;
+    }
+
+    volumemanager::ErrorCode OpticalNodeManager::OnReadFinished(const volumemanager::ReadReport& report) {
+        using volumemanager::ErrorCode;
+        auto result = report.result;
+        std::shared_ptr<ReadArtifact> artifact;
+        if (result == ErrorCode::SUCCESS) {
+            artifact = std::make_shared<ReadArtifact>();
+            artifact->path = report.prepared_path;
+            result = artifact->file.Open(artifact->path);
+            if (result == ErrorCode::SUCCESS &&
+                (artifact->file.volume_id() != report.volume_id ||
+                 artifact->file.inode_id() != report.inode_id ||
+                 artifact->file.total_file_size() != report.file_size ||
+                 (artifact->file.task_id() && artifact->file.task_id() != report.task_id)))
+                result = ErrorCode::INVALID_VOLUME_FORMAT;
+        }
+
+        std::vector<uint64_t> ids;
+        {
+            std::lock_guard<std::mutex> lock(prepared_mutex_);
+            auto it = shared_reads_.find({report.volume_id, report.inode_id});
+            if (it == shared_reads_.end() || it->second.execution_id != report.task_id)
+                return ErrorCode::TASK_NOT_FOUND;
+            auto& shared = it->second;
+            if (result == ErrorCode::SUCCESS && shared.size != report.file_size)
+                result = ErrorCode::INVALID_VOLUME_FORMAT;
+            ids.assign(shared.tasks.begin(), shared.tasks.end());
+            if (result == ErrorCode::SUCCESS) shared.artifact = std::move(artifact);
+            for (auto id : ids) {
+                auto task = task_map_->Get(id);
+                if (!task) continue;
+                if (result == ErrorCode::SUCCESS) {
+                    task->file_path = report.prepared_path;
+                    task->state = WR_task::WRTaskState::READY;
+                    task->state_changed_at_ms = WR_task::NowMs();
+                    task->read_expire_at_ms = task->state_changed_at_ms + kReadTaskTtlMs;
+                } else if (stop_requested_) {
+                    // 停机中仍有效的业务请求保留 WAITING，重启时重新提交。
+                    continue;
+                } else {
+                    task->SetFailed(result, volumemanager::GetErrorMessage(result));
+                }
+                task_map_->Update(std::move(*task));
+            }
+            if (result != ErrorCode::SUCCESS) shared_reads_.erase(it);
+        }
+        if (result == ErrorCode::SUCCESS && !stop_requested_) {
+            for (auto id : ids) NotifyPreparedFileReady(id);
+        }
+        // 拒收成功报告时，未交接的文件由 VolumeManager 清理。
+        return result;
     }
 
     void OpticalNodeManager::SetPreparedFileReadyCallback(PreparedFileReadyCallback cb) {
@@ -2726,16 +2567,15 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
         ev.session_id = task.session_id;
         ev.request_id = task.request_id;
         ev.inode_id = task.inode_id_num;
-        // 实际产物大小：优先 stat 产物文件，失败回退提交时给出的期望值。
+        // 交接时已与 PreparedFile 的完整逻辑大小核对。
         ev.file_size = task.expected_file_size;
-        struct stat st;
-        if (!task.file_path.empty() && ::stat(task.file_path.c_str(), &st) == 0 &&
-            S_ISREG(st.st_mode)) {
-            ev.file_size = static_cast<uint64_t>(st.st_size);
-        }
         ev.has_file_version = task.has_file_version;
         ev.file_version = task.file_version;
-        prepared_file_ready_callback_(ev);
+        try {
+            prepared_file_ready_callback_(ev);
+        } catch (...) {
+            // 已发布的共享产物继续由节点管理，其他客户端仍可接收通知。
+        }
     }
 
     volumemanager::ErrorCode OpticalNodeManager::AcquireReadSession(uint64_t task_id,
@@ -2749,67 +2589,30 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
             return volumemanager::ErrorCode::MANAGER_NOT_READY;
         }
 
-        auto task_opt = task_map_->Get(task_id);
-        if (!task_opt.has_value()) {
-            last_failure_reason_buf_ = FormatFailureDetail(start_failure_phase::kAcquireReadSession, "task_not_found",
-                "task_id=" + std::to_string(task_id));
-            return volumemanager::ErrorCode::TASK_NOT_FOUND;
-        }
-        const WR_task::WRTask& task = *task_opt;
-        if (task.type != WR_task::WRTaskType::READ) {
-            last_failure_reason_buf_ = FormatFailureDetail(start_failure_phase::kAcquireReadSession, "invalid_type",
-                "task_id=" + std::to_string(task_id) +
-                " type=" + std::to_string(static_cast<int>(task.type)));
-            return volumemanager::ErrorCode::INVALID_PARAMETER;
-        }
-        if (task.state == WR_task::WRTaskState::FAILED) {
-            // FAILED 返回细分失败码；未记录具体码时回 READ_FAILED。
-            return task.last_error_code == volumemanager::ErrorCode::SUCCESS
-                ? volumemanager::ErrorCode::READ_FAILED
-                : task.last_error_code;
-        }
-        if (task.state == WR_task::WRTaskState::FINISH) {
-            last_failure_reason_buf_ = FormatFailureDetail(start_failure_phase::kAcquireReadSession,
-                "task_already_finish", "task_id=" + std::to_string(task_id));
-            return volumemanager::ErrorCode::TASK_ALREADY_FINISH;
-        }
-        // READY 之前（START/WAITING/LOADING）：不等待未完成任务，快速返回未就绪。
-        if (!task.isReadTaskReady()) {
-            last_failure_reason_buf_ = FormatFailureDetail(start_failure_phase::kAcquireReadSession, "task_not_finish",
-                "task_id=" + std::to_string(task_id) +
-                " state=" + std::to_string(static_cast<int>(task.state)));
-            return volumemanager::ErrorCode::TASK_NOT_FINISH;
-        }
+        using volumemanager::ErrorCode;
+        std::lock_guard<std::mutex> lock(prepared_mutex_);
+        const auto task = task_map_->Get(task_id);
+        if (!task) return ErrorCode::TASK_NOT_FOUND;
+        if (task->type != WR_task::WRTaskType::READ) return ErrorCode::INVALID_PARAMETER;
+        if (task->state == WR_task::WRTaskState::FAILED)
+            return task->last_error_code == ErrorCode::SUCCESS ? ErrorCode::READ_FAILED : task->last_error_code;
+        if (task->isTaskFinish()) return ErrorCode::TASK_ALREADY_FINISH;
+        if (!task->isReadTaskReady()) return ErrorCode::TASK_NOT_FINISH;
 
-        // READY：产物大小优先取实际值，失败回退提交时的期望值。
-        uint64_t file_size = task.expected_file_size;
-        struct stat st;
-        if (!task.file_path.empty() && ::stat(task.file_path.c_str(), &st) == 0 &&
-            S_ISREG(st.st_mode)) {
-            file_size = static_cast<uint64_t>(st.st_size);
-        }
-
-        uint64_t read_handle = 0;
-        const ReadSessionTable::AcquireOutcome outcome =
-            read_sessions_.Acquire(task_id, task.file_path, file_size, kMaxReadBytes, &read_handle);
-        if (outcome == ReadSessionTable::AcquireOutcome::kPrepareReleased) {
-            // 准备引用已释放：不再允许为该任务创建新读会话。
-            last_failure_reason_buf_ = FormatFailureDetail(start_failure_phase::kAcquireReadSession,
-                "prepare_released", "task_id=" + std::to_string(task_id));
-            return volumemanager::ErrorCode::TASK_NOT_FOUND;
-        }
-        if (outcome != ReadSessionTable::AcquireOutcome::kAcquired) {
-            last_sidecar_failure_reason_buf_ = FormatFailureDetail(start_failure_phase::kAcquireReadSession,
-                "acquire_session_failed",
-                "task_id=" + std::to_string(task_id) + " file_path=" + task.file_path);
-            return volumemanager::ErrorCode::IO_ERROR;
-        }
-
-        out->read_handle = read_handle;
-        out->file_size = file_size;
+        uint64_t volume = 0;
+        if (!ParseUint64Decimal(task->volume_id, volume)) return ErrorCode::INVALID_VOLUME_ID;
+        const auto it = shared_reads_.find({volume, task->inode_id_num});
+        if (it == shared_reads_.end() || !it->second.artifact || !it->second.tasks.count(task_id))
+            return ErrorCode::TASK_NOT_FOUND;
+        const auto& artifact = it->second.artifact;
+        const auto size = artifact->file.total_file_size();
+        auto outcome = read_sessions_.Acquire(task_id, artifact->path, size, kMaxReadBytes,
+                                              &out->read_handle, artifact);
+        if (outcome == ReadSessionTable::AcquireOutcome::kPrepareReleased) return ErrorCode::TASK_NOT_FOUND;
+        if (outcome != ReadSessionTable::AcquireOutcome::kAcquired) return ErrorCode::IO_ERROR;
+        out->file_size = size;
         out->max_read_bytes = kMaxReadBytes;
-        last_failure_reason_buf_.clear();
-        return volumemanager::ErrorCode::SUCCESS;
+        return ErrorCode::SUCCESS;
     }
 
     volumemanager::ErrorCode OpticalNodeManager::ReadPreparedFile(uint64_t read_handle,
@@ -2817,49 +2620,27 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
                                                                  uint64_t size,
                                                                  std::string* out,
                                                                  ReadPreparedFileResult* result) {
-        if (out == nullptr || result == nullptr) {
-            return volumemanager::ErrorCode::INVALID_PARAMETER;
-        }
-        if (GetStatus() != manager_status::kRunning) {
-            last_failure_reason_buf_ = FormatFailureDetail(start_failure_phase::kReadPreparedFile, "not_ready",
-                "status=" + GetStatus());
-            return volumemanager::ErrorCode::MANAGER_NOT_READY;
-        }
-
+        using volumemanager::ErrorCode;
+        if (!out || !result) return ErrorCode::INVALID_PARAMETER;
+        if (GetStatus() != manager_status::kRunning) return ErrorCode::MANAGER_NOT_READY;
         ReadSession session;
-        if (!read_sessions_.Get(read_handle, &session)) {
-            // 会话不存在：已关闭 / read_handle 传错。
-            last_failure_reason_buf_ = FormatFailureDetail(start_failure_phase::kReadPreparedFile, "session_not_found",
-                "read_handle=" + std::to_string(read_handle));
-            return volumemanager::ErrorCode::TASK_NOT_FOUND;
-        }
-        // 单次读取不得超过会话建立时固定的上限。
-        if (size > session.max_read_bytes) {
-            last_failure_reason_buf_ = FormatFailureDetail(start_failure_phase::kReadPreparedFile, "size_exceeds_max",
-                "read_handle=" + std::to_string(read_handle) +
-                " size=" + std::to_string(size) +
-                " max_read_bytes=" + std::to_string(session.max_read_bytes));
-            return volumemanager::ErrorCode::INVALID_PARAMETER;
-        }
+        if (!read_sessions_.Get(read_handle, &session) || !session.artifact)
+            return ErrorCode::TASK_NOT_FOUND;
 
-        // 复用 mmap 区间读取：内部一次性映射目标区间，不产生短读，也不 unlink 产物。
-        const std::size_t before = out->size();
-        bool eof = false;
-        const volumemanager::ErrorCode ret =
-            ReadFileToStringMmap(session.artifact_path, out, offset, size, &eof);
-        if (ret != volumemanager::ErrorCode::SUCCESS) {
-            last_failure_reason_buf_ = FormatFailureDetail(start_failure_phase::kReadPreparedFile, "read_failed",
-                std::string("code=") + volumemanager::GetErrorMessage(ret) +
-                " code_int=" + std::to_string(static_cast<int>(ret)) +
-                " read_handle=" + std::to_string(read_handle) +
-                " artifact_path=" + session.artifact_path);
-            return ret;
-        }
-
-        result->bytes_read = static_cast<uint64_t>(out->size() - before);
-        result->eof = eof;
-        last_failure_reason_buf_.clear();
-        return volumemanager::ErrorCode::SUCCESS;
+        // 会话副本持有产物引用。并发关闭句柄不会删除正在读取的分片。
+        const auto& file = session.artifact->file;
+        const ReadKey key{file.volume_id(), file.inode_id()};
+        std::string bytes;
+        auto status = size > session.max_read_bytes ? ErrorCode::INVALID_PARAMETER :
+                      file.ReadRange(offset, size, bytes);
+        session.artifact.reset();
+        TryRemoveArtifact(key);
+        if (status != ErrorCode::SUCCESS) return status;
+        result->bytes_read = bytes.size();
+        result->eof = offset >= session.file_size || bytes.size() == session.file_size - offset;
+        if (out->empty()) out->swap(bytes);
+        else out->append(bytes);
+        return ErrorCode::SUCCESS;
     }
 
     volumemanager::ErrorCode OpticalNodeManager::ReleaseReadSession(uint64_t read_handle) {
@@ -2927,69 +2708,155 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
     }
 
     void OpticalNodeManager::CleanupPreparedArtifact(uint64_t task_id) {
-        auto task_opt = task_map_->Get(task_id);
-        if (!task_opt.has_value()) {
-            return;
+        ReadKey key;
+        {
+            std::lock_guard<std::mutex> lock(prepared_mutex_);
+            const auto task = task_map_->Get(task_id);
+            if (!task || !ParseUint64Decimal(task->volume_id, key.first)) return;
+            key.second = task->inode_id_num;
+            const auto it = shared_reads_.find(key);
+            if (it == shared_reads_.end() || !it->second.tasks.erase(task_id)) return;
+            MarkTaskState(task_id, WR_task::WRTaskState::FINISH);
         }
-        const std::string artifact_path = task_opt->file_path;
-        if (!artifact_path.empty() && artifact_path != "none") {
-            if (::unlink(artifact_path.c_str()) != 0 && errno != ENOENT) {
-                last_sidecar_failure_reason_buf_ = FormatFailureDetail(start_failure_phase::kReleasePreparedRead,
-                    "artifact_unlink_failed",
-                    std::string("code=") + volumemanager::GetErrorMessage(volumemanager::ErrorCode::IO_ERROR) +
-                    " code_int=" + std::to_string(static_cast<int>(volumemanager::ErrorCode::IO_ERROR)) +
-                    " task_id=" + std::to_string(task_id) +
-                    " file_path=" + artifact_path +
-                    " errno=" + std::to_string(errno));
+        TryRemoveArtifact(key);
+    }
+
+    void OpticalNodeManager::TryRemoveArtifact(const ReadKey& key) {
+        std::shared_ptr<ReadArtifact> artifact;
+        {
+            std::lock_guard<std::mutex> lock(prepared_mutex_);
+            const auto it = shared_reads_.find(key);
+            if (it == shared_reads_.end()) return;
+            auto& shared = it->second;
+            // 唯一引用来自共享表，且没有可再创建会话的业务任务。
+            if (!shared.tasks.empty() || shared.removing || shared.artifact.use_count() != 1) return;
+            shared.removing = true;
+            artifact = shared.artifact;
+        }
+        const auto result = artifact->file.Remove();
+        std::lock_guard<std::mutex> lock(prepared_mutex_);
+        auto it = shared_reads_.find(key);
+        if (it == shared_reads_.end() || it->second.artifact != artifact) return;
+        if (result == volumemanager::ErrorCode::SUCCESS) {
+            shared_reads_.erase(it);
+        } else {
+            it->second.removing = false;
+            it->second.retry_remove = true;
+        }
+    }
+
+    void OpticalNodeManager::RetryArtifactCleanup() {
+        std::vector<ReadKey> pending;
+        {
+            std::lock_guard<std::mutex> lock(prepared_mutex_);
+            for (const auto& entry : shared_reads_)
+                if (entry.second.retry_remove) pending.push_back(entry.first);
+        }
+        for (const auto& key : pending) TryRemoveArtifact(key);
+    }
+
+    volumemanager::ErrorCode OpticalNodeManager::RestoreReadyRead(const WR_task::WRTask& task) {
+        using volumemanager::ErrorCode;
+        uint64_t volume = 0;
+        if (!ParseUint64Decimal(task.volume_id, volume) || !volume ||
+            !task.inode_id_num || task.inode_id_num == WR_task::WRTask::INVALID_INODE_ID)
+            return ErrorCode::INVALID_PARAMETER;
+        const ReadKey key{volume, task.inode_id_num};
+        const auto base = read_dir_ + volumemanager::FileIdName(key.first, key.second);
+        if (task.file_path != base && task.file_path != base + ".raw") return ErrorCode::INVALID_PATH;
+
+        auto it = shared_reads_.find(key);
+        if (it == shared_reads_.end()) {
+            auto artifact = std::make_shared<ReadArtifact>();
+            artifact->path = task.file_path;
+            const auto result = artifact->file.Open(artifact->path);
+            if (result != ErrorCode::SUCCESS) return result;
+            if (artifact->file.volume_id() != volume || artifact->file.inode_id() != key.second ||
+                artifact->file.total_file_size() != task.expected_file_size)
+                return ErrorCode::INVALID_VOLUME_FORMAT;
+            // 共享执行的发起者可能早已释放自己的业务引用，清单号无需等于当前任务号。
+            it = shared_reads_.try_emplace(key, task).first;
+            it->second.artifact = std::move(artifact);
+        }
+        if (!it->second.Matches(task) || it->second.artifact->path != task.file_path)
+            return ErrorCode::INVALID_PARAMETER;
+        it->second.tasks.insert(task.task_id);
+        return ErrorCode::SUCCESS;
+    }
+
+    // 尚未发布或上次删除中断的产物可能没有完整清单。先核对全部条目，再按目录句柄清理。
+    static bool RemoveOrphanRead(int parent, const std::string& name, const std::string& path) {
+        using volumemanager::ErrorCode;
+        constexpr std::string_view prefix = ".vm-restore-";
+        const bool staged = name.compare(0, prefix.size(), prefix) == 0;
+        const bool raw = !staged && name.size() > 4 && name.compare(name.size() - 4, 4, ".raw") == 0;
+        const auto id = staged ? name.substr(prefix.size()) : raw ? name.substr(0, name.size() - 4) : name;
+        const auto split = id.find("_i");
+        uint64_t volume = 0, inode = 0;
+        if (split == std::string::npos || split < 2 ||
+            !ParseUint64Decimal(id.substr(1, split - 1), volume) || !volume ||
+            !ParseUint64Decimal(id.substr(split + 2), inode) || !inode ||
+            id != volumemanager::FileIdName(volume, inode)) return true;
+        if (!staged) {
+            volumemanager::PreparedFile file;
+            const auto result = file.Open(path);
+            if (result == ErrorCode::SUCCESS) return file.Remove() == ErrorCode::SUCCESS;
+            if (result != ErrorCode::INVALID_VOLUME_FORMAT && result != ErrorCode::FILE_NOT_FOUND &&
+                result != ErrorCode::INVALID_PATH) return false;
+        }
+        struct stat st{};
+        if (::fstatat(parent, name.c_str(), &st, AT_SYMLINK_NOFOLLOW)) return errno == ENOENT;
+        if ((staged || raw) && S_ISREG(st.st_mode)) return ::unlinkat(parent, name.c_str(), 0) == 0;
+        if (raw || !S_ISDIR(st.st_mode)) return true;
+        const int fd = ::openat(parent, name.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+        if (fd < 0) return false;
+        auto close = [](DIR* d) { ::closedir(d); };
+        std::unique_ptr<DIR, decltype(close)> dir(::fdopendir(fd), close);
+        if (!dir) {
+            ::close(fd);
+            return false;
+        }
+        std::vector<std::string> files;
+        for (;;) {
+            errno = 0;
+            const auto* entry = ::readdir(dir.get());
+            if (!entry) {
+                if (errno) return false;
+                break;
             }
+            const std::string child = entry->d_name;
+            if (child == "." || child == "..") continue;
+            uint64_t index = 0;
+            if (child != "manifest" &&
+                (child.size() < 11 || !ParseUint64Decimal(child.substr(6, child.size() - 10), index) ||
+                 index > UINT32_MAX || child != "slice_" + std::to_string(index) + ".raw")) return true;
+            if (::fstatat(fd, child.c_str(), &st, AT_SYMLINK_NOFOLLOW)) return false;
+            if (!S_ISREG(st.st_mode)) return true;
+            files.push_back(child);
         }
-        // 引用已归零且产物已清理 → 置 FINISH 终态，交由清理线程移除任务记录。
-        MarkTaskState(task_id, WR_task::WRTaskState::FINISH);
+        for (const auto& file : files)
+            if (::unlinkat(fd, file.c_str(), 0)) return false;
+        return ::unlinkat(parent, name.c_str(), AT_REMOVEDIR) == 0;
     }
 
     void OpticalNodeManager::CleanupOrphanReadArtifacts() {
-        if (read_dir_.empty()) {
-            return;
-        }
-        // 重建阶段单线程执行：先收集仍被 READ 任务认领的产物路径。
         std::unordered_set<std::string> referenced;
-        for (const WR_task::WRTask& task : task_map_->SnapshotAll()) {
-            if (task.type == WR_task::WRTaskType::READ &&
-                !task.file_path.empty() && task.file_path != "none") {
-                referenced.insert(task.file_path);
-            }
-        }
-
+        for (const auto& item : shared_reads_) referenced.insert(item.second.artifact->path);
         DIR* dir = ::opendir(read_dir_.c_str());
-        if (dir == nullptr) {
+        if (!dir) {
             last_sidecar_failure_reason_buf_ = FormatFailureDetail(
                 start_failure_phase::kCleanupOrphanReadArtifacts, "opendir_failed",
                 "read_dir=" + read_dir_ + " errno=" + std::to_string(errno));
             return;
         }
-        for (;;) {
-            errno = 0;
-            struct dirent* entry = ::readdir(dir);
-            if (entry == nullptr) {
-                break;
-            }
+        while (const auto* entry = ::readdir(dir)) {
             const std::string name = entry->d_name;
-            if (name == "." || name == "..") {
-                continue;
-            }
+            if (name.front() != 'v' && name.front() != '.') continue;
             const std::string path = read_dir_ + name;
-            // 只处理普通文件；目录或非常规文件跳过。
-            if (!IsRegularFile(path)) {
-                continue;
-            }
-            if (referenced.find(path) != referenced.end()) {
-                continue;  // 仍被任务认领，保留。
-            }
-            if (::unlink(path.c_str()) != 0 && errno != ENOENT) {
+            if (referenced.count(path)) continue;
+            if (!RemoveOrphanRead(::dirfd(dir), name, path))
                 last_sidecar_failure_reason_buf_ = FormatFailureDetail(
-                    start_failure_phase::kCleanupOrphanReadArtifacts, "orphan_unlink_failed",
-                    "path=" + path + " errno=" + std::to_string(errno));
-            }
+                    start_failure_phase::kCleanupOrphanReadArtifacts, "orphan_cleanup_failed", "path=" + path);
         }
         ::closedir(dir);
     }
@@ -3151,30 +3018,6 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
         return current->attempt_count >= attempt_count_max_;
     }
 
-    volumemanager::ErrorCode OpticalNodeManager::ReadCachedFile(
-        uint64_t volume_id, uint64_t inode_id, std::string& output_path) {
-        using volumemanager::ErrorCode;
-        // 启动恢复和移入时已通知磁盘驻留。目录锁只保护 LRU 更新，解码由卷使用引用保护。
-        space_manager_->ReadLock();
-        const bool resident = volume_manager_->IsReadImageOnDisk(volume_id);
-        if (resident) space_manager_->Touch(volume_id);
-        space_manager_->ReadUnlock();
-        auto ret = resident ? volume_manager_->ReadFile(volume_id, inode_id, output_path)
-                            : ErrorCode::FILE_NOT_FOUND;
-        if (ret == ErrorCode::VOLUME_NOT_FOUND) {
-            // 查询与首次取得使用引用之间允许逐出，只有入口卷确实被移走才重新调卷。
-            space_manager_->ReadLock();
-            if (!volume_manager_->IsReadImageOnDisk(volume_id)) ret = ErrorCode::FILE_NOT_FOUND;
-            space_manager_->ReadUnlock();
-        }
-        {
-            std::lock_guard<std::mutex> lock(archive_backpressure_mutex_);
-            ++read_image_epoch_;
-        }
-        archive_backpressure_cv_.notify_all();
-        return ret;
-    }
-
     volumemanager::ErrorCode OpticalNodeManager::RetryBusyImages(
         const std::function<volumemanager::ErrorCode()>& operation) {
         using volumemanager::ErrorCode;
@@ -3183,8 +3026,8 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
             const auto ret = operation();
             if (ret != ErrorCode::VOLUME_BUSY) return ret;
             // 目录和交接锁均已释放，等待当前读操作结束或停机。先取代数避免丢失唤醒。
-            std::unique_lock<std::mutex> lock(archive_backpressure_mutex_);
-            archive_backpressure_cv_.wait(lock, [&] {
+            std::unique_lock<std::mutex> lock(read_space_mutex_);
+            read_space_cv_.wait(lock, [&] {
                 return stop_requested_.load() || read_image_epoch_.load() != epoch;
             });
             if (stop_requested_.load()) return ErrorCode::MANAGER_NOT_READY;
@@ -3236,199 +3079,34 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
 
 // #region 7. 线程主体（进程循环）
 
-    void OpticalNodeManager::CDReadTaskProcessor(){
-        do{
-            auto opt_task = cd_read_task_queue_->Pop();
-            if (!opt_task.has_value()) {
-                break;
-            }
-            WR_task::WRTaskShort task = *opt_task;
-
-            if (!MarkTaskState(task.task_id, WR_task::WRTaskState::LOADING)) {
-                continue;
-            }
-
-            auto full_task = task_map_->Get(task.task_id);
-            if (!full_task.has_value()) {
-                continue;
-            }
-
-            if (!SubmitCDReadTaskToCDManager(*full_task)) {
-                // 失败根因：cd_manager 已停 / cd_manager 内部拒绝。
-                if (cd_manager_ == nullptr) {
-                    MarkTaskFailed(task.task_id,
-                                   volumemanager::ErrorCode::READ_FAILED,
-                                   FormatFailureDetail(start_failure_phase::kCDReadTaskProcessor,
-                                              "SubmitCDReadTaskToCDManager_failed",
-                                              "cd_manager_null"));
-                } else if (ShouldGiveUpRetry(task.task_id)) {
-                    MarkTaskFailed(task.task_id,
-                                   volumemanager::ErrorCode::READ_FAILED,
-                                   FormatFailureDetail(start_failure_phase::kCDReadTaskProcessor,
-                                              "attempt_exceeded",
-                                              "limit=" + std::to_string(attempt_count_max_) +
-                                              " reason=SubmitReadTask_rejected_by_cd_manager"));
+    void OpticalNodeManager::CDReadTaskProcessor() {
+        for (;;) {
+            std::list<CDReadTask> item;
+            {
+                std::unique_lock<std::mutex> lock(cd_read_mutex_);
+                cd_read_cv_.wait(lock, [this] {
+                    return cd_reads_closed_ || !cd_read_completed_.empty() ||
+                           (!stop_requested_ && !cd_read_task_queue_.empty());
+                });
+                if (!cd_read_completed_.empty()) {
+                    item.splice(item.end(), cd_read_completed_, cd_read_completed_.begin());
+                } else if (cd_reads_closed_) {
+                    return;
                 } else {
-                    // 未超限：保留 WAITING 重试，写失败痕迹但不切终态。
-                    // 先提交其它字段，状态单独走 MarkTaskState（终态保护生效）。
-                    auto current = task_map_->Get(task.task_id);
-                    if (current.has_value()) {
-                        current->IncrementAttemptCount();
-                        current->last_error_code = volumemanager::ErrorCode::READ_FAILED;
-                        current->last_error_detail = "SubmitReadTask_rejected_by_cd_manager";
-                        task_map_->Update(std::move(*current));
-                        MarkTaskState(task.task_id, WR_task::WRTaskState::WAITING);
-                    }
-                    cd_read_task_queue_->Push(
-                        WR_task::WRTaskShort(task.task_id, WR_task::WRTaskType::CD_READ));
-                }
-            }
-        } while(true);
-    }
-
-    void OpticalNodeManager::ZipTaskProcessor() {
-        do {
-            auto opt_task = zip_task_queue_->Pop();
-            if (!opt_task.has_value()) {
-                break;
-            }
-            WR_task::WRTaskShort task = *opt_task;
-
-            auto full_task = task_map_->Get(task.task_id);
-            if (!full_task.has_value()) {
-                continue;
-            }
-
-            if (full_task->type == WR_task::WRTaskType::ARCHIVE_FLUSH) {
-                // 兼容旧快照里尚未消费的任务，新批尾由归档线程按顺序处理。
-                ProcessArchiveFlush(task.task_id);
-                continue;
-            }
-            if (full_task->type == WR_task::WRTaskType::READ) {
-                // 终态保护：避免在失败任务上继续推进状态机。
-                if (full_task->isTaskTerminal()) {
-                    continue;
-                }
-                if (full_task->inode_id_num == WR_task::WRTask::INVALID_INODE_ID) {
-                    MarkTaskFailed(full_task->task_id,
-                                   volumemanager::ErrorCode::READ_FAILED,
-                                   FormatFailureDetail(start_failure_phase::kZipTaskProcessor,
-                                              "inode_id_invalid",
-                                              "inode_id=" + full_task->inode_id));
-                    continue;
-                }
-                const uint64_t inode_id_num = full_task->inode_id_num;
-                uint64_t volume_id = 0;
-                if (!ParseUint64Decimal(full_task->volume_id, volume_id) || !volume_id) {
-                    MarkTaskFailed(task.task_id, volumemanager::ErrorCode::INVALID_VOLUME_ID);
-                    continue;
-                }
-
-                // 搭便车预查询：volume_read_index_ 中已挂起的同卷读任务，
-                // 当前任务登记后置 WAITING，等待批量唤醒。
-                if (volume_read_index_.ContainsVolume(full_task->volume_id)) {
-                    volume_read_index_.AddTask(full_task->volume_id, full_task->task_id);
-                    full_task->IncrementAttemptCount();
-                    task_map_->Update(std::move(*full_task));
-                    MarkTaskState(task.task_id, WR_task::WRTaskState::WAITING);
-                    continue;
-                }
-
-                std::string output_path;
-                const auto ret = ReadCachedFile(volume_id, inode_id_num, output_path);
-                if (ret == volumemanager::ErrorCode::SUCCESS) {
-                    full_task->file_path = std::move(output_path);
-                    task_map_->Update(std::move(*full_task));
-                    MarkTaskState(task.task_id, WR_task::WRTaskState::READY);
-                    NotifyPreparedFileReady(task.task_id);
-                    continue;
-                }
-                if (ret == volumemanager::ErrorCode::FILE_NOT_FOUND && !ShouldGiveUpRetry(task.task_id)) {
-                    volume_read_index_.AddTask(full_task->volume_id, task.task_id);
-                    EnqueueCDReadTask(full_task->disk_id, full_task->volume_id);
-                    full_task->IncrementAttemptCount();
-                    task_map_->Update(std::move(*full_task));
-                    MarkTaskState(task.task_id, WR_task::WRTaskState::WAITING);
-                    continue;
-                }
-
-                MarkTaskFailed(full_task->task_id,
-                               volumemanager::ErrorCode::READ_FAILED,
-                               FormatFailureDetail(start_failure_phase::kZipTaskProcessor,
-                                          "read_failed",
-                                          "ret=" + std::to_string(static_cast<int>(ret)) +
-                                          " ret_code=" + volumemanager::GetErrorMessage(ret) +
-                                          " inode_id_num=" + std::to_string(inode_id_num)));
-                continue;
-            } else if (full_task->type == WR_task::WRTaskType::READ_BATCH_BY_VOLUME) {
-                // 按镜像批量读：镜像就绪后集中处理该卷下所有挂起读任务。
-                if (full_task->isTaskTerminal()) {
-                    continue;
-                }
-                uint64_t volume_id = 0;
-                if (!ParseUint64Decimal(full_task->volume_id, volume_id) || !volume_id) {
-                    MarkTaskFailed(full_task->task_id,
-                                   volumemanager::ErrorCode::READ_FAILED,
-                                   FormatFailureDetail(start_failure_phase::kZipTaskProcessor,
-                                              "batch_volume_id_invalid"));
-                    continue;
-                }
-
-                // 逐个处理挂起子任务：完成即从 read_index 移除。
-                const std::vector<uint64_t> sub_task_ids =
-                    volume_read_index_.GetTasks(full_task->volume_id);
-                for (uint64_t sub_tid : sub_task_ids) {
-                    auto sub = task_map_->Get(sub_tid);
-                    if (!sub || sub->isTaskTerminal()) {
-                        volume_read_index_.RemoveTask(full_task->volume_id, sub_tid);
+                    item.splice(item.end(), cd_read_task_queue_, cd_read_task_queue_.begin());
+                    // 上一批等待者全部退出后，新需求仍可复用在途调卷。
+                    const auto volume = item.front().volume_id;
+                    if (std::any_of(cd_read_active_.begin(), cd_read_active_.end(),
+                                    [volume](const auto& task) { return task.volume_id == volume; }))
                         continue;
-                    }
-                    if (sub->inode_id_num == WR_task::WRTask::INVALID_INODE_ID) {
-                        volume_read_index_.RemoveTask(full_task->volume_id, sub_tid);
-                        MarkTaskFailed(sub_tid,
-                                       volumemanager::ErrorCode::READ_FAILED,
-                                       FormatFailureDetail(start_failure_phase::kZipTaskProcessor,
-                                                  "batch_sub_inode_id_invalid",
-                                                  std::string("inode_id=") + sub->inode_id));
-                        continue;
-                    }
-                    std::string output_path;
-                    const auto sub_ret = ReadCachedFile(volume_id, sub->inode_id_num, output_path);
-                    if (sub_ret == volumemanager::ErrorCode::FILE_NOT_FOUND && !ShouldGiveUpRetry(sub_tid)) {
-                        // 同卷尚未处理的任务仍在等待表，只提交一次加载请求。
-                        EnqueueCDReadTask(sub->disk_id, full_task->volume_id);
-                        sub->IncrementAttemptCount();
-                        task_map_->Update(std::move(*sub));
-                        break;
-                    }
-                    volume_read_index_.RemoveTask(full_task->volume_id, sub_tid);
-                    if (sub_ret == volumemanager::ErrorCode::SUCCESS) {
-                        sub->file_path = std::move(output_path);
-                        task_map_->Update(std::move(*sub));
-                        MarkTaskState(sub_tid, WR_task::WRTaskState::READY);
-                        NotifyPreparedFileReady(sub_tid);
-                    } else {
-                        MarkTaskFailed(sub_tid,
-                                       volumemanager::ErrorCode::READ_FAILED,
-                                       FormatFailureDetail(start_failure_phase::kZipTaskProcessor,
-                                                  "batch_sub_read_failed",
-                                                  "ret=" + std::to_string(static_cast<int>(sub_ret)) +
-                                                  " ret_code=" +
-                                                  volumemanager::GetErrorMessage(sub_ret) +
-                                                  " inode_id_num=" +
-                                                  std::to_string(sub->inode_id_num)));
-                    }
                 }
-
-                // batch 任务自身一次性 FINISH。
-                MarkTaskState(full_task->task_id, WR_task::WRTaskState::FINISH);
-                continue;
-            } else if (full_task->type == WR_task::WRTaskType::WRITE && !full_task->isTaskTerminal()) {
-                // 旧快照中残留的 WRITE 不再进入卷管理器。
-                MarkTaskFailed(full_task->task_id, volumemanager::ErrorCode::WRITE_FAILED,
-                               "legacy WRITE unsupported");
             }
-        } while (!stop_requested_.load(std::memory_order_relaxed));
+            if (item.front().task_id) {
+                FinishCDRead(item.front());
+            } else if (!stop_requested_ && !volume_manager_->IsReadImageOnDisk(item.front().volume_id)) {
+                SubmitCDRead(item);
+            }
+        }
     }
 
     void OpticalNodeManager::CDBurnTaskProcessor() {
@@ -3551,6 +3229,7 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
             }
             elapsed = std::chrono::milliseconds(0);
 
+            RetryArtifactCleanup();
             // 本轮只取一次当前时间，供所有任务的有效期判定复用（避免逐个取时间）。
             const uint64_t now_ms = WR_task::NowMs();
 
@@ -3573,6 +3252,7 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
                     if (current.has_value() && current->isTaskFinish()) {
                         AppendTaskDoneLog(*current);
                         task_map_->Erase(task_id);
+                        read_sessions_.Forget(task_id);
                     }
                     continue;
                 }
@@ -3581,6 +3261,7 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
                 if (task.isTaskFinish()) {
                     AppendTaskDoneLog(task);
                     task_map_->Erase(task_id);
+                    if (task.type == WR_task::WRTaskType::READ) read_sessions_.Forget(task_id);
                 }
             }
         }
@@ -3589,143 +3270,224 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
 
 // #region 8. cd_read 线程辅助与回调
 
-    // 构造 CD_READ 任务并登记入 task_map_ / cd_read_task_queue_。
-    // 仅 ZipTaskProcessor 调用（单线程），无需额外加锁。
-    void OpticalNodeManager::EnqueueCDReadTask(const std::string& disk_id,
-                                               const std::string& volume_id) {
-        const uint64_t cd_task_id = GenerateTaskId();
-        WR_task::WRTask cd_task(cd_task_id, WR_task::WRTaskType::CD_READ);
-        cd_task.SetCDReadTask(disk_id, volume_id);
-        task_map_->Insert(std::move(cd_task));
-        cd_read_task_queue_->Push(WR_task::WRTaskShort(cd_task_id, WR_task::WRTaskType::CD_READ));
+    void OpticalNodeManager::NotifyReadSpace() {
+        {
+            std::lock_guard<std::mutex> lock(read_space_mutex_);
+            ++read_image_epoch_;
+        }
+        read_space_cv_.notify_all();
+        {
+            std::lock_guard<std::mutex> lock(cd_read_mutex_);
+            if (cd_read_waiting_for_space_.empty() || stop_requested_) return;
+            cd_read_task_queue_.splice(cd_read_task_queue_.end(), cd_read_waiting_for_space_);
+        }
+        cd_read_cv_.notify_one();
     }
 
-    bool OpticalNodeManager::SubmitCDReadTaskToCDManager(const WR_task::WRTask& task) {
-        if (cd_manager_ == nullptr) {
-            return false;
+    volumemanager::ErrorCode OpticalNodeManager::OnVolumesRequired(
+        const std::vector<uint64_t>& volumes) try {
+        using volumemanager::ErrorCode;
+        std::list<CDReadTask> batch;
+        for (const auto id : volumes) {
+            if (!id) return ErrorCode::INVALID_VOLUME_ID;
+            batch.emplace_back(id);
+        }
+        {
+            std::lock_guard<std::mutex> lock(cd_read_mutex_);
+            if (stop_requested_ || cd_reads_closed_) return ErrorCode::MANAGER_NOT_READY;
+            cd_read_task_queue_.splice(cd_read_task_queue_.end(), batch);
+        }
+        cd_read_cv_.notify_one();
+        return ErrorCode::SUCCESS;
+    } catch (const std::bad_alloc&) {
+        return volumemanager::ErrorCode::OUT_OF_MEMORY;
+    }
+
+    void OpticalNodeManager::SubmitCDRead(std::list<CDReadTask>& item) {
+        using volumemanager::ErrorCode;
+        auto& task = item.front();
+        {
+            std::lock_guard<std::mutex> lock(disc_image_index_mutex_);
+            const auto it = disc_image_index_.find(task.volume_id);
+            if (it != disc_image_index_.end()) task.location = it->second;
+        }
+        const auto& loc = task.location;
+        task.task_id = GenerateTaskId();
+        WR_task::WRTask record(task.task_id, WR_task::WRTaskType::CD_READ);
+        record.SetCDReadTask(loc.disk_id, std::to_string(task.volume_id));
+        record.attempt_count = task.attempt_count;
+        task_map_->Insert(std::move(record));
+        MarkTaskState(task.task_id, WR_task::WRTaskState::LOADING);
+
+        if (loc.disk_id.empty() || !loc.image_size_bytes ||
+            loc.offset_in_disc > UINT64_MAX - loc.image_size_bytes ||
+            loc.sha256_hex.size() != DISC_SHA256_HEX_LENGTH) {
+            task.error = loc.disk_id.empty() ? ErrorCode::VOLUME_NOT_FOUND : ErrorCode::INVALID_VOLUME_FORMAT;
+            FinishCDRead(task);
+            return;
         }
 
-        cd_manager_sim::ReadRequest request{
-            task.task_id,
-            task.disk_id,
-            task.volume_id,
-            task.inode_id,
-            volume_options_.volume_size
-        };
+        const cd_manager_sim::ReadRequest request{
+            task.task_id, loc.disk_id, loc.offset_in_disc, loc.image_size_bytes};
+        // 回调可能早于 SubmitReadTask 返回，提交时不持有队列锁。
+        {
+            std::lock_guard<std::mutex> lock(cd_read_mutex_);
+            if (stop_requested_) return;
+            cd_read_by_id_.emplace(task.task_id, item.begin());
+            cd_read_active_.splice(cd_read_active_.end(), item);
+        }
+        bool accepted = false;
+        try {
+            accepted = cd_manager_->SubmitReadTask(request);
+        } catch (...) {
+            task.error = ErrorCode::READ_FAILED;
+        }
+        if (accepted) return;
 
-        return cd_manager_->SubmitReadTask(request);
+        // 未受理的尝试不会收到任何回调，直接在调卷线程撤销。
+        {
+            std::lock_guard<std::mutex> lock(cd_read_mutex_);
+            const auto it = cd_read_by_id_.find(request.task_id);
+            item.splice(item.end(), cd_read_active_, it->second);
+            cd_read_by_id_.erase(it);
+        }
+        task.error = ErrorCode::READ_FAILED;
+        FinishCDRead(task);
+    }
+
+    // 同一调卷的就绪、数据回调串行执行。CDManager 在它们退出后才投递完成事件。
+    OpticalNodeManager::CDReadTask* OpticalNodeManager::FindCDRead(uint64_t id) {
+        std::lock_guard<std::mutex> lock(cd_read_mutex_);
+        const auto it = cd_read_by_id_.find(id);
+        return it == cd_read_by_id_.end() ? nullptr : &*it->second;
+    }
+
+    bool OpticalNodeManager::OnCDReadReady(uint64_t id, ReadDrive drive) {
+        using volumemanager::ErrorCode;
+        auto* task = FindCDRead(id);
+        if (!task || task->handle.fd() >= 0) return false;
+        while (!stop_requested_) {
+            const auto epoch = read_image_epoch_.load();
+            const auto result = space_manager_->BeginReadImage(
+                id, task->volume_id, task->location.image_size_bytes, task->handle);
+            if (result == ErrorCode::SUCCESS) {
+                task->digest.emplace();
+                if (!task->digest->IsValid()) {
+                    task->error = ErrorCode::IO_ERROR;
+                    return false;
+                }
+                if (metrics_disc_) task->metric = metrics_disc_->Start(zb::metrics::OperationKind::kRead);
+                return !stop_requested_;
+            }
+
+            // 仿真读取池可等待在途刻录、调卷或已有读者。调卷本身不触发封盘。
+            bool wait = result == ErrorCode::VOLUME_BUSY;
+            if (result == ErrorCode::VOLUME_FULL_NO_READABLE) {
+                space_manager::ImageDirStats stats;
+                space_manager_->GetStats(stats);
+                const bool burning = task_map_->HasActiveDiscBurn();
+                if (burning && drive == ReadDrive::Mounted) {
+                    // 让出共享光驱。待本次终态回调返回后再按空间变化重新排队。
+                    task->error = result;
+                    task->retry_after_epoch = epoch;
+                    return false;
+                }
+                wait = stats.read_reserved_bytes != 0 || burning;
+            }
+            if (!wait) {
+                if (result == ErrorCode::VOLUME_FULL_NO_READABLE && read_image_epoch_.load() != epoch)
+                    continue;
+                task->error = result;
+                return false;
+            }
+            // 等待前所有目录锁、调卷队列锁和任务表锁均已释放。完成线程可独立提交或回滚。
+            std::unique_lock<std::mutex> lock(read_space_mutex_);
+            read_space_cv_.wait(lock, [&] {
+                return stop_requested_ || read_image_epoch_.load() != epoch;
+            });
+        }
+        return false;
+    }
+
+    bool OpticalNodeManager::OnCDReadData(uint64_t id, const uint8_t* data, size_t size) {
+        using volumemanager::ErrorCode;
+        auto* task = FindCDRead(id);
+        if (!task || stop_requested_ || !task->digest || task->error != ErrorCode::SUCCESS) return false;
+        if (!data || !size || size > task->location.image_size_bytes - task->written) {
+            task->error = ErrorCode::INVALID_VOLUME_FORMAT;
+            return false;
+        }
+        if (!WriteAll(task->handle.fd(), reinterpret_cast<const char*>(data), size)) {
+            task->error = ErrorCode::IO_ERROR;
+            return false;
+        }
+        task->digest->Update(data, size);
+        if (!task->digest->IsValid()) {
+            task->error = ErrorCode::IO_ERROR;
+            return false;
+        }
+        task->written += size;
+        return true;
     }
 
     void OpticalNodeManager::OnCDReadComplete(const cd_manager_sim::ReadCompleteEvent& event) {
-        // event.task_id 对应 CD_READ 任务（光盘库读请求）。
-        // cd_manager_sim 当前未提供 success 字段，默认视为成功（TODO-08 留口）。
-        auto cd_task = task_map_->Get(event.task_id);
-        if (!cd_task.has_value()) {
-            // 任务已被 Erase（异常清理）：只记录排查信号。
-            last_failure_reason_buf_ = FormatFailureDetail(start_failure_phase::kOnCDReadComplete, "unknown_task_id",
-                "task_id=" + std::to_string(event.task_id));
-            return;
+        {
+            std::lock_guard<std::mutex> lock(cd_read_mutex_);
+            auto it = cd_read_by_id_.find(event.task_id);
+            if (it == cd_read_by_id_.end()) return;
+            it->second->result = event;
+            cd_read_completed_.splice(cd_read_completed_.end(), cd_read_active_, it->second);
+            cd_read_by_id_.erase(it);
         }
-        if (cd_task->type != WR_task::WRTaskType::CD_READ) {
-            last_failure_reason_buf_ = FormatFailureDetail(start_failure_phase::kOnCDReadComplete, "invalid_type",
-                "task_id=" + std::to_string(event.task_id) + " type=" + WR_task::WRTaskTypeToString(cd_task->type));
-            return;
-        }
+        cd_read_cv_.notify_one();
+    }
 
-        // 从 vdisc 中按元数据记录的偏移与大小提取该卷镜像，落到 disc_sim_dir_ 下作为
-        // MoveFrom 的跳板，再 rename 进 image_dir_ 并登记（vdisc 持久保留，只读不搬移）。
-        // 失败走 sidecar，不阻塞 CD_READ 收尾。
-        if (space_manager_ != nullptr) {
-            // 1. 按 volume_id 在 node_discs_meta 的内存索引中定位所在光盘与区间。
-            uint64_t read_volume_id = 0;
-            DiscImageLocation location;
-            bool located = false;
-            if (ParseUint64Decimal(event.volume_id, read_volume_id)) {
-                std::lock_guard<std::mutex> lock(disc_image_index_mutex_);
-                const auto it = disc_image_index_.find(read_volume_id);
-                if (it != disc_image_index_.end()) {
-                    location = it->second;
-                    located = true;
-                }
-            }
-            if (!located) {
-                last_sidecar_failure_reason_buf_ = FormatFailureDetail(start_failure_phase::kOnCDReadComplete, "image_location_not_found",
-                    "volume_id=" + event.volume_id +
-                    " task_id=" + std::to_string(event.task_id));
+    void OpticalNodeManager::FinishCDRead(CDReadTask& task) {
+        using volumemanager::ErrorCode;
+        using cd_manager_sim::ReadStatus;
+        task.metric.SetBytes(task.written);
+        const bool reserved = task.handle.fd() >= 0;
+        auto error = task.error;
+        if (stop_requested_ || task.result.status == ReadStatus::Cancelled) {
+            error = ErrorCode::TASK_CANCELLED;
+        } else if (error == ErrorCode::SUCCESS) {
+            if (task.result.status != ReadStatus::Success) {
+                error = ErrorCode::READ_FAILED;
+            } else if (!reserved || !task.digest || task.written != task.location.image_size_bytes ||
+                       task.result.bytes_delivered != task.written ||
+                       task.digest->FinalHex() != task.location.sha256_hex) {
+                error = ErrorCode::INVALID_VOLUME_FORMAT;
+            } else if (::fsync(task.handle.fd()) != 0) {
+                error = ErrorCode::IO_ERROR;
             } else {
-                const std::string disc_path = disc_sim_dir_ + "disc_" + location.disk_id + ".vdisc";
-                const std::string extracted_path =
-                    disc_sim_dir_ + "volume_" + std::to_string(read_volume_id) + ".vimg";
-
-                // 2. 从 vdisc 复制出该镜像区间（vdisc 本身不再被搬移/删除）。
-                auto disc_op = metrics_disc_
-                    ? metrics_disc_->Start(zb::metrics::OperationKind::kRead)
-                    : zb::metrics::NodeMetricsCollector::ScopedOperation{};
-                if (!ExtractRangeFromDisc(disc_path, extracted_path, location.offset_in_disc,
-                                          location.image_size_bytes)) {
-                    (void)::unlink(extracted_path.c_str());
-                    last_sidecar_failure_reason_buf_ = FormatFailureDetail(start_failure_phase::kOnCDReadComplete, "ExtractRangeFromDisc_failed",
-                        "disc_path=" + disc_path +
-                        " offset=" + std::to_string(location.offset_in_disc) +
-                        " size=" + std::to_string(location.image_size_bytes) +
-                        " volume_id=" + std::to_string(read_volume_id) +
-                        " task_id=" + std::to_string(event.task_id));
-                } else {
-                    // 光盘读记账（I/O）：一次 DISC miss 的镜像回读，字节为从光盘读出的镜像大小，
-                    // 计入 optical-disc 访问路径，与缓存命中的区间读分开统计。
-                    disc_op.SetBytes(location.image_size_bytes);
-                    // 3. 校验提取内容与元数据记录的 SHA-256 一致（镜像级完整性校验）。
-                    std::string extracted_sha256;
-                    if (!Sha256FileHex(extracted_path, &extracted_sha256) ||
-                        extracted_sha256 != location.sha256_hex) {
-                        (void)::unlink(extracted_path.c_str());
-                        last_sidecar_failure_reason_buf_ = FormatFailureDetail(start_failure_phase::kOnCDReadComplete, "sha256_mismatch",
-                            "volume_id=" + std::to_string(read_volume_id) +
-                            " expected=" + location.sha256_hex +
-                            " actual=" + extracted_sha256 +
-                            " disc_path=" + disc_path +
-                            " task_id=" + std::to_string(event.task_id));
-                    } else {
-                        // 4. 跳板 rename 进 image_dir_ 并登记（复用容量 / LRU / 回滚逻辑）。
-                        const auto move_ret = RetryBusyImages([&] {
-                            return space_manager_->MoveFrom(extracted_path, space_manager::ImageCategory::READ);
-                        });
-                        if (move_ret != volumemanager::ErrorCode::SUCCESS) {
-                            (void)::unlink(extracted_path.c_str());
-                            last_sidecar_failure_reason_buf_ = FormatFailureDetail(start_failure_phase::kOnCDReadComplete, "MoveFrom_failed",
-                                std::string("code=") +
-                                volumemanager::GetErrorMessage(move_ret) +
-                                " code_int=" +
-                                std::to_string(static_cast<int>(move_ret)) +
-                                " src=" +
-                                extracted_path +
-                                " volume_id=" +
-                                std::to_string(read_volume_id) +
-                                " task_id=" +
-                                std::to_string(event.task_id));
-                        }
-                    }
-                }
+                error = space_manager_->CommitReadImage(task.handle);
             }
-        } else {
-            // space_manager_ 未就绪，无法接管提取的镜像。
-            last_sidecar_failure_reason_buf_ = FormatFailureDetail(start_failure_phase::kOnCDReadComplete, "space_manager_null",
-                "task_id=" + std::to_string(event.task_id));
         }
-
-        // 触发"按镜像批量读"批次：处理 volume_read_index_ 中所有等待该卷的挂起读任务。
-        const uint64_t batch_task_id = GenerateTaskId();
-        WR_task::WRTask batch_task;
-        batch_task.task_id = batch_task_id;
-        batch_task.SetReadBatchByVolumeTask(event.volume_id);
-        if (task_map_ != nullptr) {
-            task_map_->Insert(batch_task);
+        if (task.handle.fd() >= 0) space_manager_->AbortReadImage(task.handle);
+        if (reserved) NotifyReadSpace();
+        if (error == ErrorCode::SUCCESS) {
+            MarkTaskState(task.task_id, WR_task::WRTaskState::FINISH);
+            return;
         }
-        zip_task_queue_->Push(
-            WR_task::WRTaskShort(batch_task_id, WR_task::WRTaskType::READ_BATCH_BY_VOLUME));
+        if (stop_requested_ || error == ErrorCode::TASK_CANCELLED) return;
 
-        // CD_READ 一次性完成：镜像已加载回 image_dir_ 且批量读已派发，置 FINISH 等清理线程落审计日志。
-        MarkTaskState(event.task_id, WR_task::WRTaskState::FINISH);
+        MarkTaskFailed(task.task_id, error, "CD_READ volume_id=" + std::to_string(task.volume_id));
+        if (task.retry_after_epoch) {
+            // 终态事件可能晚于空间释放。持队列锁复核代数，避免漏掉唤醒。
+            std::lock_guard<std::mutex> lock(cd_read_mutex_);
+            if (stop_requested_) return;
+            auto& queue = read_image_epoch_.load() == *task.retry_after_epoch
+                ? cd_read_waiting_for_space_ : cd_read_task_queue_;
+            queue.emplace_back(task.volume_id, task.attempt_count);
+            return;
+        }
+        if ((error == ErrorCode::READ_FAILED || error == ErrorCode::IO_ERROR) &&
+            task.attempt_count < attempt_count_max_) {
+            std::lock_guard<std::mutex> lock(cd_read_mutex_);
+            if (!stop_requested_) cd_read_task_queue_.emplace_back(task.volume_id, task.attempt_count + 1);
+            return;
+        }
+        volume_manager_->NotifyVolumeLoadFailed(task.volume_id, error);
     }
 // #endregion
 
@@ -4315,6 +4077,7 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
     }
 
     void OpticalNodeManager::NotifyArchiveCompressionProgress() {
+        NotifyReadSpace();
         std::lock_guard<std::mutex> lock(archive_backpressure_mutex_);
         archive_backpressure_cv_.notify_all();
     }
@@ -4351,8 +4114,17 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
             if (blocked.empty()) {
                 if (before < capacity_bytes_) return ErrorCode::SUCCESS;
             } else {
+                const auto epoch = read_image_epoch_.load();
                 const auto fit = space_manager_->CheckWriteBundleCapacity(blocked);
                 if (fit != ErrorCode::VOLUME_FULL_NO_READABLE) return fit;
+                // 在途调卷的预留可能马上转为可逐出的 READ，不能据此触发压力封盘。
+                space_manager::ImageDirStats stats;
+                space_manager_->GetStats(stats);
+                if (stats.read_reserved_bytes || read_image_epoch_.load() != epoch) {
+                    std::unique_lock<std::mutex> lock(read_space_mutex_);
+                    read_space_cv_.wait(lock, [&] { return stop_requested_ || read_image_epoch_.load() != epoch; });
+                    continue;
+                }
             }
             {
                 std::lock_guard<std::mutex> lock(pending_disc_mutex_);

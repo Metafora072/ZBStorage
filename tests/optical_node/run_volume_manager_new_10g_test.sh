@@ -5,7 +5,7 @@
 # cache 和 slices 用小样本检查读写池隔离、写缓存、分片目录及区间读取，mixed / cross 测试混装和跨卷续读。
 # chunked / bulk 使用同一组 32 MiB 文件，分别按 8 个一批和一次提交全部文件测试。
 # small 一次提交一卷的 1 MiB 小文件。
-# --volume-mb 100 以十进制 100 MB 为单卷容量，按 10 GiB 基准缩放字节参数。
+# --volume-mib 100 使用 100 MiB 单卷容量，按 10 GiB 基准缩放。保留旧的十进制 --volume-mb。
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -14,7 +14,7 @@ src="$here/../../src/data_node/optical_node/optical_node_manager/volume_manager"
 deps="$here/../../build/volume_manager_new_deps"
 
 usage() {
-    echo "usage: $0 [--volume-gib 1|10 | --volume-mb 100] [metadata|async|cache|slices|mixed|cross|chunked|bulk|small] ..." >&2
+    echo "usage: $0 [--volume-gib 1|10 | --volume-mib 100 | --volume-mb 100] [metadata|async|cache|slices|mixed|cross|chunked|bulk|small] ..." >&2
     exit 2
 }
 profile=10
@@ -22,13 +22,13 @@ if [[ ${1:-} == --volume-gib ]]; then
     [[ ${2:-} == 1 || ${2:-} == 10 ]] || usage
     profile=$2
     shift 2
-elif [[ ${1:-} == --volume-mb ]]; then
+elif [[ ${1:-} == --volume-mib || ${1:-} == --volume-mb ]]; then
     [[ ${2:-} == 100 ]] || usage
-    profile=100MB
+    if [[ $1 == --volume-mib ]]; then profile=100MiB; else profile=100MB; fi
     shift 2
 fi
 if (( $# == 0 )); then
-    if [[ $profile == 100MB ]]; then set -- async mixed cross chunked bulk small
+    if [[ $profile == 100M* ]]; then set -- async mixed cross chunked bulk small
     else set -- metadata async cache slices mixed cross bulk
     fi
 fi
@@ -43,7 +43,7 @@ done
 
 work=$(mktemp -d "${TMPDIR:-/tmp}/vmnew-${profile}.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
-if [[ $profile == 100MB ]]; then required_gib=2
+if [[ $profile == 100M* ]]; then required_gib=2
 else required_gib=$((3 * profile + 2))
 fi
 if (( large && $(df -Pk "$work" | awk 'END {print $4}') < required_gib * 1024 * 1024 )); then
@@ -59,8 +59,8 @@ for scenario in "$@"; do
     mkdir -p "$work/run"/{input,read,tmp}
     (
         cd "$work/run"
-        if [[ $scenario == async && $profile == 100MB ]]; then
-            timeout 180s ../driver async 100MB
+        if [[ $scenario == async && $profile == 100M* ]]; then
+            timeout 180s ../driver async "$profile"
             exit 0
         fi
         if [[ "$scenario" == metadata || "$scenario" == async || "$scenario" == cache || "$scenario" == slices ]]; then

@@ -30,7 +30,8 @@ public:
     // 下发一批归档文件元数据；返回 false 时 *error 带传输/状态错误详情。
     bool SendBatch(uint64_t batch_id,
                    const std::vector<zb::rpc::ArchiveFile>& files,
-                   std::string* error);
+                   std::string* error,
+                   bool end_of_batch = false);
 
 private:
     brpc::Channel channel_;

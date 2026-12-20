@@ -259,10 +259,21 @@ void SpaceManager::EraseEntryLocked(uint64_t volume_id) {
 ErrorCode SpaceManager::DeleteFileAndEntry(uint64_t volume_id) {
     const auto it = entries_.find(volume_id);
     if (it == entries_.end() || it->second.bundle) return ErrorCode::VOLUME_NOT_FOUND;
-    if (::unlink(FullPathForEntry(it->second).c_str()) != 0 && errno != ENOENT)
+    const bool read = it->second.category == ImageCategory::READ;
+    const auto path = FullPathForEntry(it->second);
+    if (read) {
+        const auto ret = read_callbacks_.begin_remove(volume_id);
+        if (ret != ErrorCode::SUCCESS) return ret;
+    }
+    if (::unlink(path.c_str()) != 0 && errno != ENOENT) {
+        if (read) {
+            const auto restored = read_callbacks_.register_image(volume_id, path);
+            if (restored != ErrorCode::SUCCESS) return restored;
+        }
         return ErrorCode::IO_ERROR;
+    }
     EraseEntryLocked(volume_id);
-    return ErrorCode::SUCCESS;
+    return read ? read_callbacks_.unregister_image(volume_id) : ErrorCode::SUCCESS;
 }
 
 void SpaceManager::InsertEntryLocked(ImageEntry entry, const MeasuredFiles& files) {
@@ -305,7 +316,8 @@ ErrorCode SpaceManager::EvictReadImagesLocked(const MeasuredFiles* incoming) try
     const uint64_t limit = incoming ? capacity_bytes_ - write_bytes_ : 0;
     if (incoming && read_bytes_ <= limit) return ErrorCode::SUCCESS;
     if (entries_.size() == write_images_) return ErrorCode::VOLUME_NOT_FOUND;
-    if (!read_callbacks_.snapshot || !read_callbacks_.unregister_image)
+    if (!read_callbacks_.snapshot || !read_callbacks_.begin_remove ||
+        !read_callbacks_.register_image || !read_callbacks_.unregister_image)
         return ErrorCode::MANAGER_NOT_READY;
     const auto usage = read_callbacks_.snapshot();
 
@@ -358,14 +370,12 @@ ErrorCode SpaceManager::EvictReadImagesLocked(const MeasuredFiles* incoming) try
             if (selected->second.empty()) tier.erase(selected);
             available -= group.bytes;
             for (auto id : group.ids) {
-                const auto ret = read_callbacks_.unregister_image(id);
+                const auto ret = DeleteFileAndEntry(id);
                 if (ret == ErrorCode::VOLUME_BUSY) {
                     busy = true;
                     break;
                 }
                 if (ret != ErrorCode::SUCCESS) return ret;
-                const auto removed = DeleteFileAndEntry(id);
-                if (removed != ErrorCode::SUCCESS) return removed;
                 if (!incoming || read_bytes_ <= limit) return ErrorCode::SUCCESS;
             }
         }
@@ -411,7 +421,9 @@ ErrorCode SpaceManager::MoveEntryLocked(int source_dir, const std::string& sourc
     const auto check = CheckCapacityLocked(files, entry.bundle.has_value());
     if (check != ErrorCode::SUCCESS) return check;
 
-    // 在独占锁内先完成内存分配和引用转移。rename 后仅保留已登记的状态。
+    // 先在独占锁内完成空间记账。只有原子发布成功的 READ 文件才可通知上层。
+    const bool notify = entry.category == ImageCategory::READ && read_callbacks_.register_image;
+    const auto target_path = notify ? FullPathForEntry(entry) : std::string{};
     InsertEntryLocked(entry, files);
     try {
         const auto result = EvictReadImagesLocked(&files);
@@ -428,6 +440,15 @@ ErrorCode SpaceManager::MoveEntryLocked(int source_dir, const std::string& sourc
         const int error = errno;
         EraseEntryLocked(entry.volume_id);
         return error == EEXIST ? ErrorCode::VOLUME_ALREADY_EXISTS : ErrorCode::IO_ERROR;
+    }
+    if (notify) {
+        const auto ret = read_callbacks_.register_image(entry.volume_id, target_path);
+        if (ret != ErrorCode::SUCCESS) {
+            if (::renameat2(image_dir, entry.filename.c_str(), source_dir, source_name.c_str(),
+                            RENAME_NOREPLACE) != 0) return ErrorCode::IO_ERROR;
+            EraseEntryLocked(entry.volume_id);
+            return ret;
+        }
     }
     return ErrorCode::SUCCESS;
 }
@@ -662,6 +683,41 @@ ErrorCode SpaceManager::RebuildManagementTable(
     std::sort(report.disk_only.begin(), report.disk_only.end());
     for (const auto id : report.disk_only) rebuilt.Touch(id);
 
+    // 启动恢复可能按快照再次分类。先撤销旧 READ，再通知新增项，失败时逆序恢复。
+    if (read_callbacks_.register_image || read_callbacks_.unregister_image) {
+        if (!read_callbacks_.register_image || !read_callbacks_.unregister_image)
+            return ErrorCode::MANAGER_NOT_READY;
+        struct Change {
+            uint64_t id;
+            std::string path;
+            bool added;
+        };
+        std::vector<Change> changes;
+        const auto collect = [&](const SpaceManager& from, const SpaceManager& other, bool added) {
+            for (const auto& [id, entry] : from.entries_) {
+                if (entry.category != ImageCategory::READ) continue;
+                const auto it = other.entries_.find(id);
+                if (it != other.entries_.end() && it->second.category == ImageCategory::READ &&
+                    it->second.filename == entry.filename && it->second.files == entry.files) continue;
+                changes.push_back({id, FullPathForEntry(entry), added});
+            }
+        };
+        collect(*this, rebuilt, false);
+        collect(rebuilt, *this, true);
+        const auto notify = [&](const Change& change, bool restore) {
+            return change.added != restore ? read_callbacks_.register_image(change.id, change.path)
+                                            : read_callbacks_.unregister_image(change.id);
+        };
+        for (auto it = changes.begin(); it != changes.end(); ++it) {
+            auto ret = notify(*it, false);
+            if (ret == ErrorCode::SUCCESS) continue;
+            while (it != changes.begin()) {
+                const auto undo = notify(*--it, true);
+                if (undo != ErrorCode::SUCCESS) ret = undo;
+            }
+            return ret;
+        }
+    }
     entries_.swap(rebuilt.entries_);
     allocations_.swap(rebuilt.allocations_);
     lru_list_.swap(rebuilt.lru_list_);

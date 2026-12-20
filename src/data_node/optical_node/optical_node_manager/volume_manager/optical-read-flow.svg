@@ -1,0 +1,82 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="1150" viewBox="0 0 800 1150" role="img" aria-labelledby="title desc">
+  <title id="title">光盘节点异步读取流程</title>
+  <desc id="desc">卷镜像管理器按卷号查驻留表。缺卷时，节点先在 SpaceManager 预留位置，再提交任务号、光盘号、卷偏移和大小。仿真器受理后立即分块输出，节点边写入边计算摘要。预测读取完成与实际传输完成两者均满足后，CDManager 报告成功。节点校验并发布镜像，最后通知已落盘。读任务访问时复用索引或按需挂载索引，解压并恢复文件。</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="9" markerHeight="9" markerUnits="userSpaceOnUse" orient="auto">
+      <path d="M0 0 10 5 0 10Z" fill="#526b80"/>
+    </marker>
+    <style>
+      text { font-family: "Segoe UI", "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", sans-serif; font-size: 17px; text-anchor: middle; fill: #19334b; }
+      .title { font-size: 19px; font-weight: bold; }
+      .api { font-family: Consolas, "Liberation Mono", monospace; font-size: 16px; fill: #28537a; }
+      .edge { fill: none; stroke: #526b80; stroke-width: 2; stroke-linejoin: round; marker-end: url(#arrow); }
+      .node { fill: #edf5ff; stroke: #88acd2; stroke-width: 1.5; }
+      .local { fill: #e8f7f2; stroke: #67b59c; stroke-width: 1.5; }
+      .disc { fill: #fff6e7; stroke: #d7a254; stroke-width: 1.5; }
+      .green { fill: #116451; }
+      .brown { fill: #885007; }
+      .label { font-size: 16px; font-weight: bold; }
+      .endpoint { fill: #193b5a; }
+      .white { fill: white; font-weight: bold; }
+    </style>
+  </defs>
+  <rect width="800" height="1150" rx="14" fill="#fafcfe"/>
+
+  <!-- 文件准备 -->
+  <rect class="endpoint" x="274" y="18" width="252" height="42" rx="21"/>
+  <text class="white" x="400" y="45">客户端调用 PrepareRead</text>
+  <path class="edge" d="M400 60V86"/>
+  <rect class="node" x="174" y="88" width="452" height="80" rx="10"/>
+  <text class="title" x="400" y="120">OpticalNodeManager 创建 READ 业务任务</text>
+  <text class="api" x="400" y="148">SubmitRead(task_id, volume_id, inode_id)</text>
+  <path class="edge" d="M400 168V194"/>
+  <rect class="node" x="174" y="196" width="452" height="54" rx="10"/>
+  <text class="title" x="400" y="230">VolumeManager 按卷号查询磁盘驻留表</text>
+
+  <!-- 磁盘驻留与光盘调取 -->
+  <path class="edge" d="M400 250V270H214V311"/>
+  <path class="edge" d="M400 270H586V311"/>
+  <text class="label green" x="265" y="297">已驻留</text>
+  <text class="label brown" x="637" y="297">缺卷</text>
+
+  <rect class="local" x="42" y="313" width="344" height="80" rx="10"/>
+  <text class="title green" x="214" y="345">复用磁盘中的 .vimg 文件</text>
+  <text x="214" y="374">从驻留表取得路径</text>
+  <path class="edge" d="M214 393V796H400V817"/>
+
+  <rect class="node" x="414" y="313" width="344" height="91" rx="10"/>
+  <text class="api" x="586" y="339">OnVolumesRequired(volume_ids)</text>
+  <text x="586" y="365">节点定位卷镜像，向 SpaceManager</text>
+  <text x="586" y="390">申请空间和临时文件句柄</text>
+  <path class="edge" d="M586 404V425"/>
+  <rect class="disc" x="414" y="427" width="344" height="190" rx="10"/>
+  <text class="title brown" x="586" y="455">节点提交光盘区间读请求</text>
+  <text class="api" x="586" y="481">task_id, disc_id,</text>
+  <text class="api" x="586" y="503">offset_in_disc, image_size_bytes</text>
+  <text x="586" y="536">仿真器受理后立即分块输出</text>
+  <text x="586" y="564">节点边写入边计算摘要</text>
+  <text class="label brown" x="586" y="595">预测时刻已到且传输成功，报告完成</text>
+  <path class="edge" d="M586 617V638"/>
+  <rect class="node" x="414" y="640" width="344" height="134" rx="10"/>
+  <text class="title" x="586" y="668">节点核对接收长度和摘要</text>
+  <text x="586" y="695">同步并发布到 image_dir_</text>
+  <text class="api" x="586" y="724">RegisterReadImage()</text>
+  <text x="586" y="753">通知已落盘，唤醒同卷等待任务</text>
+  <path d="M586 774V796H400" fill="none" stroke="#526b80" stroke-width="2" stroke-linejoin="round"/>
+
+  <!-- 内存索引由卷镜像管理器独立管理 -->
+  <rect class="local" x="140" y="819" width="520" height="113" rx="10"/>
+  <text class="title green" x="400" y="851">VolumeManager 在实际读取时定位文件</text>
+  <text x="400" y="880">复用索引或调用 MountVolume() 按需挂载</text>
+  <text x="400" y="907">挂载额度不足时顺序扫描本地元数据</text>
+  <path class="edge" d="M400 932V958"/>
+
+  <!-- 文件恢复与产物交接 -->
+  <rect class="node" x="140" y="960" width="520" height="74" rx="10"/>
+  <text class="title" x="400" y="990">VolumeManager 读取、解压并跨卷恢复文件</text>
+  <text class="api" x="400" y="1016">OnReadFinished()</text>
+  <path class="edge" d="M400 1034V1060"/>
+  <rect class="endpoint" x="140" y="1062" width="520" height="70" rx="12"/>
+  <text class="white" x="400" y="1090">OpticalNodeManager 接管 PreparedFile</text>
+  <text class="white" x="400" y="1116">发送 ReadReady 通知，客户端开始读取</text>
+</svg>

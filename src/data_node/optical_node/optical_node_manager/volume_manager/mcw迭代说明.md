@@ -26,7 +26,9 @@
 
 3. 成功交接前由管理器清理未接管的产物。接收方接管后负责管理引用，全部读者退出后调用 `PreparedFile::Remove()` 清理文件或分片目录。详细约定及 100 MB 验证入口见[读取链路改造方案](卷镜像管理器读取链路改造方案.md#独立验证)。
 
-4. `VolumeManagerOptions::read_index_cache_bytes` 默认 256 MiB，设为 0 可关闭索引缓存。按 LRU 淘汰空闲卷的文件索引，保留路径及卷头，同卷后续查询共享重建结果。无法容纳整卷索引时顺序扫描本地元数据。通过 `GetReadIndexCacheStats()` 查看预留、峰值、驻留索引数、淘汰和重建次数。
+4. 上层调用 `RegisterReadImage()` 和 `UnregisterReadImage()` 通知读镜像已落盘或移除。`IsReadImageOnDisk()` 只查询卷号驻留表。首次实际访问才校验卷头和文件记录。管理器内部用 `MountVolume()` 和 `UnmountVolume()` 换入和逐出文件索引副本。
+
+5. `VolumeManagerOptions::read_index_cache_bytes` 默认 256 MiB，设为 0 可关闭索引缓存。按 LRU 淘汰空闲卷的文件索引，保留路径及卷头，同卷后续查询共享重建结果。无法容纳整卷索引时顺序扫描本地元数据。通过 `GetReadIndexCacheStats()` 查看预留、峰值、驻留索引数、淘汰和重建次数。
 
 ### 写入资源优化
 
@@ -139,7 +141,7 @@
 
 ## 光盘节点接入
 
-光盘节点接管卷目录、管理配额、计算整卷摘要，并将卷数据流送入光驱或写入仿真光盘。读侧从盘中提取完整镜像后按需登记。`SpaceManager` 逐出前调用 `SnapshotReadImageUsage()`，跳过忙卷，优先保留仍有读取需求的卷。每次只对选中的卷调用 `UnregisterReadImage()`，注销成功后才删除镜像，满足容量需求即停止。
+光盘节点接管卷目录、管理配额、计算整卷摘要，并将卷数据流送入光驱或写入仿真光盘。读侧启动恢复和完整镜像移入时通知驻留。`SpaceManager` 逐出前调用 `SnapshotReadImageUsage()`，跳过忙卷，优先保留仍有读取需求的卷。每次只对选中的卷调用 `BeginReadImageRemoval()`。删除成功后调用 `UnregisterReadImage()`，失败时用原路径再次通知驻留。满足容量需求即停止。
 
 ## 后续考量，目前不考虑
 

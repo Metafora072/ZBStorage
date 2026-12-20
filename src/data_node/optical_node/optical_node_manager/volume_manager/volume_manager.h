@@ -79,7 +79,7 @@ class IReadReporter {
 public:
     virtual ~IReadReporter() = default;
     // 不同任务可并发回调，参数只在调用期间有效。回调中不可销毁管理器。
-    // 多个任务共享同一轮调卷。受理整批后立即返回，加载完成时逐卷登记或通知失败。
+    // 多个任务共享同一轮调卷。受理整批后立即返回，加载完成时逐卷通知落盘或失败。
     virtual ErrorCode OnVolumesRequired(const std::vector<uint64_t>& volume_ids) = 0;
     // 仅对成功报告返回 SUCCESS 才接管产物，其他情况由管理器清理。
     virtual ErrorCode OnReadFinished(const ReadReport& report) = 0;
@@ -375,11 +375,15 @@ public:
     ErrorCode ReadAllInodesAndDirectories(uint64_t volume_id,
                                            std::string& output_path);
 
-    // 登记后保留路径和卷头，文件索引按预算缓存。淘汰索引不会注销镜像。
+    // 外部通知完整读镜像已落盘。只记录卷号、路径并唤醒等待者，首次读取才校验并挂载索引。
     ErrorCode RegisterReadImage(uint64_t volume_id, const std::string& image_path);
+    // 仅查询上层通知的磁盘驻留记录，不访问文件系统或索引。
+    bool IsReadImageOnDisk(uint64_t volume_id) const;
     ReadIndexCacheStats GetReadIndexCacheStats() const;
     ReadImageUsageSnapshot SnapshotReadImageUsage() const;
-    // 仅撤销登记。正在登记或使用时返回 VOLUME_BUSY，空闲的有效卷号允许重复注销。
+    // 逐出前由空间管理器复核 BUSY 并阻止新读。删除失败时用原路径重新通知驻留。
+    ErrorCode BeginReadImageRemoval(uint64_t volume_id);
+    // 外部通知镜像已移出磁盘。先自动卸载索引，再撤销驻留记录。空闲的有效卷号允许重复通知。
     ErrorCode UnregisterReadImage(uint64_t volume_id);
 
     // ========================================================================
@@ -479,10 +483,10 @@ public:
     /** @brief 模块临时盘总占用 */
     uint64_t GetTempBytes() const;
 
-    /** @brief 已登记镜像数 */
+    /** @brief 磁盘驻留的读镜像数（含未挂载索引的卷） */
     size_t GetRegisteredReadImageCount() const;
 
-    /** @brief 已登记镜像 ID 列表 */
+    /** @brief 磁盘驻留的读镜像 ID 列表 */
     std::vector<uint64_t> GetRegisteredReadImageIds() const;
 
     /** @brief in-flight 条目数 */
@@ -690,7 +694,7 @@ private:
     void RunRead(AsyncRead& task);
     void FinishRead(AsyncRead& task, ErrorCode result);
     bool IndexReadWaitersLocked(AsyncRead& task);
-    void AddReadWaiterLocked(AsyncRead& task, uint64_t volume_id);
+    void AddReadWaiterLocked(AsyncRead& task, uint64_t volume_id, bool missing);
     void RemoveReadWaitersLocked(AsyncRead& task);
     std::vector<uint64_t> ClaimReadVolumesLocked(const AsyncRead& task);
     void RequestReadVolumes(AsyncRead& task);

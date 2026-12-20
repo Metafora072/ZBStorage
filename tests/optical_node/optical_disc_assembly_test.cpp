@@ -387,8 +387,12 @@ struct DiscAssemblyTest {
         }) == ErrorCode::SUCCESS);
         out.close();
 
-        // 用真实初始化路径注入快照和注销回调。第一个读线程停在 pread，第二个先读完。
+        // 真实启动扫描仅通知磁盘驻留。第一个读线程停在 pread，第二个先读完。
+        const auto restored = root / image.filename();
+        fs::copy_file(image, restored);
         CHECK(node.InitializeDir());
+        CHECK(node.volume_manager_->IsReadImageOnDisk(id));
+        CHECK(!node.volume_manager_->GetReadIndexCacheStats().peak_bytes);
         CHECK(::stat(image.c_str(), &tracked_source) == 0);
         pause_image_read = true;
         std::string first, second;
@@ -414,7 +418,16 @@ struct DiscAssemblyTest {
         CHECK(attempts.load() == 2 && !fs::exists(image));
         CHECK(node.volume_manager_->GetRegisteredReadImageCount() == 0);
         CHECK(fs::file_size(first) == 4 && fs::file_size(second) == 4);
+        // 释放上一次准备的同名产物后再验证重新调卷，避免覆盖已有文件。
+        CHECK(fs::remove(first));
         CHECK(node.ReadCachedFile(id, 1, first) == ErrorCode::FILE_NOT_FOUND);
+        CHECK(!node.volume_manager_->IsReadImageOnDisk(id));
+        CHECK(node.space_manager_->MoveFrom(restored.string(), space_manager::ImageCategory::READ)
+              == ErrorCode::SUCCESS);
+        CHECK(node.volume_manager_->IsReadImageOnDisk(id));
+        CHECK(!node.volume_manager_->GetReadIndexCacheStats().cached_images);
+        CHECK(node.ReadCachedFile(id, 1, first) == ErrorCode::SUCCESS);
+        CHECK(node.volume_manager_->GetReadIndexCacheStats().cached_images == 1);
     }
 
     void RecoverPublished() {

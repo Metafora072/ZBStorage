@@ -39,7 +39,7 @@ ErrorCode Reopen(std::ifstream& file, const Image& image) {
     return ErrorCode::SUCCESS;
 }
 
-// 登记、按需重建和顺序查找使用同一套边界检查。只有已登记的单文件查询允许提前结束。
+// 首次挂载、重建和顺序查找使用同一套边界检查。只有已完整校验的单文件查询允许提前结束。
 template<class Visitor>
 ErrorCode Scan(std::ifstream& file, const VolumeMetadata& meta, Failure failure, Visitor visit) {
     uint64_t cursor = meta.metadata_offset;
@@ -58,9 +58,9 @@ ErrorCode Scan(std::ifstream& file, const VolumeMetadata& meta, Failure failure,
     return cursor == end ? ErrorCode::SUCCESS : ErrorCode::INVALID_VOLUME_FORMAT;
 }
 
-// 无法缓存时仍须在登记阶段查出重复 inode。分批排序并检查后续记录，
+// 无法缓存时仍须在首次访问时查出重复 inode。分批排序并检查后续记录，
 // 每次仅保留一批 inode，避免为超大卷另建一个无上限的哈希表。
-ErrorCode ValidateUncached(std::ifstream& file, const VolumeMetadata& meta, uint64_t& bytes) {
+ErrorCode ValidateUncached(std::ifstream& file, const VolumeMetadata& meta, uint64_t& bytes, Failure failure) {
     constexpr uint32_t batch = 128 * 1024;
     std::vector<uint64_t> ids;
     ids.reserve(std::min(batch, meta.file_count));
@@ -69,7 +69,7 @@ ErrorCode ValidateUncached(std::ifstream& file, const VolumeMetadata& meta, uint
         ids.clear();
         bool duplicate = false;
         const auto end = std::min(meta.file_count, start + batch);
-        const auto ret = Scan(file, meta, nullptr, [&](uint32_t i, const FileIndex& item) {
+        const auto ret = Scan(file, meta, failure, [&](uint32_t i, const FileIndex& item) {
             if (!start) bytes += item.volume_table.capacity() * sizeof(uint64_t);
             if (i < start) return true;
             if (i < end) {
@@ -89,24 +89,24 @@ ErrorCode ValidateUncached(std::ifstream& file, const VolumeMetadata& meta, uint
     return ErrorCode::SUCCESS;
 }
 
-// 初次登记先预留定长数组，再按实际卷表补足。重建时使用登记阶段已算出的完整大小。
+// 初次挂载先预留定长数组，再按实际卷表补足。重建时使用首次校验算出的完整大小。
 ErrorCode Build(std::ifstream& file, const VolumeMetadata& meta, PendingIndex& index,
-                uint64_t& bytes, bool registering, Failure failure) {
+                uint64_t& bytes, bool initial, Failure failure) {
     uint64_t used = uint64_t{meta.file_count} * sizeof(FileIndex);
     index.entries.push_back({meta.volume_id, std::make_unique<FileIndex[]>(meta.file_count)});
     auto* first = index.entries.front().files.get();
     const auto ret = Scan(file, meta, failure, [&](uint32_t i, FileIndex& item) {
         const uint64_t extra = item.volume_table.capacity() * sizeof(uint64_t);
         used += extra;
-        if (used > index.reserved && (!registering || !index.Reserve(extra))) return false;
+        if (used > index.reserved && (!initial || !index.Reserve(extra))) return false;
         first[i] = std::move(item);
         return true;
     });
     if (ret != ErrorCode::SUCCESS) return ret;
     if (used != index.reserved) {
-        if (!registering) return ErrorCode::INVALID_VOLUME_FORMAT;
+        if (!initial) return ErrorCode::INVALID_VOLUME_FORMAT;
         index.Reset();
-        return ValidateUncached(file, meta, bytes);
+        return ValidateUncached(file, meta, bytes, failure);
     }
     auto* last = first + meta.file_count;
     std::sort(first, last, [](const FileIndex& a, const FileIndex& b) { return a.inode_id < b.inode_id; });
@@ -139,14 +139,14 @@ bool ReadImageRegistry::PendingIndex::Reserve(uint64_t bytes) {
             if (end == owner.lru_.end()) return false;
             const auto id = (end++)->id;
             if (!owner.BusyLocked(id))
-                needed -= std::min(needed, owner.images.at(id).index_bytes);
+                needed -= std::min(needed, owner.disk_images.at(id).index_bytes);
         }
         PendingIndex retiring(owner);
         auto it = owner.lru_.begin();
         while (it != end) {
             const auto id = (it++)->id;
             if (owner.BusyLocked(id)) continue;
-            retiring.RetireLocked(owner.images.at(id));
+            owner.UnmountVolume(owner.disk_images.at(id), retiring);
             ++stats.evictions;
         }
         lock.unlock();
@@ -167,26 +167,15 @@ void ReadImageRegistry::PendingIndex::PublishLocked(const Image& image) {
     reserved = 0;
 }
 
-void ReadImageRegistry::PendingIndex::RetireLocked(const Image& image) {
+void ReadImageRegistry::UnmountVolume(const Image& image, PendingIndex& retiring) {
     if (!image.cached) return;
-    entries.splice(entries.end(), owner.lru_, *image.cached);
+    retiring.entries.splice(retiring.entries.end(), lru_, *image.cached);
     image.cached.reset();
-    reserved += image.index_bytes;
-    --owner.stats.cached_images;
+    retiring.reserved += image.index_bytes;
+    --stats.cached_images;
 }
 
-ErrorCode ReadImageRegistry::Prepare(uint64_t id, const std::string& path, VolumeMetadata& meta,
-                                     uint64_t& bytes, PendingIndex& index) {
-    std::ifstream file;
-    const auto ret = OpenImage(file, path, id, meta);
-    if (ret != ErrorCode::SUCCESS) return ret;
-    if (!meta.file_count) return meta.metadata_size ? ErrorCode::INVALID_VOLUME_FORMAT : ErrorCode::SUCCESS;
-    if (!index.Reserve(uint64_t{meta.file_count} * sizeof(FileIndex)))
-        return ValidateUncached(file, meta, bytes);
-    return Build(file, meta, index, bytes, true, nullptr);
-}
-
-ErrorCode ReadImageRegistry::EnsureIndex(const Image& image, Failure failure, const FileIndex*& files) {
+ErrorCode ReadImageRegistry::MountVolume(const Image& image, Failure failure, const FileIndex*& files) {
     // Pin 保证返回的数组在读者离开前不会被淘汰。只有冷卷才需要排队等同卷重建。
     auto hit = [&] {
         std::lock_guard<std::mutex> lock(mutex);
@@ -195,33 +184,52 @@ ErrorCode ReadImageRegistry::EnsureIndex(const Image& image, Failure failure, co
         files = (*image.cached)->files.get();
         return true;
     };
-    if (hit() || !image.index_bytes) return ErrorCode::SUCCESS;
+    if (hit()) return ErrorCode::SUCCESS;
     std::lock_guard<std::mutex> build(image.build_mutex);
     if (hit()) return ErrorCode::SUCCESS;
     PendingIndex index(*this);
-    if (!index.Reserve(image.index_bytes)) {
-        std::lock_guard<std::mutex> lock(mutex);
-        ++stats.bypasses;
-        return ErrorCode::SUCCESS;
-    }
     std::ifstream file;
-    auto ret = Reopen(file, image);
-    if (ret != ErrorCode::SUCCESS) return ret;
-    auto bytes = image.index_bytes;
-    ret = Build(file, image.metadata, index, bytes, false, failure);
-    if (ret != ErrorCode::SUCCESS) return ret;
+    const bool initial = image.metadata.volume_id == INVALID_VOLUME_ID;
+    if (initial) {
+        // 驻留通知只提供路径。整卷校验成功后才发布卷头，失败时下次访问仍能重试。
+        VolumeMetadata meta;
+        auto ret = OpenImage(file, image.path, image.id, meta);
+        if (ret != ErrorCode::SUCCESS) return ret;
+        uint64_t bytes = 0;
+        if (!meta.file_count) {
+            if (meta.metadata_size) return ErrorCode::INVALID_VOLUME_FORMAT;
+        } else if (index.Reserve(uint64_t{meta.file_count} * sizeof(FileIndex))) {
+            ret = Build(file, meta, index, bytes, true, failure);
+        } else {
+            ret = ValidateUncached(file, meta, bytes, failure);
+        }
+        if (ret != ErrorCode::SUCCESS) return ret;
+        image.metadata = meta;
+        image.index_bytes = bytes;
+    } else if (image.index_bytes && index.Reserve(image.index_bytes)) {
+        auto ret = Reopen(file, image);
+        if (ret != ErrorCode::SUCCESS) return ret;
+        auto bytes = image.index_bytes;
+        ret = Build(file, image.metadata, index, bytes, false, failure);
+        if (ret != ErrorCode::SUCCESS) return ret;
+    }
     std::lock_guard<std::mutex> lock(mutex);
-    index.PublishLocked(image);
-    files = (*image.cached)->files.get();
-    ++stats.rebuilds;
+    if (!index.entries.empty()) {
+        index.PublishLocked(image);
+        files = (*image.cached)->files.get();
+        if (!initial) ++stats.rebuilds;
+    } else if (image.index_bytes) {
+        ++stats.bypasses;
+    }
     return ErrorCode::SUCCESS;
 }
 
 ErrorCode ReadImageRegistry::Lookup(const Image& image, uint64_t inode, FileIndex& result,
                                     Failure failure) {
     const FileIndex* files = nullptr;
-    auto ret = EnsureIndex(image, failure, files);
+    auto ret = MountVolume(image, failure, files);
     if (ret != ErrorCode::SUCCESS) return ret;
+    if (!image.metadata.file_count) return ErrorCode::INODE_NOT_FOUND;
     if (files) {
         const auto end = files + image.metadata.file_count;
         const auto it = std::lower_bound(files, end, inode,
@@ -244,10 +252,15 @@ ErrorCode ReadImageRegistry::Lookup(const Image& image, uint64_t inode, FileInde
     return found ? ErrorCode::SUCCESS : ErrorCode::INODE_NOT_FOUND;
 }
 
-ErrorCode ReadImageRegistry::Visit(const Image& image, const std::function<void(const FileIndex&)>& visit) {
+ErrorCode ReadImageRegistry::Visit(const Image& image,
+                                   const std::function<ErrorCode(const VolumeMetadata&)>& begin,
+                                   const std::function<void(const FileIndex&)>& visit) {
     const FileIndex* files = nullptr;
-    auto ret = EnsureIndex(image, nullptr, files);
+    auto ret = MountVolume(image, nullptr, files);
     if (ret != ErrorCode::SUCCESS) return ret;
+    ret = begin(image.metadata);
+    if (ret != ErrorCode::SUCCESS) return ret;
+    if (!image.metadata.file_count) return ErrorCode::SUCCESS;
     if (files) {
         for (uint32_t i = 0; i < image.metadata.file_count; ++i) visit(files[i]);
         return ErrorCode::SUCCESS;

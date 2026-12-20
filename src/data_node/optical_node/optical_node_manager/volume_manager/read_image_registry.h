@@ -11,7 +11,7 @@
 
 namespace volumemanager {
 
-// 登记表与文件索引的生命周期分离。使用者持有 Pin，淘汰只回收非忙卷的文件索引。
+// 磁盘驻留由外部通知。索引只在持有 Pin 时按需挂载，淘汰不影响磁盘驻留。
 struct ReadImageRegistry {
     explicit ReadImageRegistry(uint64_t limit) { stats.limit_bytes = limit; }
     struct CachedIndex {
@@ -20,12 +20,13 @@ struct ReadImageRegistry {
     };
     using IndexList = std::list<CachedIndex>;
     struct Image {
-        Image(const VolumeMetadata& meta, const std::string& name, uint64_t bytes)
-            : metadata(meta), path(name), index_bytes(bytes) {}
-        const VolumeMetadata metadata;
+        Image(uint64_t volume, const std::string& name) : id(volume), path(name) {}
+        const uint64_t id;
         const std::string path;
-        const uint64_t index_bytes;
-        // 同一镜像只有一个重建者。文件 I/O 期间不占用登记表锁。
+        bool removing = false;
+        // 首次实际访问才校验卷头和文件记录。校验成功后保留卷头和所需额度，供换入时复核。
+        mutable VolumeMetadata metadata;
+        mutable uint64_t index_bytes = 0;
         mutable std::mutex build_mutex;
         mutable std::optional<IndexList::iterator> cached;
     };
@@ -35,7 +36,7 @@ struct ReadImageRegistry {
     };
 
     std::mutex mutex;
-    std::unordered_map<uint64_t, Image> images;
+    std::unordered_map<uint64_t, Image> disk_images; // 卷号是唯一驻留记录，路径由上层提供
     std::unordered_map<uint64_t, Usage> usage;
     ReadIndexCacheStats stats;
 
@@ -46,18 +47,20 @@ struct ReadImageRegistry {
         void Reset();
         bool Reserve(uint64_t bytes);
         void PublishLocked(const Image& image);
-        void RetireLocked(const Image& image);
         ReadImageRegistry& owner;
         uint64_t reserved = 0;
         IndexList entries;
     };
 
-    ErrorCode Prepare(uint64_t id, const std::string& path, VolumeMetadata& meta,
-                      uint64_t& bytes, PendingIndex& index);
+    bool AvailableLocked(uint64_t id) const {
+        const auto it = disk_images.find(id);
+        return it != disk_images.end() && !it->second.removing;
+    }
     // 以下入口要求调用方持有对应卷的 Pin，不持有登记表锁。
     ErrorCode Lookup(const Image& image, uint64_t inode, FileIndex& result,
                      const std::atomic<ErrorCode>* failure = nullptr);
-    ErrorCode Visit(const Image& image, const std::function<void(const FileIndex&)>& visit);
+    ErrorCode Visit(const Image& image, const std::function<ErrorCode(const VolumeMetadata&)>& begin,
+                    const std::function<void(const FileIndex&)>& visit);
 
     bool BusyLocked(uint64_t id) const {
         const auto it = usage.find(id);
@@ -70,7 +73,7 @@ struct ReadImageRegistry {
         if (!it->second.required && !it->second.busy) usage.erase(it);
     }
 
-    // 登记前也持有引用，覆盖打开文件、解析元数据、发布索引和所有失败路径。
+    // 引用覆盖挂载、查找、读取及所有失败路径。仅通知磁盘驻留时不取引用。
     class Pin {
     public:
         Pin(ReadImageRegistry& registry, uint64_t id) : registry_(registry), id_(id) {}
@@ -87,8 +90,8 @@ struct ReadImageRegistry {
         }
         const Image* FindAndAcquire() {
             std::lock_guard<std::mutex> lock(registry_.mutex);
-            const auto it = registry_.images.find(id_);
-            if (it == registry_.images.end()) return nullptr;
+            const auto it = registry_.disk_images.find(id_);
+            if (it == registry_.disk_images.end() || it->second.removing) return nullptr;
             AcquireLocked();
             return &it->second;
         }
@@ -100,10 +103,13 @@ struct ReadImageRegistry {
     };
 
 private:
+    friend class VolumeManager;
     IndexList lru_;  // 队首最旧，只有驻留的索引入链
     std::mutex admission_mutex_;  // 仅串行化预留及其所需的回收，不覆盖构建和查询
-    ErrorCode EnsureIndex(const Image& image, const std::atomic<ErrorCode>* failure,
+    ErrorCode MountVolume(const Image& image, const std::atomic<ErrorCode>* failure,
                           const FileIndex*& files);
+    // 调用方持有 mutex 并已复核 BUSY，移出的索引由 retiring 在锁外析构。
+    void UnmountVolume(const Image& image, PendingIndex& retiring);
 };
 
 } // namespace volumemanager

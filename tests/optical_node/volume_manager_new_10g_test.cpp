@@ -119,10 +119,11 @@ VolumeMetadata ReadHeader(uint64_t id) {
     return metadata;
 }
 
-// 独立驱动代替上层管理测试镜像。注销成功后文件必须仍然存在。
+// 独立驱动代替上层管理测试镜像。先阻止新读，文件删除成功后再通知。
 void RemoveImage(VolumeManager& vm, uint64_t id) {
-    Check(vm.UnregisterReadImage(id), "unregister image");
+    Check(vm.BeginReadImageRemoval(id), "begin image removal");
     Require(fs::remove(Image(id)), "image was deleted by the volume manager");
+    Check(vm.UnregisterReadImage(id), "notify image removal");
 }
 
 std::string Received(uint64_t id) {
@@ -192,13 +193,26 @@ void CheckDirectories() {
     VolumeManager reader(MiB);
     Require(reader.RegisterReadImage(0, image) == ErrorCode::INVALID_VOLUME_ID &&
             reader.UnregisterReadImage(0) == ErrorCode::INVALID_VOLUME_ID &&
-            reader.RegisterReadImage(id + 1, image) == ErrorCode::INVALID_VOLUME_ID &&
             reader.RegisterReadImage(id, "") == ErrorCode::INVALID_PATH &&
-            reader.RegisterReadImage(id, "absent") == ErrorCode::FILE_NOT_FOUND &&
             reader.SnapshotReadImageUsage().busy.empty() && !reader.GetRegisteredReadImageCount(),
             "failed registration leaked state");
     Check(reader.UnregisterReadImage(id), "unregister before first registration");
+    FileMetadata probe;
+    Check(reader.RegisterReadImage(id + 1, image), "notify mismatched image");
+    Require(reader.GetFileMetadata(id + 1, 1, probe) == ErrorCode::INVALID_VOLUME_ID,
+            "first mount skipped volume id validation");
+    Check(reader.UnregisterReadImage(id + 1), "drop mismatched image");
+    Check(reader.RegisterReadImage(id, "absent"), "disk notification opened the file");
+    Require(reader.IsReadImageOnDisk(id) && !reader.GetReadIndexCacheStats().peak_bytes &&
+            reader.GetFileMetadata(id, 1, probe) == ErrorCode::FILE_NOT_FOUND &&
+            reader.IsReadImageOnDisk(id), "file failure changed disk residency");
+    Check(reader.UnregisterReadImage(id), "drop absent image");
     Check(reader.RegisterReadImage(id, image), "register by explicit path");
+    Check(reader.BeginReadImageRemoval(id), "prevent new readers during unlink");
+    Require(reader.IsReadImageOnDisk(id) &&
+            reader.GetFileMetadata(id, 1, probe) == ErrorCode::VOLUME_NOT_FOUND &&
+            reader.BeginReadImageRemoval(id) == ErrorCode::VOLUME_BUSY, "removal gate ignored");
+    Check(reader.RegisterReadImage(id, image), "restore after failed unlink");
     Require(reader.RegisterReadImage(id, image) == ErrorCode::VOLUME_ALREADY_EXISTS,
             "duplicate registration replaced existing index");
     std::string output;
@@ -211,10 +225,14 @@ void CheckDirectories() {
     Check(reader.SetTempDir("custom/tmp/"), "set temporary directory only for collection");
     Require(reader.AddFileToCollect("input/source", 2) == ErrorCode::INVALID_PATH,
             "implicitly used current directory for input");
+    Require(reader.GetReadIndexCacheStats().cached_images == 1, "expected mounted external image");
     Check(reader.UnregisterReadImage(id), "unregister external image");
+    const auto after_unregister = reader.GetReadIndexCacheStats();
+    Require(!after_unregister.cached_images && !after_unregister.reserved_bytes && !reader.IsReadImageOnDisk(id),
+            "unregister did not release the mounted index and residency");
     Check(reader.UnregisterReadImage(id), "repeat unregister");
     FileMetadata removed;
-    Require(reader.GetFileMetadata(id, 1, removed) == ErrorCode::VOLUME_NOT_FOUND,
+    Require(!reader.IsReadImageOnDisk(id) && reader.GetFileMetadata(id, 1, removed) == ErrorCode::VOLUME_NOT_FOUND,
             "unregister left a stale inode");
     RemoveImage(writer, id);
 }
@@ -675,6 +693,10 @@ void CheckAsyncCrossVolume(uint64_t small) {
         serial.SetReadReporter(&fifo);
         for (auto id : {firstVolume, middle, tail, small})
             Check(serial.RegisterReadImage(id, Image(id)), "register FIFO fixture");
+        Require(!serial.GetReadIndexCacheStats().peak_bytes, "registration mounted FIFO indexes");
+        FileMetadata probe;
+        for (auto id : {firstVolume, middle, tail})
+            Check(serial.GetFileMetadata(id, 8, probe), "mount cross-volume index");
         const auto cached = serial.GetReadIndexCacheStats();
         Require(cached.cached_images == 1 && cached.reserved_bytes == options.read_index_cache_bytes &&
                 cached.evictions == 2, "cross-volume table not charged");
@@ -864,6 +886,31 @@ void CheckReadShutdown(uint64_t first) {
             vm.SubmitRead(3, 55, 2) == ErrorCode::MANAGER_NOT_READY, "shutdown did not drain");
 }
 
+void CheckReadDuringRemoval(uint64_t first, uint64_t second) {
+    ReadReceiver reader;
+    VolumeManager vm(ReadOptions(1));
+    ConfigureDirectories(vm);
+    vm.SetReadReporter(&reader);
+    Check(vm.RegisterReadImage(first, Image(first)), "notify first image");
+    Check(vm.RegisterReadImage(second, Image(second)), "notify second image");
+    for (uint64_t task : {1, 3}) {
+        Check(vm.BeginReadImageRemoval(first), "gate image removal");
+        Check(vm.SubmitRead(task, first, 1), "arrive during unlink");
+        // 单工作线程处理完后一任务，确认前一任务已让出执行名额。
+        Check(vm.SubmitRead(task + 1, second, 999), "other image during unlink");
+        reader.Wait(task + 1, ErrorCode::INODE_NOT_FOUND);
+        Require(reader.requests.empty() && vm.IsReadImageOnDisk(first) &&
+                vm.SnapshotReadImageUsage().required.count(first), "premature disc request");
+        if (task == 3) {
+            Check(vm.UnregisterReadImage(first), "confirm removal");
+            reader.ExpectRequest(0, {first});
+        }
+        Check(vm.RegisterReadImage(first, Image(first)), "rollback or reload");
+        RemovePrepared(reader.Wait(task, ErrorCode::SUCCESS).prepared_path);
+    }
+    Require(reader.requests.size() == 1, "unexpected disc request after rollback");
+}
+
 void CheckReadIndexCache(uint64_t first, uint64_t second, uint64_t third) {
     auto options = ReadOptions(2);
     options.read_index_cache_bytes = 4 * sizeof(FileIndex);
@@ -873,12 +920,17 @@ void CheckReadIndexCache(uint64_t first, uint64_t second, uint64_t third) {
         FileMetadata meta;
         Check(vm.RegisterReadImage(first, Image(first)), "cache three records");
         Check(vm.RegisterReadImage(second, Image(second)), "cache fourth record");
+        Require(!vm.GetReadIndexCacheStats().peak_bytes, "notification reserved index memory");
+        Check(vm.GetFileMetadata(first, 2, meta), "mount first");
+        Check(vm.GetFileMetadata(second, 3, meta), "mount second");
         Check(vm.GetFileMetadata(first, 2, meta), "touch first");
-        Check(vm.RegisterReadImage(third, Image(third)), "evict second");
+        Check(vm.RegisterReadImage(third, Image(third)), "announce third");
+        Require(!vm.GetReadIndexCacheStats().evictions, "notification evicted an index");
+        Check(vm.GetFileMetadata(third, 5, meta), "evict second");
         auto stats = vm.GetReadIndexCacheStats();
         Require(stats.cached_images == 2 && stats.evictions == 1 &&
                 stats.reserved_bytes == options.read_index_cache_bytes &&
-                vm.GetRegisteredReadImageCount() == 3 && fs::exists(Image(second)) &&
+                vm.GetRegisteredReadImageCount() == 3 && vm.IsReadImageOnDisk(second) && fs::exists(Image(second)) &&
                 vm.RegisterReadImage(second, Image(second)) == ErrorCode::VOLUME_ALREADY_EXISTS,
                 "LRU eviction changed registration or image");
         Check(vm.GetFileMetadata(first, 1, meta), "retained hot index");
@@ -932,6 +984,7 @@ void CheckReadIndexCache(uint64_t first, uint64_t second, uint64_t third) {
         Check(vm.GetFileMetadata(second, 3, meta), "scan while busy");
         auto stats = vm.GetReadIndexCacheStats();
         Require(stats.bypasses == 1 && !stats.evictions && stats.cached_images == 1 &&
+                vm.BeginReadImageRemoval(first) == ErrorCode::VOLUME_BUSY &&
                 vm.UnregisterReadImage(first) == ErrorCode::VOLUME_BUSY, "evicted busy index");
         resume_read.set_value();
         RemovePrepared(reader.Wait(1, ErrorCode::SUCCESS).prepared_path);
@@ -941,6 +994,7 @@ void CheckReadIndexCache(uint64_t first, uint64_t second, uint64_t third) {
         Require(reader.requests.empty() && stats.rebuilds == 1 && stats.evictions == 1 &&
                 stats.peak_bytes <= stats.limit_bytes, "index eviction caused a disc load");
         Check(vm.RegisterReadImage(third, Image(third)), "add second small index");
+        Check(vm.GetFileMetadata(third, 5, meta), "mount second small index");
         Check(vm.GetFileMetadata(first, 2, meta), "reclaim two small indexes");
         stats = vm.GetReadIndexCacheStats();
         Require(stats.evictions == 3 && stats.cached_images == 1 && stats.reserved_bytes == stats.limit_bytes,
@@ -977,9 +1031,12 @@ void CheckReadIndexCache(uint64_t first, uint64_t second, uint64_t third) {
         bad.seekp(VOLUME_METADATA_SIZE + FILE_METADATA_BASE_SIZE);
         bad.write(reinterpret_cast<const char*>(&inode), sizeof(inode));
         bad.close();
-        Require(vm.RegisterReadImage(first, copy) == ErrorCode::INVALID_VOLUME_FORMAT &&
-                !vm.GetRegisteredReadImageCount(), "uncached registration ignored duplicate inode");
+        Check(vm.RegisterReadImage(first, copy), "notify duplicate inode fixture");
+        FileMetadata probe;
+        Require(vm.GetFileMetadata(first, 1, probe) == ErrorCode::INVALID_VOLUME_FORMAT &&
+                vm.IsReadImageOnDisk(first), "uncached mount ignored duplicate inode");
         fs::remove(copy);
+        Check(vm.UnregisterReadImage(first), "drop duplicate inode fixture");
         Check(vm.RegisterReadImage(first, Image(first)), "register oversized index");
         std::string path;
         Check(vm.ReadFile(first, 2, path), "restore without caching");
@@ -1013,6 +1070,7 @@ void CheckAsyncReads() {
         Check(writer.ForceSeal(), "seal third fixture");
         third = AssembleLocal(writer);
     }
+    CheckReadDuringRemoval(first, second);
     CheckReadIndexCache(first, second, third);
     CheckReadDispatch(first, second);
     CheckParallelReads(first);
@@ -1130,9 +1188,13 @@ void CheckMetadata() {
     corrupt.seekp(64 + FILE_METADATA_FIXED_SIZE);
     corrupt.write(reinterpret_cast<const char*>(&bad), sizeof(bad));
     corrupt.close();
-    Require(vm.RegisterReadImage(id, image) == ErrorCode::INVALID_VOLUME_FORMAT &&
-            vm.SnapshotReadImageUsage().busy.empty() && !vm.GetRegisteredReadImageCount(),
-            "mount accepted out-of-bounds opaque field");
+    Check(vm.RegisterReadImage(id, image), "notify corrupt fixture");
+    Require(vm.GetFileMetadata(id, 5, decoded) == ErrorCode::INVALID_VOLUME_FORMAT &&
+            vm.SnapshotReadImageUsage().busy.empty() && vm.IsReadImageOnDisk(id) &&
+            !vm.GetReadIndexCacheStats().reserved_bytes, "mount accepted out-of-bounds opaque field");
+    Require(vm.ReadAllInodesAndDirectories(id, output) == ErrorCode::INVALID_VOLUME_FORMAT &&
+            !summary.empty() && fs::file_size(output) == summary.size(), "failed mount truncated prior export");
+    Check(vm.UnregisterReadImage(id), "drop corrupt fixture");
 }
 
 // 用小样本覆盖写缓存边界、后续分组出错时的回滚和同一组 inode 重试。

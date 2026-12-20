@@ -85,8 +85,8 @@ struct FileReadTask::State {
         for (size_t i = 0; i < parts.size(); ++i) {
             if (parts[i].done) continue;
             const auto id = parts[i].id;
-            const auto it = images.images.find(id);
-            if (it == images.images.end()) continue;
+            const auto it = images.disk_images.find(id);
+            if (it == images.disk_images.end() || it->second.removing) continue;
             selected.emplace(i, it->second, images, id);
             return;
         }
@@ -314,7 +314,7 @@ ErrorCode VolumeManager::AdvanceRead(FileReadTask& task, std::string& output) tr
     auto& state = *task.state_;
     if (!state.initialized) {
         std::lock_guard<std::mutex> lock(read_images_->mutex);
-        if (!read_images_->images.count(state.entry.volume_id)) return ErrorCode::VOLUME_NOT_FOUND;
+        if (!read_images_->AvailableLocked(state.entry.volume_id)) return ErrorCode::VOLUME_NOT_FOUND;
     }
     // 等到至少有一帧额度后才持有镜像引用。查到入口记录后按可用额度补足窗口。
     struct Reservation {
@@ -368,7 +368,7 @@ ErrorCode VolumeManager::AdvanceRead(FileReadTask& task, std::string& output) tr
         // 解码期间可能又有卷登记，在报告缺卷前重新核对。
         std::lock_guard<std::mutex> lock(read_images_->mutex);
         if (std::none_of(state.parts.begin(), state.parts.end(), [&](const Part& part) {
-                return !part.done && read_images_->images.count(part.id);
+                return !part.done && read_images_->AvailableLocked(part.id);
             })) return ErrorCode::VOLUME_NOT_FOUND;
     }
 } catch (const std::bad_alloc&) {
@@ -384,11 +384,14 @@ bool VolumeManager::IndexReadWaitersLocked(AsyncRead& task) {
     bool ready = false;
     for (const auto& part : task.progress.state_->parts) {
         if (part.done) continue;
-        if (read_images_->images.count(part.id)) {
+        const auto it = read_images_->disk_images.find(part.id);
+        const bool missing = it == read_images_->disk_images.end();
+        if (!missing && !it->second.removing) {
             ready = true;
             continue;
         }
-        AddReadWaiterLocked(task, part.id);
+        // 正在逐出的卷只排队等通知。删除成功才申请调卷，回滚时直接续读。
+        AddReadWaiterLocked(task, part.id, missing);
     }
     return ready;
 }

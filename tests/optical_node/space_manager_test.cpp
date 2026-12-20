@@ -51,7 +51,8 @@ struct Workspace {
     fs::path image;
     fs::path temp;
     volumemanager::ReadImageUsageSnapshot usage;
-    std::vector<uint64_t> unregistered;
+    std::vector<uint64_t> attempts, arrived, removed;
+    uint64_t reject_arrival = 0;
     uint64_t raced = 0;
     uint64_t error = 0;
     int snapshots = 0;
@@ -60,9 +61,19 @@ struct Workspace {
         return {
             [this] { ++snapshots; return usage; },
             [this](uint64_t id) {
-                unregistered.push_back(id);
+                attempts.push_back(id);
                 if (id == raced) return ErrorCode::VOLUME_BUSY;
                 return id == error ? ErrorCode::IO_ERROR : ErrorCode::SUCCESS;
+            },
+            [this](uint64_t id, const std::string& path) {
+                CHECK(fs::exists(path));
+                if (reject_arrival == id) return ErrorCode::OUT_OF_MEMORY;
+                arrived.push_back(id);
+                return ErrorCode::SUCCESS;
+            },
+            [this](uint64_t id) {
+                removed.push_back(id);
+                return ErrorCode::SUCCESS;
             }
         };
     }
@@ -191,7 +202,7 @@ void CapacityAndLru() {
     CHECK(space.CheckWriteBundleCapacity(bundle.string()) == ErrorCode::SUCCESS);
     CHECK(space.SnapshotImageEntries().size() == 3);
     CHECK(space.AdoptWriteBundle(13, bundle.string()) == ErrorCode::SUCCESS);
-    CHECK(w.snapshots == 1 && w.unregistered == (std::vector<uint64_t>{11, 12}));
+    CHECK(w.snapshots == 1 && w.attempts == (std::vector<uint64_t>{11, 12}));
     CHECK(fs::exists(w.image / a.filename()));
     CHECK(!fs::exists(w.image / b.filename()) && !fs::exists(w.image / c.filename()));
     CheckStats(space, 1, 1, read, write);
@@ -270,18 +281,18 @@ void UsageAndBestFit() {
     CHECK(space.SetCapacityInBytes(capacity) == ErrorCode::SUCCESS);
     for (auto& path : {small, large, best, wanted, active})
         CHECK(space.MoveFrom(path.string(), ImageCategory::READ) == ErrorCode::SUCCESS);
-    CHECK(w.snapshots == 0 && w.unregistered.empty());
+    CHECK(w.snapshots == 0 && w.attempts.empty());
     w.usage.required = {4, 5, 999};
     w.usage.busy = {5};
     CHECK(space.MoveFrom(incoming.string(), ImageCategory::READ) == ErrorCode::SUCCESS);
-    CHECK(w.snapshots == 1 && w.unregistered == std::vector<uint64_t>{3});
+    CHECK(w.snapshots == 1 && w.attempts == std::vector<uint64_t>{3});
     CHECK(!fs::exists(w.image / best.filename()) && fs::exists(w.image / small.filename()));
     CHECK(fs::exists(w.image / large.filename()) && fs::exists(w.image / wanted.filename()));
     w.usage.busy = {1, 2, 5, 6};
     CHECK(space.RemoveSingleReadImage() == ErrorCode::SUCCESS);
-    CHECK(w.snapshots == 2 && w.unregistered.back() == 4);
+    CHECK(w.snapshots == 2 && w.attempts.back() == 4);
     CHECK(space.RemoveSingleReadImage() == ErrorCode::VOLUME_BUSY);
-    CHECK(w.snapshots == 3 && w.unregistered.size() == 2);
+    CHECK(w.snapshots == 3 && w.attempts.size() == 2);
 }
 
 void UsageRaceAndRollback() {
@@ -294,28 +305,38 @@ void UsageRaceAndRollback() {
     CHECK(space.MoveFrom(b.string(), ImageCategory::READ) == ErrorCode::SUCCESS);
     w.usage.busy = {1, 2};
     CHECK(space.MoveFrom(c.string(), ImageCategory::READ) == ErrorCode::VOLUME_BUSY);
-    CHECK(w.snapshots == 1 && w.unregistered.empty() && fs::exists(c));
+    CHECK(w.snapshots == 1 && w.attempts.empty() && fs::exists(c));
     CheckStats(space, 2, 0, 2 * bytes, 0);
     w.usage.busy.clear();
     w.raced = 1;
     w.error = 2;
     CHECK(space.MoveFrom(c.string(), ImageCategory::READ) == ErrorCode::IO_ERROR);
-    CHECK(w.snapshots == 2 && w.unregistered == (std::vector<uint64_t>{1, 2}));
+    CHECK(w.snapshots == 2 && w.attempts == (std::vector<uint64_t>{1, 2}));
     CHECK(fs::exists(w.image / a.filename()) && fs::exists(w.image / b.filename()) && fs::exists(c));
     CheckStats(space, 2, 0, 2 * bytes, 0);
     w.error = 0;
     CHECK(space.MoveFrom(c.string(), ImageCategory::READ) == ErrorCode::SUCCESS);
-    CHECK(w.snapshots == 3 && w.unregistered == (std::vector<uint64_t>{1, 2, 1, 2}));
+    CHECK(w.snapshots == 3 && w.attempts == (std::vector<uint64_t>{1, 2, 1, 2}));
     CHECK(fs::exists(w.image / a.filename()) && !fs::exists(w.image / b.filename()));
-    // 模拟注销成功、unlink 失败。空间表仍应保留原条目。
+    CHECK(w.removed == std::vector<uint64_t>{2});
+    CHECK(w.arrived == (std::vector<uint64_t>{1, 2, 3}));
+    // 模拟复核成功但 unlink 失败。通知原卷恢复可读，不发移除通知。
     fs::rename(w.image / a.filename(), a);
     fs::create_directory(w.image / a.filename());
     w.raced = 0;
     CHECK(space.RemoveSingleReadImage() == ErrorCode::IO_ERROR);
     CheckStats(space, 2, 0, 2 * bytes, 0);
+    CHECK(w.removed == std::vector<uint64_t>{2});
+    CHECK(w.arrived == (std::vector<uint64_t>{1, 2, 3, 1}));
     fs::remove(w.image / a.filename());
     fs::rename(a, w.image / a.filename());
     CHECK(space.RemoveSingleReadImage() == ErrorCode::SUCCESS);
+    CheckStats(space, 1, 0, bytes, 0);
+    CHECK(w.removed == (std::vector<uint64_t>{2, 1}));
+    w.reject_arrival = 4;
+    const auto d = w.ReadImage(4);
+    CHECK(space.MoveFrom(d.string(), ImageCategory::READ) == ErrorCode::OUT_OF_MEMORY);
+    CHECK(fs::exists(d) && !fs::exists(w.image / d.filename()));
     CheckStats(space, 1, 0, bytes, 0);
 }
 
@@ -329,10 +350,10 @@ void SharedReadUsage() {
     CHECK(space.MoveFrom(b.string(), ImageCategory::READ) == ErrorCode::SUCCESS);
     w.usage.busy = {2};
     CHECK(space.MoveFrom(c.string(), ImageCategory::READ) == ErrorCode::VOLUME_BUSY);
-    CHECK(w.unregistered.empty() && fs::exists(w.image / a.filename()));
+    CHECK(w.attempts.empty() && fs::exists(w.image / a.filename()));
     w.usage.busy.clear();
     CHECK(space.MoveFrom(c.string(), ImageCategory::READ) == ErrorCode::SUCCESS);
-    CHECK(w.snapshots == 2 && w.unregistered == (std::vector<uint64_t>{1, 2}));
+    CHECK(w.snapshots == 2 && w.attempts == (std::vector<uint64_t>{1, 2}));
     CheckStats(space, 1, 0, Allocated(w.image / c.filename()), 0);
 }
 
@@ -380,6 +401,16 @@ void Recovery() {
     CHECK(snapshot[2].volume_id == 23 && snapshot[2].category == ImageCategory::WRITE);
     CHECK(space.SetCapacityInBytes(1ULL << 20) == ErrorCode::SUCCESS);
     CHECK(space.AdoptWriteBundle(21, (w.temp / "21").string()) == ErrorCode::SUCCESS);
+    // 启动扫描后按快照重新分类。通知新镜像失败必须恢复旧驻留和空间表。
+    CHECK(w.arrived == (std::vector<uint64_t>{22, 22}));
+    const auto extra = w.image / "volume_26.vimg";
+    std::ofstream(extra) << "another image";
+    w.reject_arrival = 26;
+    CHECK(space.RebuildManagementTable({{22, ImageCategory::WRITE}}) == ErrorCode::OUT_OF_MEMORY);
+    CHECK(w.removed == std::vector<uint64_t>{22});
+    CHECK(w.arrived == (std::vector<uint64_t>{22, 22, 22}));
+    CHECK(space.GetWriteImageCount() == 2);
+    fs::remove(extra);
     std::ofstream(w.image / "volume_21.vimg") << "conflict";
     CHECK(space.RebuildManagementTable() == ErrorCode::VOLUME_ALREADY_EXISTS);
     CheckStats(space, 1, 2, Allocated(w.image / "volume_22.vimg"),

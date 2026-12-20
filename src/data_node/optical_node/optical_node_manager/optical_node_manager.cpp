@@ -1181,6 +1181,8 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
             auto* vm = volume_manager.get();
             space_manager::SpaceManager::ReadImageCallbacks callbacks{
                 [vm] { return vm->SnapshotReadImageUsage(); },
+                [vm](uint64_t id) { return vm->BeginReadImageRemoval(id); },
+                [vm](uint64_t id, const std::string& path) { return vm->RegisterReadImage(id, path); },
                 [vm](uint64_t id) { return vm->UnregisterReadImage(id); }
             };
             auto space_manager = std::make_unique<space_manager::SpaceManager>(image_dir_, std::move(callbacks));
@@ -3152,30 +3154,18 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
     volumemanager::ErrorCode OpticalNodeManager::ReadCachedFile(
         uint64_t volume_id, uint64_t inode_id, std::string& output_path) {
         using volumemanager::ErrorCode;
-        // 目录共享锁只保护登记和 LRU 更新。实际解码由每卷使用引用保护。
-        const auto register_image = [&] {
-            struct Unlock {
-                space_manager::SpaceManager& space;
-                ~Unlock() { space.ReadUnlock(); }
-            };
+        // 启动恢复和移入时已通知磁盘驻留。目录锁只保护 LRU 更新，解码由卷使用引用保护。
+        space_manager_->ReadLock();
+        const bool resident = volume_manager_->IsReadImageOnDisk(volume_id);
+        if (resident) space_manager_->Touch(volume_id);
+        space_manager_->ReadUnlock();
+        auto ret = resident ? volume_manager_->ReadFile(volume_id, inode_id, output_path)
+                            : ErrorCode::FILE_NOT_FOUND;
+        if (ret == ErrorCode::VOLUME_NOT_FOUND) {
+            // 查询与首次取得使用引用之间允许逐出，只有入口卷确实被移走才重新调卷。
             space_manager_->ReadLock();
-            Unlock guard{*space_manager_};
-            if (!space_manager_->HasImage(volume_id)) return ErrorCode::FILE_NOT_FOUND;
-            const auto path = image_dir_ + "volume_" + std::to_string(volume_id) + ".vimg";
-            const auto ret = volume_manager_->RegisterReadImage(volume_id, path);
-            if (ret != ErrorCode::SUCCESS && ret != ErrorCode::VOLUME_ALREADY_EXISTS) return ret;
-            space_manager_->Touch(volume_id);
-            return ErrorCode::SUCCESS;
-        };
-        auto ret = register_image();
-        if (ret == ErrorCode::SUCCESS) {
-            ret = volume_manager_->ReadFile(volume_id, inode_id, output_path);
-            if (ret == ErrorCode::VOLUME_NOT_FOUND) {
-                // 登记与首次取得使用引用之间允许逐出，只有入口卷确实被移走才重新调卷。
-                space_manager_->ReadLock();
-                if (!space_manager_->HasImage(volume_id)) ret = ErrorCode::FILE_NOT_FOUND;
-                space_manager_->ReadUnlock();
-            }
+            if (!volume_manager_->IsReadImageOnDisk(volume_id)) ret = ErrorCode::FILE_NOT_FOUND;
+            space_manager_->ReadUnlock();
         }
         {
             std::lock_guard<std::mutex> lock(archive_backpressure_mutex_);

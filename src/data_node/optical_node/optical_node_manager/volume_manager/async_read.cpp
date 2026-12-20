@@ -54,7 +54,8 @@ ErrorCode VolumeManager::SubmitRead(uint64_t task_id, uint64_t volume_id, uint64
         }
         read_tasks_.emplace(task_id, task);
         // 缺卷时只有首个任务需要发起申请，后续任务直接等卷，不占用读池名额。
-        if (!IndexReadWaitersLocked(*task) && volume_waiters_.at(volume_id).size() > 1) {
+        if (!IndexReadWaitersLocked(*task) &&
+            (!pending_read_volumes_.count(volume_id) || volume_waiters_.at(volume_id).size() > 1)) {
             task->phase = AsyncRead::Phase::WaitingVolume;
             read_inflight_.splice(read_inflight_.end(), read_dispatch_queue_, task);
         }
@@ -122,12 +123,12 @@ void VolumeManager::YieldReadLocked(AsyncRead& task, bool waiting) {
     }
 }
 
-void VolumeManager::AddReadWaiterLocked(AsyncRead& task, uint64_t id) {
+void VolumeManager::AddReadWaiterLocked(AsyncRead& task, uint64_t id, bool missing) {
     if (task.waiting_on.count(id)) return;
     auto [it, first] = volume_waiters_.try_emplace(id);
     auto& waiters = it->second;
     try {
-        if (first) pending_read_volumes_.insert(id);
+        if (first && missing) pending_read_volumes_.insert(id);
         waiters.push_back(task.report.task_id);
         task.waiting_on.emplace(id, std::prev(waiters.end()));
     } catch (...) {
@@ -290,7 +291,7 @@ ErrorCode VolumeManager::NotifyVolumeLoadFailed(uint64_t id, ErrorCode error) {
     std::lock_guard<std::mutex> lock(read_mutex_);
     {
         std::lock_guard<std::mutex> images_lock(read_images_->mutex);
-        if (read_images_->images.count(id)) return ErrorCode::VOLUME_ALREADY_EXISTS;
+        if (read_images_->disk_images.count(id)) return ErrorCode::VOLUME_ALREADY_EXISTS;
     }
     if (!loading_volumes_.count(id)) return ErrorCode::VOLUME_NOT_FOUND;
     return ResolveReadVolumeLocked(id, error);

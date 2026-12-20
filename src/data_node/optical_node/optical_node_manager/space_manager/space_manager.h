@@ -111,9 +111,11 @@ struct ImageDirStats {
 class SpaceManager {
 public:
     // 在目录独占锁内调用。回调仅访问卷管理器的内存状态，禁止回调本管理器。
-    // 同卷登记须持目录共享锁，与注销至 unlink 的整个区间互斥。
+    // 先禁止新读，unlink 成功后通知移除，失败则重新通知原路径仍驻留。
     struct ReadImageCallbacks {
         std::function<volumemanager::ReadImageUsageSnapshot()> snapshot;
+        std::function<volumemanager::ErrorCode(uint64_t)> begin_remove;
+        std::function<volumemanager::ErrorCode(uint64_t, const std::string&)> register_image;
         std::function<volumemanager::ErrorCode(uint64_t)> unregister_image;
     };
 

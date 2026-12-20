@@ -59,7 +59,7 @@ const char* GetErrorMessage(ErrorCode code) {
         case ErrorCode::SLICE_REQUIRED:
             return "文件需要分片采集";
         case ErrorCode::VOLUME_BUSY:
-            return "卷镜像正在登记或使用中";
+            return "卷镜像正在使用或逐出中";
         case ErrorCode::TASK_CANCELLED:
             return "读取任务已取消";
         default:

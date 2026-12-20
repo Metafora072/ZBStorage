@@ -58,6 +58,7 @@ VolumeManagerOptions ScaledOptions() {
     opts.slices.slice_bytes = ScaleBytes(opts.slices.slice_bytes);
     opts.slices.threshold_bytes = ScaleBytes(opts.slices.threshold_bytes);
     opts.max_raw_cache_bytes = ScaleBytes(opts.max_raw_cache_bytes);
+    opts.read_index_cache_bytes = ScaleBytes(opts.read_index_cache_bytes);
     opts.processing_bytes = ScaleBytes(cacheBytes + ZSTD_compressBound(cacheBytes));
     opts.read_processing_bytes = ScaleBytes(opts.read_worker_thread_count *
         (FrameDecodeOptions::header_bytes + FrameDecodeOptions::buffer_limit));
@@ -636,7 +637,9 @@ void CheckReadFailures(uint64_t id, uint64_t raw) {
 void CheckAsyncCrossVolume(uint64_t small) {
     Receiver pack;
     ReadReceiver reader;
-    VolumeManager vm(ReadOptions(2));
+    auto scan_options = ReadOptions(2);
+    scan_options.read_index_cache_bytes = sizeof(FileIndex); // 尾卷的卷表使其超出预算
+    VolumeManager vm(scan_options);
     ConfigureDirectories(vm);
     vm.SetPackReporter(&pack);
     vm.SetReadReporter(&reader);
@@ -665,17 +668,24 @@ void CheckAsyncCrossVolume(uint64_t small) {
             order.push_back(report.task_id);
             return ErrorCode::SUCCESS;
         };
-        VolumeManager serial(ReadOptions(1));
+        auto options = ReadOptions(1);
+        options.read_index_cache_bytes = sizeof(FileIndex) + 3 * sizeof(uint64_t);
+        VolumeManager serial(options);
         ConfigureDirectories(serial);
         serial.SetReadReporter(&fifo);
         for (auto id : {firstVolume, middle, tail, small})
             Check(serial.RegisterReadImage(id, Image(id)), "register FIFO fixture");
+        const auto cached = serial.GetReadIndexCacheStats();
+        Require(cached.cached_images == 1 && cached.reserved_bytes == options.read_index_cache_bytes &&
+                cached.evictions == 2, "cross-volume table not charged");
         PauseRead(serial, tail, 8);
         Check(serial.SubmitRead(2, small, 1), "queue short read");
         resume_read.set_value();
         const auto short_read = fifo.Wait(2, ErrorCode::SUCCESS);
         const auto long_read = fifo.Wait(1, ErrorCode::SUCCESS);
         Require(order == std::vector<uint64_t>{2, 1}, "cross-volume file monopolized worker");
+        Require(fifo.requests.empty() && serial.GetRegisteredReadImageCount() == 4 &&
+                serial.GetReadIndexCacheStats().rebuilds == 2, "cold volume prompted another disc load");
         Verify(long_read.prepared_path, "input/three", 8, tail, frames);
         fs::remove_all(long_read.prepared_path);
         fs::remove(short_read.prepared_path);
@@ -685,6 +695,8 @@ void CheckAsyncCrossVolume(uint64_t small) {
     reader.ExpectRequest(0, {tail});
     Check(vm.RegisterReadImage(tail, Image(tail)), "load tail");
     reader.ExpectRequest(1, {firstVolume, middle});
+    Require(!vm.GetReadIndexCacheStats().reserved_bytes && vm.GetReadIndexCacheStats().bypasses == 1,
+            "uncached volume table leaked a reservation");
     Check(vm.NotifyVolumeLoadFailed(middle, ErrorCode::READ_FAILED), "fail partial restore");
     reader.Wait(1, ErrorCode::READ_FAILED);
     Require(fs::is_empty("read") && vm.SnapshotReadImageUsage().required.empty(), "partial restore leaked");
@@ -852,8 +864,136 @@ void CheckReadShutdown(uint64_t first) {
             vm.SubmitRead(3, 55, 2) == ErrorCode::MANAGER_NOT_READY, "shutdown did not drain");
 }
 
+void CheckReadIndexCache(uint64_t first, uint64_t second, uint64_t third) {
+    auto options = ReadOptions(2);
+    options.read_index_cache_bytes = 4 * sizeof(FileIndex);
+    {
+        VolumeManager vm(options);
+        ConfigureDirectories(vm);
+        FileMetadata meta;
+        Check(vm.RegisterReadImage(first, Image(first)), "cache three records");
+        Check(vm.RegisterReadImage(second, Image(second)), "cache fourth record");
+        Check(vm.GetFileMetadata(first, 2, meta), "touch first");
+        Check(vm.RegisterReadImage(third, Image(third)), "evict second");
+        auto stats = vm.GetReadIndexCacheStats();
+        Require(stats.cached_images == 2 && stats.evictions == 1 &&
+                stats.reserved_bytes == options.read_index_cache_bytes &&
+                vm.GetRegisteredReadImageCount() == 3 && fs::exists(Image(second)) &&
+                vm.RegisterReadImage(second, Image(second)) == ErrorCode::VOLUME_ALREADY_EXISTS,
+                "LRU eviction changed registration or image");
+        Check(vm.GetFileMetadata(first, 1, meta), "retained hot index");
+        Require(!vm.GetReadIndexCacheStats().rebuilds, "wrong eviction order");
+
+        std::promise<void> start;
+        auto gate = start.get_future().share();
+        std::vector<std::future<ErrorCode>> readers;
+        for (int i = 0; i < 16; ++i) {
+            readers.push_back(std::async(std::launch::async, [&, gate] {
+                FileMetadata result;
+                gate.wait();
+                return vm.GetFileMetadata(second, 3, result);
+            }));
+        }
+        start.set_value();
+        for (auto& reader : readers) Check(reader.get(), "concurrent index rebuild");
+        stats = vm.GetReadIndexCacheStats();
+        Require(stats.rebuilds == 1 && stats.evictions == 2 && stats.peak_bytes == stats.limit_bytes,
+                "cold readers duplicated rebuild or overcharged index");
+
+        fs::rename(Image(third), Image(third) + ".away");
+        Require(vm.GetFileMetadata(third, 5, meta) == ErrorCode::FILE_NOT_FOUND &&
+                vm.GetReadIndexCacheStats().reserved_bytes == sizeof(FileIndex) &&
+                vm.SnapshotReadImageUsage().busy.empty(), "failed rebuild leaked budget or busy pin");
+        fs::rename(Image(third) + ".away", Image(third));
+        std::string path;
+        Check(vm.ReadAllInodesAndDirectories(third, path), "retry cold export");
+        Require(fs::file_size(path) && vm.GetReadIndexCacheStats().rebuilds == 2, "cold export lost data");
+        fs::remove(path);
+        Check(vm.GetFileMetadata(third, 5, meta), "opaque metadata after eviction");
+        Require(meta.global_metadata == ArchiveBytes(5), "cold index lost global metadata");
+        Check(vm.ReadFile(first, 1, path), "sync rebuild");
+        Verify(path, "input/one", 1, first, 1);
+        RemovePrepared(path);
+        for (auto id : {first, second, third}) Check(vm.UnregisterReadImage(id), "drop cold or hot image");
+        stats = vm.GetReadIndexCacheStats();
+        Require(!stats.reserved_bytes && !stats.cached_images && !vm.GetRegisteredReadImageCount(),
+                "unregister leaked index");
+    }
+    {
+        options.read_index_cache_bytes = 3 * sizeof(FileIndex);
+        ReadReceiver reader;
+        VolumeManager vm(options);
+        ConfigureDirectories(vm);
+        vm.SetReadReporter(&reader);
+        Check(vm.RegisterReadImage(first, Image(first)), "fill busy index cache");
+        PauseRead(vm, first);
+        Check(vm.RegisterReadImage(second, Image(second)), "register while full");
+        FileMetadata meta;
+        Check(vm.GetFileMetadata(second, 3, meta), "scan while busy");
+        auto stats = vm.GetReadIndexCacheStats();
+        Require(stats.bypasses == 1 && !stats.evictions && stats.cached_images == 1 &&
+                vm.UnregisterReadImage(first) == ErrorCode::VOLUME_BUSY, "evicted busy index");
+        resume_read.set_value();
+        RemovePrepared(reader.Wait(1, ErrorCode::SUCCESS).prepared_path);
+        Check(vm.SubmitRead(2, second, 3), "async rebuild after busy");
+        RemovePrepared(reader.Wait(2, ErrorCode::SUCCESS).prepared_path);
+        stats = vm.GetReadIndexCacheStats();
+        Require(reader.requests.empty() && stats.rebuilds == 1 && stats.evictions == 1 &&
+                stats.peak_bytes <= stats.limit_bytes, "index eviction caused a disc load");
+        Check(vm.RegisterReadImage(third, Image(third)), "add second small index");
+        Check(vm.GetFileMetadata(first, 2, meta), "reclaim two small indexes");
+        stats = vm.GetReadIndexCacheStats();
+        Require(stats.evictions == 3 && stats.cached_images == 1 && stats.reserved_bytes == stats.limit_bytes,
+                "multi-index reclamation");
+        std::vector<std::future<void>> queries;
+        for (int i = 0; i < 8; ++i) {
+            queries.push_back(std::async(std::launch::async, [&, i] {
+                for (int n = 0; n < 50; ++n) {
+                    const int k = (i + n) % 3;
+                    const auto volume = k == 0 ? first : k == 1 ? second : third;
+                    const uint64_t inode = k == 0 ? 1 : k == 1 ? 3 : 5;
+                    FileMetadata item;
+                    Check(vm.GetFileMetadata(volume, inode, item), "parallel eviction and lookup");
+                    Require(item.inode_id == inode && item.volume_id == volume, "wrong record after eviction");
+                }
+            }));
+        }
+        for (auto& query : queries) query.get();
+        stats = vm.GetReadIndexCacheStats();
+        Require(stats.peak_bytes <= stats.limit_bytes && vm.SnapshotReadImageUsage().busy.empty() &&
+                vm.GetRegisteredReadImageCount() == 3, "parallel eviction leaked memory or pins");
+    }
+    {
+        options.read_index_cache_bytes = 1;
+        VolumeManager vm(options);
+        ConfigureDirectories(vm);
+        const auto copy = Image(first) + ".duplicate";
+        fs::copy_file(Image(first), copy);
+        // 三条定长记录均无归档字节和卷表。让第二条与第一条 inode 相同。
+        std::fstream bad(copy, std::ios::binary | std::ios::in | std::ios::out);
+        uint64_t inode;
+        bad.seekg(VOLUME_METADATA_SIZE);
+        bad.read(reinterpret_cast<char*>(&inode), sizeof(inode));
+        bad.seekp(VOLUME_METADATA_SIZE + FILE_METADATA_BASE_SIZE);
+        bad.write(reinterpret_cast<const char*>(&inode), sizeof(inode));
+        bad.close();
+        Require(vm.RegisterReadImage(first, copy) == ErrorCode::INVALID_VOLUME_FORMAT &&
+                !vm.GetRegisteredReadImageCount(), "uncached registration ignored duplicate inode");
+        fs::remove(copy);
+        Check(vm.RegisterReadImage(first, Image(first)), "register oversized index");
+        std::string path;
+        Check(vm.ReadFile(first, 2, path), "restore without caching");
+        Verify(path, "input/two", 2, first, 1);
+        RemovePrepared(path);
+        FileMetadata meta;
+        Require(vm.GetFileMetadata(first, 999, meta) == ErrorCode::INODE_NOT_FOUND, "missing inode in scan");
+        const auto stats = vm.GetReadIndexCacheStats();
+        Require(!stats.peak_bytes && !stats.cached_images && stats.bypasses == 2, "oversized index allocated");
+    }
+}
+
 void CheckAsyncReads() {
-    uint64_t first, second;
+    uint64_t first, second, third;
     {
         VolumeManager writer(ReadOptions(1));
         ConfigureDirectories(writer);
@@ -868,7 +1008,12 @@ void CheckAsyncReads() {
         Check(writer.AddFileToCollect("multi", 3), "collect multi-frame file");
         Check(writer.ForceSeal(), "seal multi-frame file");
         second = AssembleLocal(writer);
+        Check(writer.UnregisterReadImage(second), "release second fixture");
+        Check(writer.AddFileToCollect("one", 5, ArchiveBytes(5)), "collect third index");
+        Check(writer.ForceSeal(), "seal third fixture");
+        third = AssembleLocal(writer);
     }
+    CheckReadIndexCache(first, second, third);
     CheckReadDispatch(first, second);
     CheckParallelReads(first);
     CheckReadFailures(second, first);
@@ -2098,6 +2243,13 @@ void Restore(VolumeManager& vm, bool cross, size_t count) {
         std::cout << "max_offset_bytes=" << maxOffset << "\n";
     }
     Require(fs::is_empty("tmp"), "unexpected local copy of mounted image");
+    const auto index = vm.GetReadIndexCacheStats();
+    Require(index.peak_bytes <= index.limit_bytes, "index cache exceeded its budget");
+    if (scaled && !cross) {
+        Require(index.reserved_bytes == count * sizeof(FileIndex), "wrong index accounting");
+        std::cout << "index_cache_bytes=" << index.reserved_bytes << " index_limit_bytes="
+                  << index.limit_bytes << "\n";
+    }
     for (auto id : vm.GetRegisteredReadImageIds()) {
         RemoveImage(vm, id);
         Require(!fs::exists(Image(id)), "image not deleted");

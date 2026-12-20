@@ -158,6 +158,7 @@ struct VolumeManagerOptions {
     size_t read_worker_thread_count = 16;
     size_t read_slice_window = 4;        // 单文件并行解码帧数，0 使用默认值，最多占满读线程池
     uint64_t read_processing_bytes = 0;  // 读侧帧头及流式输入、输出缓冲总额，0 按读池大小选择
+    uint64_t read_index_cache_bytes = 256ULL << 20; // 读镜像文件索引总预算，0 仅扫描磁盘元数据
 };
 
 class VolumeManager;
@@ -374,8 +375,9 @@ public:
     ErrorCode ReadAllInodesAndDirectories(uint64_t volume_id,
                                            std::string& output_path);
 
-    // 校验卷号和文件内容后发布只读索引，文件归上层管理。
+    // 登记后保留路径和卷头，文件索引按预算缓存。淘汰索引不会注销镜像。
     ErrorCode RegisterReadImage(uint64_t volume_id, const std::string& image_path);
+    ReadIndexCacheStats GetReadIndexCacheStats() const;
     ReadImageUsageSnapshot SnapshotReadImageUsage() const;
     // 仅撤销登记。正在登记或使用时返回 VOLUME_BUSY，空闲的有效卷号允许重复注销。
     ErrorCode UnregisterReadImage(uint64_t volume_id);

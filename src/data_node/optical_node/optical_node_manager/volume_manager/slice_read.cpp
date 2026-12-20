@@ -111,29 +111,27 @@ struct FileReadTask::State {
         }
     }
 
-    ErrorCode Initialize(ReadImageRegistry& images, uint64_t task_id) {
-        {
+    ErrorCode Initialize(ReadImageRegistry& images, const ReadImageRegistry::Image& image,
+                         uint64_t task_id, const std::atomic<ErrorCode>* failure = nullptr) {
+        FileIndex record;
+        auto ret = images.Lookup(image, entry.inode_id, record, failure);
+        if (ret != ErrorCode::SUCCESS) return ret;
+        entry = std::move(record);
+        if (entry.volume_table.empty()) {
+            if (entry.file_size != entry.total_file_size || entry.slice_start != 0)
+                return ErrorCode::INVALID_PARAMETER;
+        } else {
+            // 入口尾卷已有一份需求。逐项登记前卷，异常退出时 parts 始终对应已计数的卷。
+            parts.reserve(entry.volume_table.size());
             std::lock_guard<std::mutex> lock(images.mutex);
-            const auto volume = images.images.find(entry.volume_id);
-            if (volume == images.images.end()) return ErrorCode::VOLUME_NOT_FOUND;
-            const auto it = volume->second.files.find(entry.inode_id);
-            if (it == volume->second.files.end()) return ErrorCode::INODE_NOT_FOUND;
-            entry = it->second;
-            if (entry.volume_table.empty()) {
-                if (entry.file_size != entry.total_file_size || entry.slice_start != 0)
-                    return ErrorCode::INVALID_PARAMETER;
-            } else {
-                // 入口尾卷已有一份需求。逐项登记前卷，异常退出时 parts 始终对应已计数的卷。
-                parts.reserve(entry.volume_table.size());
-                for (auto id : entry.volume_table) {
-                    if (id == entry.volume_id) continue;
-                    ++images.usage[id].required;
-                    parts.push_back({id});
-                }
-                std::rotate(parts.begin(), parts.begin() + 1, parts.end());
+            for (auto id : entry.volume_table) {
+                if (id == entry.volume_id) continue;
+                ++images.usage[id].required;
+                parts.push_back({id});
             }
+            std::rotate(parts.begin(), parts.begin() + 1, parts.end());
         }
-        auto ret = slices.Open(root, task_id, entry);
+        ret = slices.Open(root, task_id, entry);
         initialized = ret == ErrorCode::SUCCESS;
         return ret;
     }
@@ -245,9 +243,16 @@ struct FileReadTask::State {
 
     ErrorCode ReadPart(size_t i, const ReadImageRegistry::Image& image, ReadImageRegistry& images,
                        ThreadPool& pool, size_t window, FrameDecodeOptions options) {
-        const auto it = image.files.find(entry.inode_id);
-        if (it == image.files.end() || !ValidPart(i, it->second)) return ErrorCode::INVALID_VOLUME_FORMAT;
-        const auto& m = it->second;
+        FileIndex record;
+        // 入口卷从 Initialize 到读完持有同一个 Pin。顺序查找时也只需扫描一次。
+        const bool tail = i + 1 == parts.size();
+        if (!tail) {
+            const auto lookup = images.Lookup(image, entry.inode_id, record, options.failure);
+            if (lookup == ErrorCode::INODE_NOT_FOUND) return ErrorCode::INVALID_VOLUME_FORMAT;
+            if (lookup != ErrorCode::SUCCESS) return lookup;
+        }
+        const FileRecord& m = tail ? entry : static_cast<const FileRecord&>(record);
+        if (!ValidPart(i, m)) return ErrorCode::INVALID_VOLUME_FORMAT;
         File source{nullptr, std::fclose};
         auto ret = OpenRecord(m, image.path, source);
         if (ret != ErrorCode::SUCCESS) return ret;
@@ -308,10 +313,10 @@ ErrorCode VolumeManager::ReadFile(uint64_t id, uint64_t inode, std::string& outp
 ErrorCode VolumeManager::AdvanceRead(FileReadTask& task, std::string& output) try {
     auto& state = *task.state_;
     if (!state.initialized) {
-        const auto ret = state.Initialize(*read_images_, task.task_id_);
-        if (ret != ErrorCode::SUCCESS) return ret;
+        std::lock_guard<std::mutex> lock(read_images_->mutex);
+        if (!read_images_->images.count(state.entry.volume_id)) return ErrorCode::VOLUME_NOT_FOUND;
     }
-    // 同步入口按当前可用额度缩小帧窗口。在取得源镜像引用和投递帧作业前一次预留。
+    // 等到至少有一帧额度后才持有镜像引用。查到入口记录后按可用额度补足窗口。
     struct Reservation {
         VolumeManager& vm;
         size_t slots = 0;
@@ -320,15 +325,29 @@ ErrorCode VolumeManager::AdvanceRead(FileReadTask& task, std::string& output) tr
             vm.ReleaseReadLocked(slots);
         }
     } reservation{*this};
+    const bool local = read_thread_pool_.IsCurrentWorker();
     {
         std::unique_lock<std::mutex> lock(read_mutex_);
         const auto available = [this] { return read_processing_limit_ - read_reserved_ >= read_slot_bytes_; };
-        const bool local = read_thread_pool_.IsCurrentWorker();
         // 回调重入同步读取时，不能占住读池线程等待另一个读池作业归还额度。
         if (local && !available()) return ErrorCode::OUT_OF_MEMORY;
         read_space_cv_.wait(lock, available);
         const size_t frames = std::max<size_t>(1, state.entry.slice_end);
         reservation.slots = ReserveReadLocked(local ? 1 : std::min(read_slice_window_, frames));
+    }
+    if (!state.initialized) {
+        ReadImageRegistry::Pin pin(*read_images_, state.entry.volume_id);
+        const auto* image = pin.FindAndAcquire();
+        if (!image) return ErrorCode::VOLUME_NOT_FOUND;
+        const auto ret = state.Initialize(*read_images_, *image, task.task_id_);
+        if (ret != ErrorCode::SUCCESS) return ret;
+        if (!local && state.entry.slice_end > 1) {
+            std::lock_guard<std::mutex> lock(read_mutex_);
+            reservation.slots += ReserveReadLocked(std::min<size_t>(read_slice_window_, state.entry.slice_end) - 1);
+        }
+        const auto result = state.ReadPart(state.parts.size() - 1, *image, *read_images_, read_thread_pool_,
+                                           reservation.slots, {read_slot_bytes_ - read_header_bytes, nullptr});
+        if (result != ErrorCode::SUCCESS) return result;
     }
     for (;;) {
         bool missing = false;
@@ -391,7 +410,7 @@ ErrorCode VolumeManager::ReadOneVolume(AsyncRead& task) {
     auto i = state.selected->index;
     if (!state.initialized) {
         // 第一次选到的是入口卷。解析卷表后，该卷位于分片表末尾。
-        const auto ret = state.Initialize(*read_images_, task.report.task_id);
+        const auto ret = state.Initialize(*read_images_, state.selected->image, task.report.task_id, &task.failure);
         if (ret != ErrorCode::SUCCESS) return ret;
         i = state.parts.size() - 1;
     }

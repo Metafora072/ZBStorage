@@ -2,6 +2,7 @@
 #include "slice_volume_planner.h"
 #include <cstring>
 #include <array>
+#include <unordered_set>
 
 namespace volumemanager {
 
@@ -220,6 +221,25 @@ ErrorCode Serializer::ReadFileIndex(std::istream& input, uint64_t& cursor,
     index.volume_table.resize(bytes / sizeof(uint64_t));
     if (bytes && !read(index.volume_table.data(), bytes)) return ErrorCode::INVALID_VOLUME_FORMAT;
     return ErrorCode::SUCCESS;
+}
+
+bool Serializer::ValidateFileRecord(const FileRecord& m, const VolumeMetadata& volume) {
+    if (!m.inode_id || m.volume_id != volume.volume_id || m.file_size > m.total_file_size ||
+        m.compression_algorithm != CompressionAlgorithm::ZSTD ||
+        m.offset_in_volume < volume.user_data_offset ||
+        m.offset_in_volume - volume.user_data_offset > volume.user_data_size ||
+        m.compressed_size > volume.user_data_size - (m.offset_in_volume - volume.user_data_offset)) return false;
+    if (!m.total_file_size)
+        return !m.compressed_size && !m.slice_start && !m.slice_end && m.volume_table.empty();
+    if (!m.file_size || !m.compressed_size || m.slice_start >= m.slice_end) return false;
+    if (m.file_size == m.total_file_size) return !m.slice_start && m.volume_table.empty();
+    if (m.volume_table.empty()) return volume.file_count == 1; // 前卷独占
+    if (!m.slice_start || m.volume_table.size() < 2 || m.volume_table.back() != m.volume_id)
+        return false;
+    std::unordered_set<uint64_t> ids;
+    for (uint64_t id : m.volume_table)
+        if (!id || !ids.insert(id).second) return false;
+    return true;
 }
 
 bool Serializer::ValidateVolumeMetadata(const VolumeMetadata& metadata) {

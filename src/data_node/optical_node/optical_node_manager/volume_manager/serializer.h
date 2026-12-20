@@ -59,6 +59,7 @@ public:
      * @return true 如果有效，false 如果无效
      */
     static bool ValidateVolumeMetadata(const VolumeMetadata& metadata);
+    static bool ValidateFileRecord(const FileRecord& record, const VolumeMetadata& volume);
 
     // 从挂载流读取一条索引。cursor 是绝对偏移，end 是元数据区的排他上界。
     static ErrorCode ReadFileIndex(std::istream& input, uint64_t& cursor,

@@ -767,6 +767,14 @@ struct ReadPreparedFileResult {
 // 「是否允许新打开、加读取引用、建会话」与「释放准备引用、判引用是否归零」都走同一把
 // mutex_，使 AcquireReadSession 与 ReleasePreparedRead 成为不可中途打断的状态变更。
 class ReadSessionTable {
+    using Clock = std::chrono::steady_clock;
+    struct Entry {
+        ReadSession session;
+        Clock::time_point last_active = Clock::now();
+        size_t active_reads = 0;
+    };
+    using Sessions = std::unordered_map<uint64_t, Entry>;
+
 public:
     // Acquire 的结果。
     enum class AcquireOutcome {
@@ -775,9 +783,11 @@ public:
         kInvalidArgument,   // artifact_path 为空或 max_read_bytes 为 0
     };
 
-    ReadSessionTable() = default;
+    explicit ReadSessionTable(std::chrono::seconds idle_timeout = std::chrono::minutes(30))
+        : idle_timeout_(idle_timeout) {}
     ReadSessionTable(const ReadSessionTable&) = delete;
     ReadSessionTable& operator=(const ReadSessionTable&) = delete;
+    std::chrono::seconds IdleTimeout() const { return idle_timeout_; }
 
     // 建立会话并 +1 读取引用；准备引用已释放时拒绝。
     // 检查 released、插入会话、递增引用在同一把锁内完成。
@@ -804,24 +814,50 @@ public:
         session.artifact = std::move(artifact);
         session.file_size = file_size;
         session.max_read_bytes = max_read_bytes;
-        sessions_[read_handle] = std::move(session);
+        sessions_.emplace(read_handle, Entry{std::move(session)});
         ++task_read_refs_[task_id];
         *out_read_handle = read_handle;
         return AcquireOutcome::kAcquired;
     }
 
-    // 查会话（返回副本）；不存在返回 false。
-    bool Get(uint64_t read_handle, ReadSession* out) const {
-        if (out == nullptr) {
-            return false;
+    // 读开始和空闲判定共用一把锁。区间读取期间仅持有产物副本，不持锁做 I/O。
+    class ReadGuard {
+    public:
+        ReadGuard(ReadSessionTable& table, uint64_t handle) : table_(table) {
+            std::lock_guard<std::mutex> lock(table_.mutex_);
+            auto it = table_.sessions_.find(handle);
+            if (it == table_.sessions_.end() || table_.ExpiredLocked(it->second, Clock::now())) return;
+            session_ = it->second.session;
+            ++it->second.active_reads;
         }
+        ~ReadGuard() {
+            if (!session_.read_handle) return;
+            std::lock_guard<std::mutex> lock(table_.mutex_);
+            auto it = table_.sessions_.find(session_.read_handle);
+            if (it == table_.sessions_.end()) return;  // 并发显式关闭或停机
+            if (--it->second.active_reads == 0) it->second.last_active = Clock::now();
+        }
+        ReadGuard(const ReadGuard&) = delete;
+        ReadGuard& operator=(const ReadGuard&) = delete;
+        const ReadSession& session() const { return session_; }
+
+    private:
+        ReadSessionTable& table_;
+        ReadSession session_;
+    };
+
+    // 仅撤销空闲句柄。准备引用已释放且最后一个句柄消失时，交给调用方在锁外清理。
+    std::vector<uint64_t> ExpireIdleSessions(Clock::time_point now) {
+        std::vector<uint64_t> cleanable;
         std::lock_guard<std::mutex> lock(mutex_);
-        auto it = sessions_.find(read_handle);
-        if (it == sessions_.end()) {
-            return false;
+        for (auto it = sessions_.begin(); it != sessions_.end();) {
+            auto current = it++;
+            if (!ExpiredLocked(current->second, now)) continue;
+            bool cleanup = false;
+            const auto task_id = ReleaseLocked(current, &cleanup);
+            if (cleanup) cleanable.push_back(task_id);
         }
-        *out = it->second;
-        return true;
+        return cleanable;
     }
 
     // 该任务是否仍有打开的读会话（读取引用 > 0）；供有效期回收判定。
@@ -855,19 +891,7 @@ public:
         if (it == sessions_.end()) {
             return 0;
         }
-        const uint64_t task_id = it->second.task_id;
-        sessions_.erase(it);
-        auto ref_it = task_read_refs_.find(task_id);
-        if (ref_it != task_read_refs_.end()) {
-            if (--ref_it->second == 0) {
-                task_read_refs_.erase(ref_it);
-            }
-        }
-        if (out_cleanable != nullptr && IsCleanableLocked(task_id)) {
-            artifact_cleaned_.insert(task_id);
-            *out_cleanable = true;
-        }
-        return task_id;
+        return ReleaseLocked(it, out_cleanable);
     }
 
     // 标记准备引用已释放（幂等）。
@@ -905,6 +929,22 @@ public:
     }
 
 private:
+    bool ExpiredLocked(const Entry& entry, Clock::time_point now) const {
+        return !entry.active_reads && now - entry.last_active >= idle_timeout_;
+    }
+
+    uint64_t ReleaseLocked(Sessions::iterator it, bool* out_cleanable) {
+        const uint64_t task_id = it->second.session.task_id;
+        sessions_.erase(it);
+        auto ref = task_read_refs_.find(task_id);
+        if (ref != task_read_refs_.end() && --ref->second == 0) task_read_refs_.erase(ref);
+        if (out_cleanable && IsCleanableLocked(task_id)) {
+            artifact_cleaned_.insert(task_id);
+            *out_cleanable = true;
+        }
+        return task_id;
+    }
+
     // 调用方需持有 mutex_：准备引用已释放、读取引用归零、且尚未判定过清理。
     bool IsCleanableLocked(uint64_t task_id) const {
         if (prepare_released_.find(task_id) == prepare_released_.end()) {
@@ -923,7 +963,8 @@ private:
             std::chrono::system_clock::now().time_since_epoch()).count())};
     mutable std::mutex mutex_;
     // read_handle -> 会话。
-    std::unordered_map<uint64_t, ReadSession> sessions_;
+    const std::chrono::seconds idle_timeout_;
+    Sessions sessions_;
     // task_id -> 读取引用数。
     std::unordered_map<uint64_t, uint32_t> task_read_refs_;
     // 已释放准备引用的 task。

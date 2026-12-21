@@ -112,6 +112,10 @@ volume images, packs those images onto optical discs, burns the discs, and serve
   references — the extracted artifact is unlinked only when both reach zero. Notification sessions and
   read sessions are **process-local and not persisted**: after a restart the client re-subscribes, and a
   recovered task (whose `session_id` was not persisted) is never sent `ReadReady`.
+- 每个读句柄独立计算空闲时间，默认 30 分钟。从打开或最后一次区间读结束开始计时，读取进行中不会超时。
+  超时后再读返回 `OPTICAL_NOT_FOUND`。清理线程按空闲期限和 60 秒中的较小值扫描句柄，撤销对应的读取引用。
+  若准备引用仍有效，可重新调用 `AcquireReadSession`。准备任务在 READY 两小时后停止接受新打开，已有活跃句柄仍可继续读取。
+  显式释放准备引用后，最后一个句柄关闭或被回收时触发产物清理。共享产物还需等其他准备任务和正在执行的读取全部释放。
 - The optical node does not register `RealNodeService`; data-plane reads are served by
   `OpticalNodeService` via the 6 read RPCs (`SubscribeReadEvents` / `PrepareRead` /
   `AcquireReadSession` / `ReadPreparedFile` / `ReleaseReadSession` / `ReleasePreparedRead`) plus the
@@ -187,6 +191,7 @@ model and `PROFILE` describes the capabilities reported to the scheduler.
 | `OPTICAL_VOLUME_READ_PROCESSING_BYTES` | `0` | streaming decode buffer budget in bytes. Zero selects a budget based on the volume read pool size. |
 | `OPTICAL_VOLUME_READ_INDEX_CACHE_BYTES` | `268435456` | in-memory volume index budget in bytes. Zero enables sequential lookups without caching. |
 | `OPTICAL_VOLUME_READ_SLICE_WINDOW` | `4` | maximum concurrent frames per file, capped at the read pool size. Zero restores the default. |
+| `OPTICAL_READ_SESSION_IDLE_TIMEOUT_SECONDS` | `1800` | 单个读句柄的空闲期限，单位为秒，须为正整数。 |
 | `OPTICAL_SPACE_CAPACITY_IN_IMAGES` | `1000` | max images kept in `image/` (READ + WRITE share the cap) |
 | `OPTICAL_DISC_CAPACITY_BYTES` | `1099511627776` | max size of one optical disc (bytes, 1 TiB) |
 | `OPTICAL_DISC_STANDARD_IMAGE_COUNT` | `100` | baseline number of images per disc (actual disc may hold more, bounded by capacity) |

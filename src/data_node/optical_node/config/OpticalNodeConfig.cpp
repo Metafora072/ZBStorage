@@ -138,6 +138,9 @@ OpticalNodeConfig OpticalNodeConfig::LoadFromFile(const std::string& path, std::
             if (!ParseUint32(value, &cfg.virtual_node_count)) return invalid();
         } else if (matches("OPTICAL_NODE_HEARTBEAT_INTERVAL_MS", "HEARTBEAT_INTERVAL_MS")) {
             if (!ParseUint32(value, &cfg.heartbeat_interval_ms)) return invalid();
+        } else if (key == "OPTICAL_READ_SESSION_IDLE_TIMEOUT_SECONDS") {
+            if (!parse_volume_setting(cfg.read_session_idle_timeout_seconds) ||
+                !cfg.read_session_idle_timeout_seconds) return invalid();
         } else if (matches("OPTICAL_NODE_SCHEDULER_ADDRESS", "SCHEDULER_ADDR")) {
             cfg.scheduler_addr = value;
         } else if (matches("OPTICAL_NODE_MDS_ADDRESS", "MDS_ADDRESS")) {

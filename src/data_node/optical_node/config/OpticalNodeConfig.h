@@ -27,6 +27,9 @@ struct OpticalNodeConfig {
     uint32_t virtual_node_count{1};
     uint32_t heartbeat_interval_ms{2000};
 
+    // 单个读句柄从打开或最后一次区间读结束开始计算空闲时间。
+    uint32_t read_session_idle_timeout_seconds{1800};
+
     // OPTICAL_ARCHIVE_ROOT 归档引擎数据根目录（Run 的 root_dir）
     std::string archive_root{"/tmp/zb_optical"};
 

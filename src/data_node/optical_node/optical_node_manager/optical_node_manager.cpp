@@ -470,12 +470,14 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
                                            uint64_t disc_block_size_bytes,
                                            uint32_t max_write_images,
                                            const std::string& scheduler_addr,
-                                           cd_manager_sim::CDManagerConfig cd_manager_config)
+                                           cd_manager_sim::CDManagerConfig cd_manager_config,
+                                           std::chrono::seconds read_session_idle_timeout)
         : volume_options_(volume_options),
           archive_task_queue_(new ArchiveRequestQueue()),
           scheduler_addr_(scheduler_addr),
           cd_burn_task_queue_(new WR_task::WRTaskQueue()),
           task_map_(new WR_task::WRTaskMap()),
+          read_sessions_(read_session_idle_timeout),
           available_volume_ids(),
           available_disk_ids() {
         root_dir_ = root_dir;
@@ -2725,6 +2727,9 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
             return task->last_error_code == ErrorCode::SUCCESS ? ErrorCode::READ_FAILED : task->last_error_code;
         if (task->isTaskFinish()) return ErrorCode::TASK_ALREADY_FINISH;
         if (!task->isReadTaskReady()) return ErrorCode::TASK_NOT_FINISH;
+        // 到期即停止新开，已有句柄仍按各自的空闲时间管理。
+        if (task->read_expire_at_ms && WR_task::NowMs() >= task->read_expire_at_ms)
+            return ErrorCode::TASK_NOT_FOUND;
 
         uint64_t volume = 0;
         if (!ParseUint64Decimal(task->volume_id, volume)) return ErrorCode::INVALID_VOLUME_ID;
@@ -2750,21 +2755,25 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
         using volumemanager::ErrorCode;
         if (!out || !result) return ErrorCode::INVALID_PARAMETER;
         if (GetStatus() != manager_status::kRunning) return ErrorCode::MANAGER_NOT_READY;
-        ReadSession session;
-        if (!read_sessions_.Get(read_handle, &session) || !session.artifact)
-            return ErrorCode::TASK_NOT_FOUND;
-
-        // 会话副本持有产物引用。并发关闭句柄不会删除正在读取的分片。
-        const auto& file = session.artifact->file;
-        const ReadKey key{file.volume_id(), file.inode_id()};
+        if (size > kMaxReadBytes) return ErrorCode::INVALID_PARAMETER;
+        ReadKey key;
+        uint64_t file_size;
         std::string bytes;
-        auto status = size > session.max_read_bytes ? ErrorCode::INVALID_PARAMETER :
-                      file.ReadRange(offset, size, bytes);
-        session.artifact.reset();
+        ErrorCode status;
+        {
+            ReadSessionTable::ReadGuard read(read_sessions_, read_handle);
+            const auto& session = read.session();
+            if (!session.artifact) return ErrorCode::TASK_NOT_FOUND;
+            const auto& file = session.artifact->file;
+            key = {file.volume_id(), file.inode_id()};
+            file_size = session.file_size;
+            status = file.ReadRange(offset, size, bytes);
+        }
+        // 先归还本次读取持有的产物引用，再处理并发关闭留下的清理。
         TryRemoveArtifact(key);
         if (status != ErrorCode::SUCCESS) return status;
         result->bytes_read = bytes.size();
-        result->eof = offset >= session.file_size || bytes.size() == session.file_size - offset;
+        result->eof = offset >= file_size || bytes.size() == file_size - offset;
         if (out->empty()) out->swap(bytes);
         else out->append(bytes);
         return ErrorCode::SUCCESS;
@@ -2800,6 +2809,8 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
             return volumemanager::ErrorCode::MANAGER_NOT_READY;
         }
 
+        // 与 CleanupPreparedArtifact 的 FINISH 变更串行，避免在 Forget 后重新插入释放标记。
+        std::unique_lock<std::mutex> lock(prepared_mutex_);
         auto task_opt = task_map_->Get(task_id);
         if (!task_opt.has_value()) {
             last_failure_reason_buf_ = FormatFailureDetail(start_failure_phase::kReleasePreparedRead, "task_not_found",
@@ -2827,9 +2838,9 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
         }
 
         // 撤销准备引用：停止接受新读会话。若此刻已无读会话，则立即清理产物。
-        if (read_sessions_.ReleasePrepare(task_id)) {
-            CleanupPreparedArtifact(task_id);
-        }
+        const bool cleanable = read_sessions_.ReleasePrepare(task_id);
+        lock.unlock();
+        if (cleanable) CleanupPreparedArtifact(task_id);
         last_failure_reason_buf_.clear();
         return volumemanager::ErrorCode::SUCCESS;
     }
@@ -3344,11 +3355,20 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
     }
 
     void OpticalNodeManager::CleanupTaskProcessor() {
-        // 每 cleanup_interval_ (10 分钟) 触发一次；用 1 秒粒度睡眠以响应 stop_requested_。
+        // 读句柄单独扫描，保持任务表和日志原有的 10 分钟清理周期。
+        using Clock = std::chrono::steady_clock;
+        const auto session_interval = std::min(read_sessions_.IdleTimeout(), std::chrono::seconds(60));
+        auto next_session_scan = Clock::now() + session_interval;
         constexpr auto kTick = std::chrono::milliseconds(1000);
         auto elapsed = std::chrono::milliseconds(0);
         while (!stop_requested_.load(std::memory_order_relaxed)) {
             std::this_thread::sleep_for(kTick);
+            if (stop_requested_.load(std::memory_order_relaxed)) break;
+            const auto now = Clock::now();
+            if (now >= next_session_scan) {
+                for (auto id : read_sessions_.ExpireIdleSessions(now)) CleanupPreparedArtifact(id);
+                next_session_scan = now + session_interval;
+            }
             elapsed += kTick;
             if (elapsed < cleanup_interval_) {
                 continue;

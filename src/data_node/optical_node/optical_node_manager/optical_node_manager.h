@@ -53,7 +53,8 @@ public:
                        uint64_t disc_block_size_bytes,
                        uint32_t max_write_images,
                        const std::string& scheduler_addr,
-                       cd_manager_sim::CDManagerConfig cd_manager_config);
+                       cd_manager_sim::CDManagerConfig cd_manager_config,
+                       std::chrono::seconds read_session_idle_timeout = std::chrono::minutes(30));
 
     // Configure before Run; empty address retains standalone local-ID mode.
     void ConfigureArchiveMds(const std::string& address, const std::string& node,
@@ -138,7 +139,7 @@ public:
     void SetPreparedFileReadyCallback(PreparedFileReadyCallback cb);
 
     // 为一次独立打开建立读会话（对应 OpticalNodeService.AcquireReadSession）。
-    // 仅对 READY 的 READ 任务有效；不触发新准备、不等待未完成任务；
+    // 仅对尚未过期的 READY 任务有效；不触发新准备、不等待未完成任务；
     // 每次调用产生独立 read_handle 并增加该任务的读取引用。
     volumemanager::ErrorCode AcquireReadSession(uint64_t task_id, AcquireReadSessionResult* out);
 
@@ -152,8 +153,7 @@ public:
                                               ReadPreparedFileResult* result);
 
     // 关闭一次读取会话（对应 OpticalNodeService.ReleaseReadSession）。
-    // 只删除读会话并减少读取引用；不释放准备引用、不清理产物，
-    // 因此 close 后仍可对同一 READY 任务再次 AcquireReadSession。
+    // 显式关闭和空闲超时均只撤销本句柄的读取引用。准备引用仍有效时可再次打开。
     volumemanager::ErrorCode ReleaseReadSession(uint64_t read_handle);
 
     // 释放本轮准备的准备引用（对应 OpticalNodeService.ReleasePreparedRead）。

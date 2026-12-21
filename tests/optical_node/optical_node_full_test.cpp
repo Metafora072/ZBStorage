@@ -663,6 +663,61 @@ void SessionLimits(Node& node, const Corpus& corpus) {
     std::cerr << "PASS independent handles, EOF, over-limit rejection and two-level release\n";
 }
 
+void IdleSessions(OpticalNodeConfig config, const Corpus& corpus) {
+    REQUIRE(config.read_session_idle_timeout_seconds == 1800);
+    const auto path = fs::path(config.archive_root).parent_path() / "idle.conf";
+    std::string error;
+    for (const auto* value : {"0", "-1", "2s", "4294967296"}) {
+        std::ofstream(path) << "OPTICAL_READ_SESSION_IDLE_TIMEOUT_SECONDS=" << value << '\n';
+        error.clear();
+        OpticalNodeConfig::LoadFromFile(path, &error);
+        REQUIRE(!error.empty());
+    }
+    std::ofstream(path) << "OPTICAL_READ_SESSION_IDLE_TIMEOUT_SECONDS=2\n";
+    error.clear();
+    config.read_session_idle_timeout_seconds = OpticalNodeConfig::LoadFromFile(path, &error)
+                                                   .read_session_idle_timeout_seconds;
+    REQUIRE(error.empty() && config.read_session_idle_timeout_seconds == 2);
+
+    Node node(config);
+    Probe p(node);
+    const auto size = corpus.Find(11)->file_size;
+    const auto image = node.Entry(11, size);
+    const auto task = p.Submit(image, "keep-prepared", 11, size);
+    const auto idle = p.Acquire(task, size);
+    const auto active = p.Acquire(task, size);
+
+    // 另一个文件只剩一个遗弃句柄，未显式关闭时也应由后台删除产物。
+    const auto other_size = corpus.Find(12)->file_size;
+    const auto other = p.Submit(image, "abandoned", 12, other_size);
+    const auto abandoned = p.Acquire(other, other_size);
+    const auto artifact = node.root / "read" / (volumemanager::FileIdName(image.volume_id, 12) + ".raw");
+    REQUIRE(p.client.ReleasePreparedRead(other, &p.status, &p.error) && p.status == zb::rpc::OPTICAL_OK);
+    REQUIRE(fs::exists(artifact));
+    Wait("idle handle cleanup", [&] {
+        p.Read(active, corpus, 11);
+        if (!fs::exists(artifact)) return true;
+        std::this_thread::sleep_for(100ms);
+        return false;
+    }, 10s);
+    for (auto handle : {idle, abandoned}) {
+        std::string data;
+        uint64_t count = 0;
+        bool eof = false;
+        REQUIRE(p.client.ReadPreparedFile(handle, 0, 1, &data, &count, &eof, &p.status, &p.error));
+        REQUIRE(p.status == zb::rpc::OPTICAL_NOT_FOUND && data.empty());
+        REQUIRE(p.client.ReleaseReadSession(handle, &p.status, &p.error));
+        REQUIRE(p.status == zb::rpc::OPTICAL_NOT_FOUND);
+    }
+    const auto reopened = p.Acquire(task, size);
+    REQUIRE(reopened != idle && reopened != active);
+    p.Release(task, reopened);
+    p.Read(active, corpus, 11);
+    REQUIRE(p.client.ReleaseReadSession(active, &p.status, &p.error) && p.status == zb::rpc::OPTICAL_OK);
+    node.CheckIdle(0, 0);
+    std::cerr << "PASS idle handles expire independently, active reads survive and orphaned artifacts are removed\n";
+}
+
 void CorruptRead(Node& node, const Image& image) {
     Probe probe(node);
     const auto gate = std::make_shared<MediaGate>(node.disc(image), image.location.offset_in_disc, true);
@@ -1125,6 +1180,7 @@ void Run(const fs::path& work) {
         SharedReads(node, corpus);
         SessionLimits(node, corpus);
     }
+    IdleSessions(config, corpus);
     Restart(config, corpus);
     Reporting(work, config, scheduler);
     auto limited = config;

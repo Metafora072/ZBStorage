@@ -1,6 +1,7 @@
 #include "OpticalStorageServiceImpl.h"
 
 #include <cctype>
+#include <chrono>
 #include <mutex>
 #include "common/rpc/HandoffFiles.h"
 
@@ -84,7 +85,8 @@ void OpticalStorageServiceImpl::ResetHandoffEngine() {
         BuildVolumeManagerOptions(config), config.archive_root,
         config.capacity_in_images, config.available_id_count, config.disc_capacity_bytes,
         config.standard_images_per_disc, config.disc_block_size_bytes, config.max_write_images,
-        config.scheduler_addr, BuildCDManagerConfig(config));
+        config.scheduler_addr, BuildCDManagerConfig(config),
+        std::chrono::seconds(config.read_session_idle_timeout_seconds));
     if (config.simple_archive_mds_enabled)
         optical_node_manager_->ConfigureArchiveMds(config.mds_address, config.node_id, config.node_address);
     optical_node_manager_->SetPreparedFileReadyCallback(

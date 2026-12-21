@@ -19,11 +19,14 @@
 #include <unistd.h>
 #include <optical_node_manager_classes.h>
 #include <utils/sha256.h>
+#include <volume_manager/async_file_io.h>
 #include <volume_manager/serializer.h>
 #include <volume_manager/volume_metadata.h>
 #include <zlib.h>
+#include <zstd.h>
 
 #include <brpc/channel.h>
+#include <butil/files/scoped_file.h>
 #include "common/metrics/NodeMetricsCollector.h"
 #include "real_node.pb.h"
 #include "mds.pb.h"
@@ -1397,49 +1400,74 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
         const auto fail = [&](const char* msg) { if (error) *error = msg; return false; };
         if (!sha) return fail("missing archived payload digest output");
         sha->clear();
-        if (file.volume_id != image.volume_id || file.offset_in_volume > image.location.image_size_bytes ||
+        if (file.volume_id != image.volume_id ||
+            image.location.offset_in_disc > UINT64_MAX - image.location.image_size_bytes ||
+            file.offset_in_volume > image.location.image_size_bytes ||
             file.compressed_size > image.location.image_size_bytes - file.offset_in_volume)
             return fail("archived payload range invalid");
+        if (file.is_compressed && (file.compression_algorithm != volumemanager::CompressionAlgorithm::ZSTD ||
+                                   file.slice_end < file.slice_start))
+            return fail("invalid archived compression algorithm or slice range");
+        if (!file.is_compressed && file.compressed_size != file.file_size)
+            return fail("uncompressed archived payload length mismatch");
+
         Sha256 hash;
         if (!hash.IsValid()) return fail("archived payload digest initialization failed");
-        const int fd = ::open((disc_sim_dir_ + "disc_" + image.location.disk_id + ".vdisc").c_str(), O_RDONLY | O_NOFOLLOW);
-        if (fd < 0) return fail("cannot open archived payload");
-        z_stream stream{};
-        bool ok = !file.is_compressed || inflateInit(&stream) == Z_OK;
-        const bool initialized = file.is_compressed && ok;
-        uint64_t consumed = 0, produced = 0; int code = Z_OK;
-        unsigned char input[65536], output[65536];
-        while (ok && hash.IsValid() && consumed < file.compressed_size) {
-            const size_t count = std::min<uint64_t>(sizeof(input), file.compressed_size - consumed);
-            const auto n = ::pread(fd, input, count, image.location.offset_in_disc + file.offset_in_volume + consumed);
-            if (n < 0 && errno == EINTR) continue;
-            if (n <= 0) { ok = false; break; }
-            consumed += n;
-            if (!file.is_compressed) {
-                hash.Update(input, static_cast<size_t>(n));
-                produced += n;
-                continue;
-            }
-            stream.next_in = input; stream.avail_in = n;
-            do {
-                stream.next_out = output; stream.avail_out = sizeof(output);
-                code = inflate(&stream, Z_NO_FLUSH);
-                const size_t size = sizeof(output) - stream.avail_out;
-                if (size > file.file_size - std::min(produced, file.file_size)) { ok = false; break; }
-                hash.Update(output, size);
-                if (!hash.IsValid()) break;
-                produced += size;
-                if (code == Z_STREAM_END) { ok = stream.avail_in == 0 && consumed == file.compressed_size; break; }
-                if (code != Z_OK || (size == 0 && stream.avail_in != 0 && stream.avail_out != 0)) { ok = false; break; }
-            } while (stream.avail_in || stream.avail_out == 0);
+        const auto path = disc_sim_dir_ + "disc_" + image.location.disk_id + ".vdisc";
+        butil::ScopedFD fd(::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
+        if (!fd.is_valid()) return fail("cannot open archived payload");
+        const uint64_t start = image.location.offset_in_disc + file.offset_in_volume;
+        std::unique_ptr<ZSTD_DStream, decltype(&ZSTD_freeDStream)> stream(nullptr, ZSTD_freeDStream);
+        std::vector<uint8_t> input(std::min<uint64_t>(file.compressed_size, ZSTD_DStreamInSize()));
+        std::vector<uint8_t> output;
+        if (file.is_compressed && file.compressed_size) {
+            stream.reset(ZSTD_createDStream());
+            if (!stream || ZSTD_isError(ZSTD_initDStream(stream.get())))
+                return fail("archived Zstd decoder initialization failed");
+            output.resize(ZSTD_DStreamOutSize());
         }
-        if (initialized) inflateEnd(&stream);
-        ::close(fd);
-        if (!hash.IsValid()) return fail("archived payload digest update failed");
-        if (!ok || produced != file.file_size || (file.is_compressed && file.file_size && code != Z_STREAM_END))
-            return fail("archived payload decompression/length validation failed");
+
+        // 同卷分片是连续的独立 Zstd 帧。按解压顺序更新同一个摘要，不落盘。
+        uint64_t consumed = 0, produced = 0, frames = 0;
+        bool frame_complete = true;
+        ZSTD_inBuffer in{};
+        while (consumed < file.compressed_size || !frame_complete) {
+            if (in.pos == in.size && consumed < file.compressed_size) {
+                const size_t count = std::min<uint64_t>(input.size(), file.compressed_size - consumed);
+                if (volumemanager::ReadExactAt(fd.get(), start + consumed, input.data(), count) !=
+                    volumemanager::ErrorCode::SUCCESS)
+                    return fail("archived payload read failed");
+                in = {input.data(), count, 0};
+            }
+            if (!file.is_compressed) {
+                hash.Update(input.data(), in.size);
+                consumed += in.size;
+                produced += in.size;
+                in.pos = in.size;
+            } else {
+                // 与卷读取器一致，跳过帧不能充当文件分片。
+                if (frame_complete && input[in.pos] != (ZSTD_MAGICNUMBER & 0xff))
+                    return fail("invalid archived Zstd frame");
+                const size_t before = in.pos;
+                ZSTD_outBuffer out{output.data(), output.size(), 0};
+                const size_t next = ZSTD_decompressStream(stream.get(), &out, &in);
+                if (ZSTD_isError(next) || (in.pos == before && !out.pos))
+                    return fail("invalid or truncated archived Zstd frame");
+                if (out.pos > file.file_size - produced)
+                    return fail("archived payload exceeds expected length");
+                consumed += in.pos - before;
+                hash.Update(output.data(), out.pos);
+                produced += out.pos;
+                frame_complete = next == 0;
+                if (frame_complete) ++frames;
+            }
+            if (!hash.IsValid()) return fail("archived payload digest update failed");
+        }
+        if (produced != file.file_size || (file.is_compressed && frames != file.slice_end - file.slice_start))
+            return fail("archived payload length or frame count mismatch");
         *sha = hash.FinalHex();
         if (sha->empty()) return fail("archived payload digest finalization failed");
+        if (error) error->clear();
         return true;
     }
 

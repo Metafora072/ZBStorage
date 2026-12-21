@@ -1,13 +1,10 @@
-// 运行期状态快照（meta/runtime_state_meta）编解码单测。
+// 全量测试中的运行期快照（log/runtime_state_snapshot）编解码检查。
 //
 // 覆盖三类性质：
 //   1. round-trip：每种任务类型 / 归档批次逐字段往返一致（含空串、定长子段、嵌入 '\0' 的字符串）；
 //   2. 截断鲁棒性：任意长度前缀、尾部多余字节、枚举越界，都必须只返回 false，
 //      既不崩溃也不抛异常（这是「关机快照被截断后重启仍能启动」的前提）；
 //   3. 边界：读取游标的越界 / 空指针 / 伪长度，以及文件头与 section 帧的自洽。
-//
-// 只依赖头文件 optical_node_manager_classes.h（快照编解码全为 inline），不需要链接
-// optical_node_manager 静态库。
 #include <optical_node_manager_classes.h>
 
 #include <cstdint>
@@ -487,18 +484,12 @@ void TestSectionFramingRoundTrip() {
 
 }  // namespace
 
-int main() {
-    try {
-        TestHeaderRoundTripAndRejection();
-        TestPrimitivesAndReaderBounds();
-        TestWriterTaskRoundTrip();
-        TestWriterTaskTruncationAndCorruption();
-        TestArchiveRequestRoundTrip();
-        TestSectionFramingRoundTrip();
-        std::cout << "PASS: runtime_state 文件头 / 原语边界 / 任务往返 / 截断鲁棒性 / 归档批次 / section 帧\n";
-        return 0;
-    } catch (const std::exception& e) {
-        std::cerr << "FAIL: " << e.what() << '\n';
-        return 1;
-    }
+void CheckRuntimeStateCodec() {
+    TestHeaderRoundTripAndRejection();
+    TestPrimitivesAndReaderBounds();
+    TestWriterTaskRoundTrip();
+    TestWriterTaskTruncationAndCorruption();
+    TestArchiveRequestRoundTrip();
+    TestSectionFramingRoundTrip();
+    std::cerr << "PASS snapshot codec, truncation, corrupt records and section bounds\n";
 }

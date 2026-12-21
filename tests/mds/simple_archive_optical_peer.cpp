@@ -1,5 +1,7 @@
 // Tiny functional peer: real optical engine and RPC, fixture source/scheduler.
 #include "data_node/optical_node/service/BrpcOpticalNodeService.h"
+#include "volume_manager/volume_bundle.h"
+#include "volume_manager/volume_manager.h"
 #include "scheduler.pb.h"
 #include "real_node.pb.h"
 #include <brpc/server.h>
@@ -9,6 +11,9 @@
 #include <iostream>
 #include <filesystem>
 #include <fstream>
+#include <map>
+#include <random>
+#include <vector>
 using namespace zb;
 class Source final : public rpc::RealNodeService {
 public:
@@ -43,26 +48,89 @@ static void Start(brpc::Server& s, google::protobuf::Service* service, int port)
     if (s.AddService(service, brpc::SERVER_DOESNT_OWN_SERVICE) != 0 || s.Start(port, nullptr) != 0)
         throw std::runtime_error("start peer failed");
 }
+namespace {
+using volumemanager::ErrorCode;
+
+struct PackingReporter final : volumemanager::IPackReporter {
+    uint64_t next_id = 100;
+    std::vector<volumemanager::PackReport> reports;
+
+    ErrorCode RequestVolumeId(uint64_t& id) override {
+        id = next_id++;
+        return ErrorCode::SUCCESS;
+    }
+    ErrorCode OnPackFinished(const volumemanager::PackReport& report) override {
+        if (report.result == ErrorCode::SUCCESS) reports.push_back(report);
+        return report.result;
+    }
+};
+
+void CheckPacking(ErrorCode result, const char* step) {
+    if (result != ErrorCode::SUCCESS)
+        throw std::runtime_error(std::string(step) + ": " + volumemanager::GetErrorMessage(result));
+}
+
+// Each file fits alone, but their compressed payloads cannot share one volume.
+// Verify both bundles after the last handoff so reuse of the first ID cannot go unnoticed.
+void CheckOverflow(const std::filesystem::path& packing) {
+    constexpr uint64_t capacity = 4096;
+    std::filesystem::create_directories(packing / "read");
+    PackingReporter reporter;
+    volumemanager::VolumeManager vm(capacity);
+    vm.SetPackReporter(&reporter);
+    CheckPacking(vm.SetInputFileDir(packing.string()), "set input directory");
+    CheckPacking(vm.SetTempDir((packing / "temp").string()), "set temporary directory");
+    CheckPacking(vm.SetReadDir((packing / "read").string()), "set read directory");
+    std::mt19937 random(42);
+    std::map<uint64_t, std::string> expected;
+    for (uint64_t inode : {11, 12}) {
+        auto& data = expected[inode];
+        data.resize(2560);
+        for (char& byte : data) byte = static_cast<char>(random() & 0xff);
+        const auto name = std::to_string(inode);
+        std::ofstream file(packing / name, std::ios::binary);
+        file.write(data.data(), data.size());
+        file.close();
+        if (!file) throw std::runtime_error("cannot write overflow fixture");
+        CheckPacking(vm.AddFileToCollect(name, inode), "collect overflow file");
+    }
+    CheckPacking(vm.ForceSeal(), "seal overflow volumes");
+    if (reporter.next_id != 102 || reporter.reports.size() != 2 ||
+        reporter.reports[0].volume_id != 100 || reporter.reports[1].volume_id != 101 ||
+        reporter.reports[0].user_data_size + reporter.reports[1].user_data_size <= capacity)
+        throw std::runtime_error("overflow must produce two separately allocated volumes");
+
+    for (const auto& report : reporter.reports) {
+        if (report.file_count != 1 || report.inode_ids.size() != 1 || report.image_size > capacity)
+            throw std::runtime_error("expected one complete file per overflow volume");
+        const auto inode = report.inode_ids.front();
+        const auto image = packing / ("volume_" + std::to_string(report.volume_id) + ".vimg");
+        std::ofstream out(image, std::ios::binary);
+        CheckPacking(volumemanager::StreamVolumeBundle(report.volume_path, report.volume_id,
+            [&](const uint8_t* data, size_t size) {
+                out.write(reinterpret_cast<const char*>(data), size);
+                return out ? ErrorCode::SUCCESS : ErrorCode::IO_ERROR;
+            }), "stream overflow bundle");
+        out.close();
+        if (!out || std::filesystem::file_size(image) != report.image_size)
+            throw std::runtime_error("incomplete overflow volume");
+        CheckPacking(vm.RegisterReadImage(report.volume_id, image.string()), "register overflow image");
+        std::string path, bytes;
+        CheckPacking(vm.ReadFile(report.volume_id, inode, path), "restore overflow file");
+        volumemanager::PreparedFile file;
+        CheckPacking(file.Open(path), "open restored file");
+        CheckPacking(file.ReadRange(0, file.total_file_size(), bytes), "read restored file");
+        const auto source = expected.find(inode);
+        if (source == expected.end() || bytes != source->second)
+            throw std::runtime_error("overflow file missing, duplicated or overwritten");
+        expected.erase(source);
+    }
+}
+} // namespace
+
 int main(int argc, char** argv) try {
     if (argc != 5) throw std::runtime_error("port mds_address work_dir nonempty_inode");
-    // Regression: overflow must not pack two images with the same allocated ID.
-    const auto packing = std::filesystem::path(argv[3]) / "packing_fixture";
-    std::filesystem::create_directories(packing / "temp");
-    for (int n : {12, 180}) {
-        std::ofstream file(packing / std::to_string(n), std::ios::binary);
-        for (int i = 0; i < n; ++i) file.put(static_cast<char>(i * 73));
-    }
-    volumemanager::VolumeManager vm(200);
-    vm.SetBasePath(packing.string()); vm.SetTempDir((packing / "temp").string());
-    if (vm.AddFileToCollect("12", 11, 100) != volumemanager::ErrorCode::SUCCESS ||
-        vm.AddFileToCollect("180", 12, 100) != volumemanager::ErrorCode::SUCCESS ||
-        vm.pending_files_.size() != 1 || vm.pending_files_[0].inode_id != 12)
-        throw std::runtime_error("overflow must leave second file pending for a fresh image ID");
-    std::string tail;
-    if (vm.PackVolume(tail, 101) != volumemanager::ErrorCode::SUCCESS ||
-        !std::filesystem::exists(packing / "temp/volume_100.vimg") ||
-        !std::filesystem::exists(packing / "temp/volume_101.vimg"))
-        throw std::runtime_error("overflow images must both survive");
+    CheckOverflow(std::filesystem::path(argv[3]) / "packing_fixture");
     Source source; source.nonempty = std::stoull(argv[4]); brpc::Server data;
     Start(data, &source, 0);
     Scheduler scheduler; scheduler.address = "127.0.0.1:" + std::to_string(data.listen_address().port);

@@ -252,12 +252,9 @@ START_OPTICAL=true scripts/start_demo_stack.sh
 ```
 
 ## Tests
-`tests/optical_node/` runs the whole lifecycle in-process against fake real_node / scheduler / MDS
-clients as one ctest case (`optical_node`): archive batch shapes → download back pressure → pack →
-seal → burn → data-plane read over the 6 read RPCs (subscribe / prepare / ReadReady push / acquire /
-range read / two-level release) with CD read-back and cache hits → read-session & reference lifecycle
-→ LRU eviction → graceful shutdown and restart recovery → scheduler reporting (test point `C1`:
-`fork/exec` a real `optical_node_server` subprocess against the same fake scheduler to cover the
-one-shot `RegisterManagedNode`, the periodic `ReportHeartbeat` with device inventory, and
-`ReportOpticalLibraryStatus`). The corpus is synthesized in-process (no external jpg).
-See `tests/optical_node/README.md`.
+
+The manual `optical_node_full_test` target exercises the node with 1 GiB discs and
+102.4 MiB volumes. It uses the production read client, simulated media and loopback
+brpc peers for the hot node, MDS and Scheduler. A separate server process verifies
+registration and reporting after recovery. See the [test instructions](../../../tests/optical_node/README.md)
+for the build command, capacity scaling and fault scenarios.

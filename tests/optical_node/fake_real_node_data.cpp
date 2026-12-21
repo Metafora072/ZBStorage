@@ -1,155 +1,50 @@
 #include "fake_real_node_data.h"
 
-#include "optical_node_test_support.h"
-
 #include <algorithm>
-#include <fstream>
-#include <functional>
-#include <sstream>
+#include <cstring>
+#include <stdexcept>
 
 namespace zb::optical_node::test {
 
-namespace {
-
-// 逐行读文本，跳过空行与 '#' 注释行。
-bool ForEachDataLine(const std::string& path,
-                     const std::function<bool(const std::string&)>& handle,
-                     std::string* error) {
-    std::ifstream input(path);
-    if (!input.is_open()) {
-        *error = "无法打开文件: " + path;
-        return false;
+void Corpus::Add(uint64_t inode, uint64_t size, uint64_t unit) {
+    if (!unit || !inode || files_.count(inode)) throw std::invalid_argument("invalid corpus file");
+    auto& file = files_.emplace(inode, CorpusFile{inode, size, unit}).first->second;
+    for (uint64_t offset = 0; offset < size; offset += unit) {
+        const auto index = offset / unit;
+        ObjectInfo obj{inode, index, std::min(unit, size - offset),
+                       "obj-" + std::to_string(inode) + "-" + std::to_string(index)};
+        objects_.emplace(obj.object_id, obj);
+        file.objects.push_back(std::move(obj));
     }
-    std::string line;
-    size_t line_no = 0;
-    while (std::getline(input, line)) {
-        ++line_no;
-        const std::string trimmed = Trim(line);
-        if (trimmed.empty() || trimmed[0] == '#') {
-            continue;
-        }
-        if (!handle(trimmed)) {
-            *error = "解析失败 " + path + ":" + std::to_string(line_no);
-            return false;
-        }
-    }
-    return true;
 }
 
-}  // namespace
-
-bool Corpus::LoadObjects(const std::string& corpus_dir, std::string* error) {
-    std::string dir = corpus_dir;
-    if (!dir.empty() && dir.back() != '/') {
-        dir += '/';
-    }
-
-    // manifest.tsv: inode_id, file_size, object_unit_size, object_count,
-    //               node_id, disk_id, volume_index, object_dir
-    return ForEachDataLine(
-        dir + "manifest.tsv",
-        [this, error](const std::string& line) {
-            const std::vector<std::string> fields = SplitBy(line, '\t');
-            if (fields.size() < 8) {
-                *error = "manifest.tsv 字段数不足 8: " + line;
-                return false;
-            }
-            CorpusFile file;
-            file.inode_id = ::strtoull(fields[0].c_str(), nullptr, 10);
-            file.file_size = ::strtoull(fields[1].c_str(), nullptr, 10);
-            file.object_unit_size = ::strtoull(fields[2].c_str(), nullptr, 10);
-            const uint64_t object_count = ::strtoull(fields[3].c_str(), nullptr, 10);
-            file.node_id = Trim(fields[4]);
-            file.disk_id = Trim(fields[5]);
-            file.volume_index = ::strtoull(fields[6].c_str(), nullptr, 10);
-            file.object_dir = Trim(fields[7]);
-
-            uint64_t covered = 0;
-            for (uint64_t index = 0; index < object_count; ++index) {
-                ObjectInfo object;
-                object.object_index = index;
-                object.object_offset = 0;
-                object.length = std::min(file.object_unit_size, file.file_size - covered);
-                object.object_id = "obj-" + std::to_string(file.inode_id) + "-" +
-                                   std::to_string(index);
-                object.path = file.object_dir + "/" + object.object_id + ".dat";
-                covered += object.length;
-                file.objects.push_back(object);
-            }
-            if (covered != file.file_size) {
-                *error = "manifest.tsv 分片覆盖不足 inode=" + std::to_string(file.inode_id);
-                return false;
-            }
-            // 存入 files_ 后再登记对象指针，保证指针指向 map 内稳定的存储。
-            CorpusFile& stored = files_[file.inode_id];
-            stored = std::move(file);
-            for (const ObjectInfo& object : stored.objects) {
-                objects_by_id_[object.object_id] = &object;
-            }
-            return true;
-        },
-        error);
-}
-
-bool Corpus::Load(const std::string& corpus_dir, std::string* error) {
-    if (!LoadObjects(corpus_dir, error)) return false;
-    // expected_pack_plan.tsv: volume_index, count, inode_id,inode_id,...
-    const bool plan_ok = ForEachDataLine(
-        corpus_dir + "/expected_pack_plan.tsv",
-        [this, error](const std::string& line) {
-            const std::vector<std::string> fields = SplitBy(line, '\t');
-            if (fields.size() < 3) {
-                *error = "expected_pack_plan.tsv 字段数不足 3: " + line;
-                return false;
-            }
-            PackPlanGroup group;
-            group.volume_index = ::strtoull(fields[0].c_str(), nullptr, 10);
-            const uint64_t count = ::strtoull(fields[1].c_str(), nullptr, 10);
-            group.inodes = ParseInodeCsv(fields[2]);
-            if (group.inodes.size() != count) {
-                *error = "expected_pack_plan.tsv count 与 inode 列表不一致: " + line;
-                return false;
-            }
-            plan_.push_back(group);
-            return true;
-        },
-        error);
-    if (!plan_ok) {
-        return false;
-    }
-
-    if (files_.empty() || plan_.empty()) {
-        *error = "语料为空: " + corpus_dir;
-        return false;
-    }
-    return true;
-}
-
-const CorpusFile* Corpus::Find(uint64_t inode_id) const {
-    const auto it = files_.find(inode_id);
+const CorpusFile* Corpus::Find(uint64_t inode) const {
+    const auto it = files_.find(inode);
     return it == files_.end() ? nullptr : &it->second;
 }
 
 const ObjectInfo* Corpus::FindObject(const std::string& object_id) const {
-    const auto it = objects_by_id_.find(object_id);
-    return it == objects_by_id_.end() ? nullptr : it->second;
+    const auto it = objects_.find(object_id);
+    return it == objects_.end() ? nullptr : &it->second;
 }
 
-bool Corpus::ReadFileContent(uint64_t inode_id, std::string* out) const {
-    const CorpusFile* file = Find(inode_id);
-    if (file == nullptr || out == nullptr) {
-        return false;
+std::string Corpus::Range(uint64_t inode, uint64_t offset, size_t size) const {
+    const auto& file = files_.at(inode);
+    if (offset > file.file_size || size > file.file_size - offset)
+        throw std::out_of_range("range exceeds source file");
+    std::string bytes(size, '\0');
+    // SplitMix64 可按下标定位。对象、压缩帧、客户端分段的边界可任意错开。
+    for (size_t pos = 0; pos < size;) {
+        const auto start = offset + pos;
+        uint64_t word = (inode << 40) + (start / 8 + 1) * 0x9e3779b97f4a7c15ULL;
+        word = (word ^ (word >> 30)) * 0xbf58476d1ce4e5b9ULL;
+        word = (word ^ (word >> 27)) * 0x94d049bb133111ebULL;
+        word ^= word >> 31;
+        const size_t count = std::min<size_t>(size - pos, 8 - start % 8);
+        std::memcpy(bytes.data() + pos, reinterpret_cast<const char*>(&word) + start % 8, count);
+        pos += count;
     }
-    out->clear();
-    out->reserve(static_cast<size_t>(file->file_size));
-    for (const ObjectInfo& object : file->objects) {
-        std::string piece;
-        if (!ReadFileRange(object.path, object.object_offset, object.length, &piece)) {
-            return false;
-        }
-        out->append(piece);
-    }
-    return out->size() == file->file_size;
+    return bytes;
 }
 
 }  // namespace zb::optical_node::test

@@ -75,7 +75,7 @@
 
 同一进程内，若已交接前卷或存在待确认的前卷，用相同 inode、文件版本、大小和归档数据重新开始会话。管理器先处理待确认的交接，再从第一个未确认的帧恢复。以新句柄返回的绝对偏移为准。中断后 `ForceSeal()` 返回接收错误，由下载方重新提供数据。进程重启后的恢复需要上层另行持久化进度。
 
-可用 `bash tests/optical_node/run_volume_manager_new_10g_test.sh cache slices` 验证接收、取消、暂存重试、跨卷续传和读回。
+当前归档和跨卷读回的测试入口见[光盘节点单模块全量测试](../../../../../tests/optical_node/README.md)。
 
 ### 第二轮优化
 
@@ -137,7 +137,7 @@
 
 6. `StreamVolumeBundle` 先输出元文件，再按清单顺序分块读取各源区间。接收方可以用同一接口计算整卷摘要或供给刻录端。发生错误时调用方丢弃未完成的输出，重试时从头调用。清单不进入光盘。
 
-7. 独立测试将 `pack`、`assemble`、`read`、`verify` 分开执行。测试程序在 `assemble` 阶段模拟光盘节点，拼接成 `image_dir/volume_<id>.vimg`。读回时登记 V4 镜像、解压并逐字节验证。运行入口为 `tests/optical_node/run_volume_manager_new_10g_test.sh`。
+7. 独立测试将 `pack`、`assemble`、`read`、`verify` 分开执行。测试程序在 `assemble` 阶段模拟光盘节点，拼接成 `image_dir/volume_<id>.vimg`。读回时登记 V4 镜像、解压并逐字节验证。该阶段的独立驱动已移除。
 
 ## 光盘节点接入
 

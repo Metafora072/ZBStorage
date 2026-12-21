@@ -198,6 +198,7 @@ public:
         if (q->offset() != 0 || q->size() != f.size) {
             r->mutable_status()->set_code(rpc::STATUS_INVALID_ARGUMENT); return;
         }
+        r->mutable_status()->set_code(rpc::STATUS_OK);
         auto* meta = r->mutable_meta(); meta->set_inode_id(f.inode);
         meta->set_file_size(f.size); meta->set_object_unit_size(kUnit); meta->set_version(7);
         for (uint64_t offset = 0, index = 0; offset < f.size; offset += kUnit, ++index) {
@@ -235,6 +236,7 @@ public:
         if (!in.read(data.data(), data.size())) {
             r->mutable_status()->set_code(rpc::STATUS_IO_ERROR); return;
         }
+        r->mutable_status()->set_code(rpc::STATUS_OK);
         r->set_bytes(data.size()); r->set_data(std::move(data));
     }
 };
@@ -244,7 +246,9 @@ void Archive(State& s) {
     options.timeout_ms = 10000; options.max_retry = 0;
     if (channel.Init(s.optical.c_str(), &options)) throw std::runtime_error("channel init failed");
     rpc::OpticalNodeService_Stub stub(&channel);
-    rpc::SendArchiveMetadataRequest q; q.set_batch_id(1);
+    rpc::SendArchiveMetadataRequest q;
+    q.set_batch_id(1);
+    q.set_end_of_batch(true);
     {
         std::lock_guard<std::mutex> lock(s.mu);
         if (s.calls["archive"]++) throw std::runtime_error("archive already submitted");
@@ -255,7 +259,7 @@ void Archive(State& s) {
     }
     rpc::ArchiveReply r; brpc::Controller cntl;
     stub.SendArchiveMetadata(&cntl, &q, &r, nullptr);
-    if (cntl.Failed() || r.status().code() != rpc::MDS_OK)
+    if (cntl.Failed() || !r.has_status() || r.status().code() != rpc::MDS_OK)
         throw std::runtime_error("archive: " + cntl.ErrorText() + " " + r.status().message());
 }
 } // namespace

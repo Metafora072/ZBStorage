@@ -19,11 +19,11 @@ import socket
 import subprocess
 import tempfile
 import time
-import zlib
 
 HERE = Path(__file__).resolve().parent
 MIB = 1024 * 1024
 UNIT = 256 * 1024
+LARGE_INODES = (1002, 1003, 1004)
 
 
 def require(condition, message):
@@ -94,9 +94,8 @@ class Environment:
 def generate_corpus(root, demo_text=False):
     expected = root / 'expected'
     expected.mkdir()
-    # First image: empty + small + large; second image: another; third: seal trigger.
-    # A 10 MiB volume fits only one of the ~9.25 MiB incompressible files.
-    # A 12 MiB disc holds one image, so the third image seals the second disc.
+    # Each ~9.25 MiB incompressible file needs its own 10 MiB volume and 12 MiB disc.
+    # Concurrent downloads can finish in a different order from the manifest.
     greeting = (b'Hello from the optical node!\n'
                 b'This file was archived, prepared asynchronously, and read through FUSE.\n')
     small = (1001, 'hello.txt', len(greeting)) if demo_text else (1001, 'small.bin', 123)
@@ -104,28 +103,18 @@ def generate_corpus(root, demo_text=False):
              (1002, 'large.bin', 9 * MIB + UNIT + 123),
              (1003, 'another.bin', 9 * MIB + UNIT + 17),
              (1004, 'tail.bin', 9 * MIB + UNIT + 31)]
-    files, rows, groups, pending, group = {}, [], [], 0, []
+    files, rows = {}, []
     for inode, name, size in specs:
         data = greeting if demo_text and inode == 1001 else random.Random(20261014 + inode).randbytes(size)
         source = expected / name
         source.write_bytes(data)
-        compressed = len(zlib.compress(data, 9)) if data else 0
-        require(compressed < 10 * MIB, 'test file exceeds volume capacity')
-        if pending + compressed > 10 * MIB:
-            groups.append(group)
-            pending, group = 0, []
-        pending += compressed
-        group.append(inode)
         files[inode] = {'name': name, 'size': size, 'sha256': hashlib.sha256(data).hexdigest(),
                         'source': str(source)}
         rows.append(f'{inode}\t{size}\t/{name}\t{source}')
-    if group:
-        groups.append(group)
-    require(groups == [[1000, 1001, 1002], [1003], [1004]], 'unexpected compression/pack plan')
     manifest = root / 'corpus.tsv'
     manifest.write_text('\n'.join(rows) + '\n')
     (root / 'corpus.json').write_text(json.dumps(files, indent=2) + '\n')
-    return manifest, files, groups
+    return manifest, files
 
 
 def reports(path):
@@ -144,7 +133,7 @@ def reports(path):
 
 
 def run(args, root, result, on_ready=None):
-    corpus, files, groups = generate_corpus(root, demo_text=getattr(args, 'demo', False))
+    corpus, files = generate_corpus(root, demo_text=getattr(args, 'demo', False))
     mount = root / 'mount'
     mount.mkdir()
     control = root / 'control.sock'
@@ -195,21 +184,28 @@ def run(args, root, result, on_ready=None):
 
             def archive_complete():
                 packed, burned = reports(node_log_path)
-                return (packed, burned) if len(packed) == 3 and len(burned) == 2 else None
+                expected = len(LARGE_INODES)
+                require(len(packed) <= expected and len(burned) <= expected, 'unexpected extra image or disc')
+                if len(packed) == len(burned) == expected:
+                    return packed, burned
 
             packed, burned = wait_for(archive_complete, args.timeout, 'archive reports timed out', [node, env.process])
-            require(sorted(sorted(v) for v in packed.values()) == groups, 'actual packing differs from corpus')
+            require(sorted(image for images in burned.values() for image in images) == sorted(packed),
+                    'burn reports must cover each packed image exactly once')
             locations = {}
             for disc, images in burned.items():
                 require(len(images) == 1, 'test disc must contain exactly one image')
                 require((archive / 'disc_sim' / f'disc_{disc}.vdisc').is_file(), 'reported disc missing')
-                for image in images:
-                    require(not (archive / 'image' / f'volume_{image}.vimg').exists(), 'cold-read image still cached')
-                    for inode in packed[image]:
-                        require(inode not in locations, 'inode archived twice')
-                        locations[inode] = {'disc': disc, 'image': image}
-                        require(env.command(f'PUBLISH {inode} {disc} {image}') == 'OK PUBLISH', 'publish failed')
-            require(set(locations) == {1000, 1001, 1002, 1003}, 'unexpected published files')
+                image = images[0]
+                require(not (archive / 'image' / f'volume_{image}.vimg').exists(), 'cold-read image still cached')
+                require(len(set(packed[image]).intersection(LARGE_INODES)) == 1, 'expected one large file per image')
+                for inode in packed[image]:
+                    require(inode not in locations, 'inode archived twice')
+                    locations[inode] = {'disc': disc, 'image': image}
+            require(set(locations) == set(files), 'archive reports do not cover the corpus')
+            require(locations[1000] == locations[1001], 'empty and small files must share one image')
+            for inode, loc in locations.items():
+                require(env.command(f"PUBLISH {inode} {loc['disc']} {loc['image']}") == 'OK PUBLISH', 'publish failed')
             (root / 'locations.json').write_text(json.dumps(locations, indent=2) + '\n')
             result['archive'] = {'packed_images': len(packed), 'burned_discs': len(burned), 'locations': locations}
             print('归档完成，模拟 MDS 已发布实际光盘位置；启动原有 FUSE 客户端。', flush=True)
@@ -302,11 +298,13 @@ def run(args, root, result, on_ready=None):
                                         'sha256': info['sha256'], 'lifecycle': lifecycle})
                 print(f"PASS {info['name']} cold={cold} bytes={len(expected)} prepare={ready-start:.2f}s", flush=True)
 
-            check_file(1002, True, lifecycle=True)
-            check_file(1002, False)  # reuse preparation after closing all readers
-            check_file(1001, False)  # same image, different inode
-            check_file(1000, False)  # empty file
-            check_file(1003, True)  # another image/disc
+            for inode in LARGE_INODES:
+                check_file(inode, True, lifecycle=(inode == 1002))
+                if inode == 1002:
+                    check_file(inode, False)  # reuse preparation after closing all readers
+                if locations[inode] == locations[1001]:
+                    check_file(1001, False)  # same image, different inode
+                    check_file(1000, False)  # empty file
             subprocess.run(['fusermount3', '-u', str(mount)], check=True, timeout=15)
             require(client.wait(timeout=20) == 0, 'client exit failed')
             require(not control.exists(), 'client left control socket')

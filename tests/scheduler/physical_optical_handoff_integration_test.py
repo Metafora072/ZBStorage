@@ -70,10 +70,10 @@ def run(build, external_root):
         config = dict(
             optical_config(cluster, SOURCE),
             OPTICAL_NODE_MDS_ADDRESS=cluster.mds,
-            OPTICAL_VOLUME_SIZE_BYTES=1024,
+            OPTICAL_VOLUME_SIZE_BYTES=64 * 1024,
             OPTICAL_SPACE_CAPACITY_IN_IMAGES=8,
             OPTICAL_ARCHIVE_MAX_WRITE_IMAGES=4,
-            OPTICAL_DISC_CAPACITY_BYTES=8192,
+            OPTICAL_DISC_CAPACITY_BYTES=1024 * 1024,
             OPTICAL_DISC_STANDARD_IMAGE_COUNT=1,
             OPTICAL_DISC_BLOCK_SIZE_BYTES=4096,
             OPTICAL_LIBRARY_BURN_FIXED_SECONDS=0.001,

@@ -1,6 +1,6 @@
 #include "fake_services.h"
 
-#include "optical_node_test_support.h"
+#include <stdexcept>
 
 #include <brpc/controller.h>
 #include <butil/endpoint.h>
@@ -40,7 +40,7 @@ void FakeRealNodeService::ResolveFileRead(google::protobuf::RpcController* contr
         slice->set_object_index(static_cast<uint32_t>(object.object_index));
         slice->set_object_id(object.object_id);
         slice->set_disk_id(file->disk_id);
-        slice->set_object_offset(object.object_offset);
+        slice->set_object_offset(0);
         slice->set_length(object.length);
     }
 }
@@ -63,16 +63,69 @@ void FakeRealNodeService::ReadObject(google::protobuf::RpcController* controller
         return;
     }
 
-    // 被测节点强校验返回长度 == 分片 length，因此这里必须精确返回请求的字节数。
-    std::string data;
-    if (!ReadFileRange(object->path, request->offset(), request->size(), &data)) {
+    const auto& file = *corpus_->Find(object->inode_id);
+    if (request->offset() > object->length || request->size() > object->length - request->offset()) {
         response->mutable_status()->set_code(zb::rpc::STATUS_IO_ERROR);
-        response->mutable_status()->set_message("object range read failed");
+        response->mutable_status()->set_message("range exceeds object");
         return;
     }
+    auto data = corpus_->Range(object->inode_id,
+                               object->object_index * file.object_unit_size + request->offset(),
+                               request->size());
+    read_bytes += data.size();
     response->mutable_status()->set_code(zb::rpc::STATUS_OK);
     response->set_bytes(static_cast<uint64_t>(data.size()));
     response->set_data(std::move(data));
+}
+
+FakeMdsService::Reports FakeMdsService::Snapshot() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return reports_;
+}
+
+void FakeMdsService::AllocateAvailableImageId(google::protobuf::RpcController*,
+    const zb::rpc::AllocateAvailableImageIdRequest*, zb::rpc::AllocateAvailableImageIdReply* reply,
+    google::protobuf::Closure* done) {
+    brpc::ClosureGuard guard(done);
+    reply->set_image_id("img-" + std::to_string(++image_id_));
+    reply->mutable_status()->set_code(zb::rpc::MDS_OK);
+}
+
+void FakeMdsService::AllocateAvailableDiscId(google::protobuf::RpcController*,
+    const zb::rpc::AllocateAvailableDiscIdRequest*, zb::rpc::AllocateAvailableDiscIdReply* reply,
+    google::protobuf::Closure* done) {
+    brpc::ClosureGuard guard(done);
+    reply->set_disc_id("disc-" + std::to_string(++disc_id_));
+    reply->mutable_status()->set_code(zb::rpc::MDS_OK);
+}
+
+void FakeMdsService::ReportFilesPackedToImage(google::protobuf::RpcController*,
+    const zb::rpc::ReportFilesPackedToImageRequest* request, zb::rpc::SimpleArchiveReportReply* reply,
+    google::protobuf::Closure* done) {
+    brpc::ClosureGuard guard(done);
+    std::lock_guard<std::mutex> lock(mutex_);
+    reports_.packs.push_back(*request);
+    reply->set_updated_files(request->inode_ids_size());
+    reply->mutable_status()->set_code(zb::rpc::MDS_OK);
+}
+
+void FakeMdsService::ReportImagesBurnedToDisc(google::protobuf::RpcController*,
+    const zb::rpc::ReportImagesBurnedToDiscRequest* request, zb::rpc::SimpleArchiveReportReply* reply,
+    google::protobuf::Closure* done) {
+    brpc::ClosureGuard guard(done);
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (reject_burns) {
+        reports_.rejected.push_back(*request);
+        reply->mutable_status()->set_code(zb::rpc::MDS_UNAVAILABLE);
+        return;
+    }
+    reports_.burns.push_back(*request);
+    uint64_t files = 0;
+    for (const auto& id : request->image_ids())
+        for (const auto& pack : reports_.packs)
+            if (pack.image_id() == id) files += pack.inode_ids_size();
+    reply->set_updated_files(files);
+    reply->mutable_status()->set_code(zb::rpc::MDS_OK);
 }
 
 void FakeSchedulerService::GetClusterView(google::protobuf::RpcController* controller,
@@ -189,11 +242,10 @@ zb::rpc::ReportOpticalLibraryStatusRequest FakeSchedulerService::LibraryStatusSn
 }
 
 LocalServer::LocalServer(google::protobuf::Service* service) {
-    Require(server_.AddService(service, brpc::SERVER_DOESNT_OWN_SERVICE) == 0,
-            "AddService 失败");
-    Require(server_.Start("127.0.0.1:0", nullptr) == 0, "Server.Start 失败");
+    if (server_.AddService(service, brpc::SERVER_DOESNT_OWN_SERVICE) != 0 ||
+        server_.Start("127.0.0.1:0", nullptr) != 0)
+        throw std::runtime_error("cannot start loopback brpc service");
     address_ = butil::endpoint2str(server_.listen_address()).c_str();
-    Require(!address_.empty(), "取回监听地址失败");
 }
 
 LocalServer::~LocalServer() {

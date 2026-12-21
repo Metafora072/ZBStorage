@@ -1,11 +1,12 @@
 #pragma once
 
-// 仿真上层所需的假服务：real_node（提供归档文件分片数据）与 scheduler（返回节点视图）。
-// 两者都是真 brpc server，监听 127.0.0.1 的临时端口。
+// 仿真上层所需的假服务：热节点、MDS 与 Scheduler。
+// 使用 brpc server，监听 127.0.0.1 的临时端口。
 
 #include "fake_real_node_data.h"
 
 #include <brpc/server.h>
+#include <mds.pb.h>
 #include <real_node.pb.h>
 #include <scheduler.pb.h>
 
@@ -16,8 +17,8 @@
 
 namespace zb::optical_node::test {
 
-// 假 real_node：按语料 manifest 的分片布局答复 ResolveFileRead / ReadObject。
-// 数据从磁盘对象文件按偏移读取，不在内存驻留整份语料。
+// 假 real_node：按测试语料的分片布局答复 ResolveFileRead / ReadObject。
+// 按偏移生成数据，不在内存驻留整份语料。
 class FakeRealNodeService : public zb::rpc::RealNodeService {
 public:
     explicit FakeRealNodeService(const Corpus* corpus) : corpus_(corpus) {}
@@ -35,9 +36,40 @@ public:
     // 调用计数：用于断言下载链路确实按分片走完全程（非竞态可观测量）。
     std::atomic<int> resolve_calls{0};
     std::atomic<int> read_calls{0};
+    std::atomic<uint64_t> read_bytes{0};
 
 private:
     const Corpus* corpus_{nullptr};
+};
+
+// 只分配编号和记录 RPC，不实现 MDS 的存储逻辑。故障期间保留每次重试的原始请求。
+class FakeMdsService : public zb::rpc::MdsService {
+public:
+    struct Reports {
+        std::vector<zb::rpc::ReportFilesPackedToImageRequest> packs;
+        std::vector<zb::rpc::ReportImagesBurnedToDiscRequest> burns;
+        std::vector<zb::rpc::ReportImagesBurnedToDiscRequest> rejected;
+    };
+    Reports Snapshot() const;
+    std::atomic<bool> reject_burns{false};
+
+    void AllocateAvailableImageId(google::protobuf::RpcController*,
+        const zb::rpc::AllocateAvailableImageIdRequest*, zb::rpc::AllocateAvailableImageIdReply*,
+        google::protobuf::Closure*) override;
+    void AllocateAvailableDiscId(google::protobuf::RpcController*,
+        const zb::rpc::AllocateAvailableDiscIdRequest*, zb::rpc::AllocateAvailableDiscIdReply*,
+        google::protobuf::Closure*) override;
+    void ReportFilesPackedToImage(google::protobuf::RpcController*,
+        const zb::rpc::ReportFilesPackedToImageRequest*, zb::rpc::SimpleArchiveReportReply*,
+        google::protobuf::Closure*) override;
+    void ReportImagesBurnedToDisc(google::protobuf::RpcController*,
+        const zb::rpc::ReportImagesBurnedToDiscRequest*, zb::rpc::SimpleArchiveReportReply*,
+        google::protobuf::Closure*) override;
+
+private:
+    mutable std::mutex mutex_;
+    Reports reports_;
+    std::atomic<uint64_t> image_id_{1000}, disc_id_{500};
 };
 
 // 假 scheduler：GetClusterView 返回单个 NODE_REAL 节点，地址指向假 real_node；

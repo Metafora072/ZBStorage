@@ -1246,74 +1246,22 @@ if(BUILD_TESTING)
         tests/mds/simple_archive_optical_peer.cpp ${ZB_SIMPLE_OPTICAL_SOURCES})
     target_include_directories(simple_archive_optical_peer PRIVATE ${ZB_SIMPLE_OPTICAL_INCLUDES})
     target_link_libraries(simple_archive_optical_peer PRIVATE ${ZB_SIMPLE_OPTICAL_LIBS})
-    # 手动运行的 100 MiB 闭环用例。直接编译光盘读客户端，无需 FUSE 挂载。
-    add_executable(optical_node_read_loop_test EXCLUDE_FROM_ALL
-        tests/optical_node/optical_node_read_loop_test.cpp
+    # 光盘节点单模块全量测试，显式构建。通过回环 brpc 连接生产读客户端，无需 FUSE。
+    add_executable(optical_node_full_test EXCLUDE_FROM_ALL
+        tests/optical_node/optical_node_full_test.cpp
+        tests/optical_node/optical_node_runtime_state_codec_test.cpp
         tests/optical_node/fake_services.cpp
         tests/optical_node/fake_client.cpp
         tests/optical_node/fake_real_node_data.cpp
         src/client/optical/OpticalReadClient.cpp
         src/client/metrics/IoLatency.cpp
         ${ZB_SIMPLE_OPTICAL_SOURCES})
-    target_include_directories(optical_node_read_loop_test PRIVATE ${ZB_SIMPLE_OPTICAL_INCLUDES})
-    target_link_libraries(optical_node_read_loop_test PRIVATE ${ZB_SIMPLE_OPTICAL_LIBS})
-    target_link_options(optical_node_read_loop_test PRIVATE -Wl,--wrap=pread)
-
-    add_executable(optical_node_archive_integration_test EXCLUDE_FROM_ALL
-        tests/optical_node/optical_node_archive_integration_test.cpp
-        tests/optical_node/fake_services.cpp
-        tests/optical_node/fake_client.cpp
-        tests/optical_node/fake_real_node_data.cpp
-        src/common/metrics/NodeMetricsCollector.cpp
-        src/data_node/optical_node/config/OpticalNodeConfig.cpp
-        src/data_node/optical_node/service/OpticalStorageServiceImpl.cpp
-        src/data_node/optical_node/service/OpticalLibraryHandoff.cpp
-        src/data_node/optical_node/service/BrpcOpticalNodeService.cpp
-        src/data_node/optical_node/service/ReadEventSessionRegistry.cpp
-    )
-    target_include_directories(optical_node_archive_integration_test
-        PRIVATE
-            ${CMAKE_CURRENT_SOURCE_DIR}/src
-            ${CMAKE_CURRENT_SOURCE_DIR}/src/data_node/optical_node/service
-            ${ZBSTORAGE_BRPC_INCLUDE_DIRS}
-            ${GFLAGS_INCLUDE_PATH}
-            ${CMAKE_CURRENT_BINARY_DIR}
-    )
-    target_link_libraries(optical_node_archive_integration_test
-        PRIVATE
-            optical_node_manager
-            zb_proto
-            brpc-static
-            ${GFLAGS_LIBRARY}
-            ${CMAKE_THREAD_LIBS_INIT}
-    )
-    if(BRPC_DYNAMIC_LIB)
-        target_link_libraries(optical_node_archive_integration_test PRIVATE ${BRPC_DYNAMIC_LIB})
-    endif()
-    # 综合用例内含「节点上报」测试点：会 fork/exec 真 optical_node_server 子进程，故建立构建依赖。
-    add_dependencies(optical_node_archive_integration_test optical_node_server)
-
-    add_executable(cd_manager_sim_test EXCLUDE_FROM_ALL tests/optical_node/cd_manager_sim_test.cpp)
-    target_link_libraries(cd_manager_sim_test PRIVATE optical_node_manager)
-
-    add_executable(optical_disc_assembly_test EXCLUDE_FROM_ALL
-        tests/optical_node/optical_disc_assembly_test.cpp)
-    target_link_libraries(optical_disc_assembly_test PRIVATE optical_node_manager zb_node_metrics)
-    target_link_options(optical_disc_assembly_test PRIVATE -Wl,--wrap=pread)
-
-    add_executable(pack_handoff_test EXCLUDE_FROM_ALL tests/optical_node/pack_handoff_test.cpp)
-    target_link_libraries(pack_handoff_test PRIVATE optical_node_manager)
-    target_link_options(pack_handoff_test PRIVATE -Wl,--wrap=fsync)
-
-    add_executable(optical_node_runtime_state_codec_test EXCLUDE_FROM_ALL
-        tests/optical_node/optical_node_runtime_state_codec_test.cpp
-    )
-    target_include_directories(optical_node_runtime_state_codec_test
-        PRIVATE
-            ${ZLIB_INCLUDE_DIRS}
-            ${OPENSSL_INCLUDE_DIR}
-            ${CMAKE_CURRENT_SOURCE_DIR}/src/data_node/optical_node/optical_node_manager
-    )
+    target_include_directories(optical_node_full_test PRIVATE ${ZB_SIMPLE_OPTICAL_INCLUDES})
+    target_link_libraries(optical_node_full_test PRIVATE ${ZB_SIMPLE_OPTICAL_LIBS})
+    target_link_options(optical_node_full_test PRIVATE -Wl,--wrap=pread)
+    target_compile_definitions(optical_node_full_test PRIVATE
+        OPTICAL_SERVER_PATH="$<TARGET_FILE:optical_node_server>")
+    add_dependencies(optical_node_full_test optical_node_server)
 endif()
 
 option(ZB_BUILD_LHM_BRIDGE "Build isolated experimental LHM inode bridge" OFF)

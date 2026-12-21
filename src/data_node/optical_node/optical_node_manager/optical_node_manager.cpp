@@ -1378,11 +1378,9 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
             std::vector<uint8_t> record(metadata.begin() + start, metadata.begin() + cursor);
             volumemanager::FileMetadata file;
             if (volumemanager::Serializer::DeserializeFileMetadata(record, file) !=
-                    volumemanager::ErrorCode::SUCCESS || file.inode_id == 0 ||
-                file.volume_id != image.volume_id || !inodes.insert(file.inode_id).second ||
-                file.offset_in_volume < volume.user_data_offset ||
-                file.offset_in_volume - volume.user_data_offset > volume.user_data_size ||
-                file.compressed_size > volume.user_data_size - (file.offset_in_volume - volume.user_data_offset))
+                    volumemanager::ErrorCode::SUCCESS ||
+                !volumemanager::Serializer::ValidateFileRecord(file, volume) ||
+                !inodes.insert(file.inode_id).second)
                 return fail("inconsistent archived file metadata");
             files->push_back(std::move(file));
         }
@@ -1394,12 +1392,11 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
         return true;
     }
 
-    // 流式核验实际文件载荷，不创建读缓存，不用卷索引摘要冒充文件摘要。
-    bool OpticalNodeManager::HashArchivedFile(const ArchivedImage& image,
-        const volumemanager::FileMetadata& file, std::string* sha, std::string* error) {
+    // 每卷独立检查解压字节数和帧数，所有卷按原文件顺序更新同一个摘要。
+    static bool UpdateArchivedDigest(const std::string& disc_dir,
+        const OpticalNodeManager::ArchivedImage& image, const volumemanager::FileRecord& file,
+        Sha256& hash, std::string* error) {
         const auto fail = [&](const char* msg) { if (error) *error = msg; return false; };
-        if (!sha) return fail("missing archived payload digest output");
-        sha->clear();
         if (file.volume_id != image.volume_id ||
             image.location.offset_in_disc > UINT64_MAX - image.location.image_size_bytes ||
             file.offset_in_volume > image.location.image_size_bytes ||
@@ -1411,9 +1408,7 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
         if (!file.is_compressed && file.compressed_size != file.file_size)
             return fail("uncompressed archived payload length mismatch");
 
-        Sha256 hash;
-        if (!hash.IsValid()) return fail("archived payload digest initialization failed");
-        const auto path = disc_sim_dir_ + "disc_" + image.location.disk_id + ".vdisc";
+        const auto path = disc_dir + "disc_" + image.location.disk_id + ".vdisc";
         butil::ScopedFD fd(::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
         if (!fd.is_valid()) return fail("cannot open archived payload");
         const uint64_t start = image.location.offset_in_disc + file.offset_in_volume;
@@ -1465,6 +1460,52 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
         }
         if (produced != file.file_size || (file.is_compressed && frames != file.slice_end - file.slice_start))
             return fail("archived payload length or frame count mismatch");
+        return true;
+    }
+
+    bool OpticalNodeManager::HashArchivedFile(const ArchivedImage& image,
+        const volumemanager::FileMetadata& file, std::string* sha, std::string* error) {
+        const auto fail = [&](const char* msg) { if (error) *error = msg; return false; };
+        if (!sha) return fail("missing archived payload digest output");
+        sha->clear();
+        if (file.volume_id != image.volume_id || file.IsFrontFragment())
+            return fail("archived file digest requires a complete file or its tail volume");
+
+        // 尾卷表按原文件顺序包含尾卷自身。只在锁内复制所需前卷的位置，跨盘读不持锁。
+        std::vector<ArchivedImage> fronts;
+        if (!file.volume_table.empty()) {
+            if (file.volume_table.size() < 2 || file.volume_table.back() != image.volume_id)
+                return fail("invalid archived file volume table");
+            fronts.reserve(file.volume_table.size() - 1);
+            std::lock_guard<std::mutex> lock(disc_image_index_mutex_);
+            for (size_t i = 0; i + 1 < file.volume_table.size(); ++i) {
+                const auto id = file.volume_table[i];
+                const auto it = disc_image_index_.find(id);
+                if (it == disc_image_index_.end()) return fail("archived file volume missing from index");
+                fronts.push_back({id, it->second});
+            }
+        }
+
+        Sha256 hash;
+        if (!hash.IsValid()) return fail("archived payload digest initialization failed");
+        uint32_t next_slice = 0;
+        uint64_t remaining = file.total_file_size;
+        for (const auto& front : fronts) {
+            std::vector<volumemanager::FileMetadata> records;
+            if (!ReadArchivedImageFiles(front, &records, error)) return false;
+            if (records.size() != 1) return fail("expected one archived front fragment");
+            const auto& part = records.front();
+            if (!part.IsFrontFragment() || part.inode_id != file.inode_id ||
+                part.total_file_size != file.total_file_size || part.file_size > remaining ||
+                part.slice_start != next_slice || part.slice_end > file.slice_start)
+                return fail("inconsistent archived file fragment");
+            if (!UpdateArchivedDigest(disc_sim_dir_, front, part, hash, error)) return false;
+            next_slice = part.slice_end;
+            remaining -= part.file_size;
+        }
+        if (file.slice_start != next_slice || file.file_size != remaining)
+            return fail("incomplete archived file slice range or size");
+        if (!UpdateArchivedDigest(disc_sim_dir_, image, file, hash, error)) return false;
         *sha = hash.FinalHex();
         if (sha->empty()) return fail("archived payload digest finalization failed");
         if (error) error->clear();

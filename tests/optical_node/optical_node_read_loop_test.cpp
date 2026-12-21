@@ -4,6 +4,7 @@
 #include "client/optical/OpticalReadClient.h"
 #include "data_node/optical_node/service/BrpcOpticalNodeService.h"
 #include "data_node/optical_node/service/OpticalStorageServiceImpl.h"
+#include "utils/sha256.h"
 
 #include <algorithm>
 #include <atomic>
@@ -141,6 +142,8 @@ struct Node {
     explicit Node(const OpticalNodeConfig& config)
         : root(config.archive_root), service(config), api(&service),
           server(std::make_unique<LocalServer>(&api)), address(server->Address()) {
+        service.ConfigureReplication(config.node_id, config.node_id, false, true, "", "",
+                                     config.replication_timeout_ms);
         if (!service.IsArchiveEngineReady()) throw std::runtime_error(service.GetArchiveStatusDetail());
     }
 
@@ -255,6 +258,83 @@ struct Node {
         CHECK(inv.staging_valid && inv.staging_used_bytes == allocated && inv.staging_read_bytes == allocated);
     }
 };
+
+// 逐卷经 RPC 翻页。前卷返回空页，尾卷和完整文件各出现一次，按源对象顺序核对摘要。
+void CheckInventory(Node& node, const Corpus& corpus, std::set<uint64_t> expected) {
+    brpc::Channel channel;
+    brpc::ChannelOptions options;
+    options.timeout_ms = 5000;
+    options.max_retry = 0;
+    CHECK(channel.Init(node.address.c_str(), &options) == 0);
+    zb::rpc::OpticalNodeService_Stub stub(&channel);
+    zb::rpc::GetArchiveImageFilesRequest request;
+    request.set_node_id(node.service.GetReplicationStatus().node_id);
+    request.set_instance_generation(node.service.instance_generation());
+    request.set_limit(1);
+    auto query = [&](uint64_t inode) {
+        request.set_digest_inode_id(inode);
+        brpc::Controller controller;
+        zb::rpc::GetArchiveImageFilesReply reply;
+        stub.GetArchiveImageFiles(&controller, &request, &reply, nullptr);
+        if (controller.Failed()) throw std::runtime_error(controller.ErrorText());
+        CHECK(reply.has_status());
+        if (reply.status().code() != zb::rpc::OPTICAL_OK)
+            throw std::runtime_error(request.image_id() + " " + reply.status().ShortDebugString());
+        return reply;
+    };
+    for (const auto& image : node.service.ListArchivedImages()) {
+        request.set_image_id("img-" + std::to_string(image.volume_id));
+        request.set_disk_id("optical-disk-" + image.location.disk_id);
+        request.clear_offset();
+        request.clear_snapshot_token();
+        for (;;) {
+            const auto page = query(0);
+            CHECK(!page.snapshot_token().empty() && page.files_size() <= 1);
+            if (page.files_size() == 0) {
+                CHECK(!request.offset() && !page.has_more());
+                break;
+            }
+            const auto& file = page.files(0);
+            const auto id = file.inode_id();
+            CHECK(expected.erase(id) == 1 && file.payload_sha256().empty());
+            CHECK(file.size() == corpus.Find(id)->file_size);
+            CHECK(node.Entry(id, file.size()).volume_id == image.volume_id);
+            std::string source;
+            CHECK(corpus.ReadFileContent(id, &source));
+            optical_node_manager::Sha256 hash;
+            hash.Update(reinterpret_cast<const uint8_t*>(source.data()), source.size());
+            const auto digest = query(id);
+            CHECK(digest.snapshot_token() == page.snapshot_token() && digest.files_size() == 1);
+            CHECK(digest.files(0).inode_id() == id && digest.files(0).payload_sha256().size() == 64);
+            CHECK(digest.files(0).payload_sha256() == hash.FinalHex());
+            if (!page.has_more()) break;
+            CHECK(page.next_offset() == request.offset() + 1);
+            request.set_offset(page.next_offset());
+            request.set_snapshot_token(page.snapshot_token());
+        }
+    }
+    CHECK(expected.empty() && fs::is_empty(node.root / "read") && fs::is_empty(node.root / "image"));
+    std::cerr << "PASS paginated archive entries, logical sizes and whole-file digests\n";
+}
+
+void CheckInvalidFragments(Node& node, const Image& tail) {
+    std::vector<volumemanager::FileMetadata> records;
+    std::string error;
+    CHECK(node.service.ReadArchivedImageFiles(tail, &records, &error));
+    CHECK(records.size() == 1 && records.front().volume_table.size() == 3);
+    auto& file = records.front();
+    auto reject = [&] {
+        std::string digest = "stale";
+        CHECK(!node.service.HashArchivedFile(tail, file, &digest, &error));
+        CHECK(digest.empty() && !error.empty());
+    };
+    std::swap(file.volume_table[0], file.volume_table[1]);
+    reject();
+    std::swap(file.volume_table[0], file.volume_table[1]);
+    file.volume_table[1] = UINT64_MAX;
+    reject();
+    std::cerr << "PASS out-of-order and missing archive fragments rejected\n";
+}
 
 struct Prepared {
     client::OpticalReadClient& reader;
@@ -484,6 +564,8 @@ void LimitedCache(OpticalNodeConfig c, const Corpus& corpus) {
         }
         CHECK(images.size() == 3 && discs.size() == 3 && fs::is_empty(node.root / "image"));
         CHECK(total > 2 * volume);
+        CheckInventory(node, corpus, {16});
+        CheckInvalidFragments(node, tail);
         std::cerr << "PASS cross-disc archive volumes=" << images.size() << " discs=" << discs.size()
                   << " logical_bytes=" << large << '\n';
     }
@@ -593,6 +675,7 @@ void Run(const fs::path& work) {
         CHECK(images.size() == 2 && images[0].location.disk_id == images[1].location.disk_id);
         CHECK(fs::is_empty(node.root / "image"));
         std::cerr << "PASS archive through RPC, pack, burn, index and write space release\n";
+        CheckInventory(node, corpus, {11, 12, 13, 14, 15});
         CorruptRead(node, node.Entry(14, sliced));
         SharedReads(node, corpus);
     }

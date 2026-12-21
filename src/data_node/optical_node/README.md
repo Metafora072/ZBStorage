@@ -135,7 +135,9 @@ volume images, packs those images onto optical discs, burns the discs, and serve
 
 ## MDS 只读清单适配
 
-`OpticalNodeService.ListArchiveImages` 和 `GetArchiveImageFiles` 暴露已有已刻录介质索引及卷内 inode/大小；重启后复用原索引重建。请求携带 CMS 节点 ID 和非零实例代际，分页令牌变化时重查。真实卷没有业务版本，响应标记未知，不伪造版本。只读取索引和卷元数据，单卷元数据最多 64MiB；不下载、不解压、不封盘、不刻录、不更新 MDS，不清理源。
+`OpticalNodeService.ListArchiveImages` 列出全部已刻录镜像，重启后从持久索引恢复。`GetArchiveImageFiles` 按文件读取入口分页，返回 inode 和完整文件的逻辑大小。跨卷文件仅在尾卷列出，独占前卷的文件清单为空。请求携带 CMS 节点 ID 和非零实例代际，分页令牌变化时重查。真实卷没有业务版本，响应标记未知。
+
+默认查询只读索引和卷元数据，单卷元数据最多 64 MiB。显式指定 `digest_inode_id` 时，节点只对当前页匹配的文件计算 `payload_sha256`。跨卷文件按尾卷表的顺序定位各卷，从仿真盘 `.vdisc` 流式读取并解压，核对分片范围与字节总数后返回整文件摘要。缺卷或分片不连续时查询失败。该过程不生成解压文件，不更新 MDS，也不清理源副本。
 
 这是受托的信息暴露适配，不改变原引擎业务或库存格式，不是客户端写会话或盘片搬运引擎。详见 [MDS 调用契约](../../scheduler/api/README.md#mds-归档清单接口)。
 

@@ -64,6 +64,9 @@ volume images, packs those images onto optical discs, burns the discs, and serve
   in memory and must be restarted if interrupted. Runtime recovery accepts V3 snapshots only.
   The node reopens validated prepared files and resubmits pending reads with their original
   task IDs. Read handles and notification streams expire on restart.
+- Completed tasks share one `log/task_done_YYYYMMDD.log` per local calendar day. The node
+  keeps today's log and the preceding 29 days. Cleanup runs at startup and every ten
+  minutes. It skips snapshots, symbolic links, directories and files with invalid dates.
 - Scheduler heartbeat reports readiness from `IsArchiveEngineReady()` and now carries a device
   inventory aligned with the profile's three groups: one `hdd-cache` (`OPTICAL_SPACE_CAPACITY_IN_IMAGES ×
   OPTICAL_VOLUME_SIZE_BYTES`, free space accounts for allocated blocks and active read reservations),

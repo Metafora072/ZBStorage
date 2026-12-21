@@ -382,6 +382,63 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
         return std::string(buf);
     }
 
+    constexpr char kTaskDoneLogFormat[] = "task_done_%Y%m%d.log";
+    constexpr int kTaskDoneLogDays = 30;
+
+    static bool IsExpiredTaskLog(const char* name, std::time_t cutoff) {
+        std::tm date{};
+        const char* end = ::strptime(name, kTaskDoneLogFormat, &date);
+        if (!end || *end) return false;
+        const auto day = ::timegm(&date);
+        // 归一化后必须与原文件名完全匹配，避免误删 2 月 30 日等非法日期。
+        char canonical[sizeof("task_done_YYYYMMDD.log")];
+        return day != -1 && day < cutoff &&
+               std::strftime(canonical, sizeof(canonical), kTaskDoneLogFormat, &date) == sizeof(canonical) - 1 &&
+               std::strcmp(name, canonical) == 0;
+    }
+
+    static void PruneTaskDoneLogs(std::string log_dir, uint64_t now_ms) {
+        // 先取本地日期，再用 timegm 归一化日历日期，避免夏令时改变一天的时长。
+        const auto now = static_cast<std::time_t>(now_ms / 1000);
+        std::tm oldest{};
+        if (!::localtime_r(&now, &oldest)) return;
+        oldest.tm_hour = oldest.tm_min = oldest.tm_sec = 0;
+        oldest.tm_mday -= kTaskDoneLogDays - 1;
+        const auto cutoff = ::timegm(&oldest);
+        if (cutoff == -1) return;
+
+        // 去掉末尾斜杠，让 O_NOFOLLOW 同样保护 log 目录本身。
+        while (log_dir.size() > 1 && log_dir.back() == '/') log_dir.pop_back();
+        const int fd = ::open(log_dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+        const auto close_dir = [](DIR* dir) { ::closedir(dir); };
+        std::unique_ptr<DIR, decltype(close_dir)> dir(fd < 0 ? nullptr : ::fdopendir(fd), close_dir);
+        if (!dir) {
+            const int error = errno;
+            if (fd >= 0) ::close(fd);
+            std::cerr << "Cannot scan task logs in " << log_dir << " errno=" << error << '\n';
+            return;
+        }
+        for (;;) {
+            errno = 0;
+            const auto* entry = ::readdir(dir.get());
+            if (!entry) {
+                const int error = errno;
+                if (error) std::cerr << "Cannot read task log directory " << log_dir << " errno=" << error << '\n';
+                return;
+            }
+            const char* name = entry->d_name;
+            if (!IsExpiredTaskLog(name, cutoff)) continue;
+
+            struct stat st{};
+            if (::fstatat(fd, name, &st, AT_SYMLINK_NOFOLLOW) == 0) {
+                if (!S_ISREG(st.st_mode) || ::unlinkat(fd, name, 0) == 0) continue;
+            }
+            const int error = errno;
+            if (error != ENOENT)
+                std::cerr << "Cannot prune task log " << log_dir << '/' << name << " errno=" << error << '\n';
+        }
+    }
+
     // 统一的排障详情串："phase=<phase> subphase=<subphase>"，extra 非空时追加 " <extra>"。
     // 约定 extra 由调用方拼成 "k=v k2=v2" 形式，避免各处自行拼 "phase= ... subphase= ..."
     // 造成格式漂移（last_failure_reason_buf_ / last_sidecar_failure_reason_buf_ /
@@ -687,6 +744,7 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
                 MarkTaskFailed(task.task_id, result, "restore prepared file failed");
         }
         CleanupOrphanReadArtifacts();
+        PruneTaskDoneLogs(log_dir_, WR_task::NowMs());
 
         telemetry_archive_batches_.store(
             (archive_task_queue_ ? archive_task_queue_->Size() : 0) +
@@ -3103,19 +3161,18 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
         }
     }
 
-    void OpticalNodeManager::AppendTaskDoneLog(const WR_task::WRTask& task) {
+    void OpticalNodeManager::AppendTaskDoneLog(const WR_task::WRTask& task, uint64_t now_ms) {
         if (log_dir_.empty()) {
             return;
         }
 
-        const uint64_t now_ms = WR_task::NowMs();
-        const std::string date_str = FormatLocalTimeMs(now_ms, "%Y%m%d");
+        const std::string filename = FormatLocalTimeMs(now_ms, kTaskDoneLogFormat);
         const std::string now_str = FormatLocalTimeMs(now_ms, "%Y-%m-%d %H:%M:%S");
-        if (date_str.empty() || now_str.empty()) {
+        if (filename.empty() || now_str.empty()) {
             return;
         }
 
-        const std::string log_path = log_dir_ + "task_done_" + date_str + ".log";
+        const std::string log_path = log_dir_ + filename;
         // ios::app：文件不存在时自动新建，已存在则追加到末尾。
         std::ofstream log(log_path, std::ios::app);
         if (!log.is_open()) {
@@ -3299,8 +3356,9 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
             elapsed = std::chrono::milliseconds(0);
 
             RetryArtifactCleanup();
-            // 本轮只取一次当前时间，供所有任务的有效期判定复用（避免逐个取时间）。
+            // 有效期判定、日志清理和追加共用本轮时间，避免跨午夜时多留一天日志。
             const uint64_t now_ms = WR_task::NowMs();
+            PruneTaskDoneLogs(log_dir_, now_ms);
 
             // 一次遍历同时做两件事：
             //   1) 回收过期的读任务（仅 READ、已 READY、有有效期、已超时、且无读取引用）：
@@ -3319,7 +3377,7 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
                     // 刚被置为 FINISH：只有这一种情况需要取当前态落日志。
                     auto current = task_map_->Get(task_id);
                     if (current.has_value() && current->isTaskFinish()) {
-                        AppendTaskDoneLog(*current);
+                        AppendTaskDoneLog(*current, now_ms);
                         task_map_->Erase(task_id);
                         read_sessions_.Forget(task_id);
                     }
@@ -3328,7 +3386,7 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
 
                 // 其余任务直接用快照副本判断，无需再查一次 task_map_。
                 if (task.isTaskFinish()) {
-                    AppendTaskDoneLog(task);
+                    AppendTaskDoneLog(task, now_ms);
                     task_map_->Erase(task_id);
                     if (task.type == WR_task::WRTaskType::READ) read_sessions_.Forget(task_id);
                 }

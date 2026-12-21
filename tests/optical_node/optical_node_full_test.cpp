@@ -13,6 +13,7 @@
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
+#include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <future>
@@ -291,6 +292,46 @@ struct Node {
         REQUIRE(inv.staging_valid && inv.staging_used_bytes == allocated && inv.staging_read_bytes == allocated);
     }
 };
+
+void TaskLogRetention(OpticalNodeConfig config) {
+    config.archive_root += "-logs";
+    const auto dir = fs::path(config.archive_root) / "log";
+    fs::create_directories(dir);
+    const auto now = std::time(nullptr);
+    std::tm today{};
+    REQUIRE(::localtime_r(&now, &today));
+    std::vector<fs::path> logs;
+    for (int age = 0; age <= 31; ++age) {
+        auto date = today;
+        date.tm_mday -= age;
+        date.tm_hour = 12;
+        date.tm_isdst = -1;
+        REQUIRE(std::mktime(&date) != -1);
+        char name[32];
+        REQUIRE(std::strftime(name, sizeof(name), "task_done_%Y%m%d.log", &date));
+        logs.push_back(dir / name);
+        REQUIRE(std::ofstream(logs.back()) << "log");
+    }
+    const std::vector<std::string> keep = {"runtime_state_snapshot.loaded", "task_done_20010229.log",
+                                           "task_done_20000101.log.bak", "other.log"};
+    for (const auto& name : keep) REQUIRE(std::ofstream(dir / name) << "keep");
+    fs::create_symlink("other.log", dir / "task_done_20000102.log");
+    fs::create_directory(dir / "task_done_20000103.log");
+
+    Node node(config);
+    const auto after = std::time(nullptr);
+    std::tm started{};
+    REQUIRE(::localtime_r(&after, &started));
+    for (size_t age = 0; age < logs.size(); ++age) {
+        // 建立测试数据与启动节点恰好跨过午夜时，边界日期可能在扫描后才过期。
+        if (age == 29 && started.tm_yday != today.tm_yday) continue;
+        REQUIRE(fs::exists(logs[age]) == (age < 30));
+    }
+    for (const auto& name : keep) REQUIRE(fs::file_size(dir / name) == 4);
+    REQUIRE(fs::is_symlink(dir / "task_done_20000102.log"));
+    REQUIRE(fs::is_directory(dir / "task_done_20000103.log"));
+    std::cerr << "PASS 30-day task log retention and snapshot preservation\n";
+}
 
 // 用独立的文件读取复算每个物理卷，确保偏移、卷尾摘要和分页清单一致。
 void CheckMedia(Node& node, zb::rpc::OpticalNodeService_Stub& stub) {
@@ -1064,6 +1105,7 @@ void Run(const fs::path& work) {
     scheduler.node_address = hot.Address();
     LocalServer directory(&scheduler);
     const auto config = Config(work, directory.Address());
+    TaskLogRetention(config);
     std::cerr << "disc=" << disc_bytes << " volume=" << volume << " frame=" << frame
               << " raw_cache=" << config.max_raw_cache_bytes << " work=" << work << '\n';
     {

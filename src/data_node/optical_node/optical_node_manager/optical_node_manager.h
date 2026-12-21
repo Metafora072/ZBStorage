@@ -278,9 +278,9 @@ private:
     volumemanager::ErrorCode RetryBusyImages(
         const std::function<volumemanager::ErrorCode()>& operation);
 
-    // 把即将被清理的终态任务摘要追加写入 log_dir_/task_done_<yyyymmdd>.log；
-    // 同一天追加，文件不存在时新建。写入失败仅记录 sidecar 原因，不影响清理主流程。
-    void AppendTaskDoneLog(const WR_task::WRTask& task);
+    // 按本轮清理时间追加到 log/task_done_YYYYMMDD.log，保留当天及前 29 个本地自然日。
+    // 写入失败仅记录 sidecar 原因，不影响清理主流程。
+    void AppendTaskDoneLog(const WR_task::WRTask& task, uint64_t now_ms);
 
     // 准备任务 READY 后触发完成回调：读取 task_id 对应任务，组装 PreparedFileReadyEvent
     // 交给已注册的回调（session_id==0 或未注册回调时静默跳过）。

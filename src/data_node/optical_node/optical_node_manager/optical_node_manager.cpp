@@ -36,11 +36,12 @@ namespace optical_node_manager {
 
 // 读回调按任务串行。完成事件入队后，接收句柄和摘要独占交给调卷线程。
 struct OpticalNodeManager::CDReadTask {
-    explicit CDReadTask(uint64_t volume, uint32_t retries = 0)
-        : volume_id(volume), attempt_count(retries) {}
+    explicit CDReadTask(uint64_t volume, uint32_t retries = 0, uint64_t space_waits = 0)
+        : volume_id(volume), attempt_count(retries), space_requeues(space_waits) {}
 
     const uint64_t volume_id;
     const uint32_t attempt_count;
+    const uint64_t space_requeues;  // 等待空间不消耗读错误的重试额度
     uint64_t task_id = 0;
     DiscImageLocation location;
     std::optional<uint64_t> retry_after_epoch;
@@ -441,8 +442,7 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
 
     // 统一的排障详情串："phase=<phase> subphase=<subphase>"，extra 非空时追加 " <extra>"。
     // 约定 extra 由调用方拼成 "k=v k2=v2" 形式，避免各处自行拼 "phase= ... subphase= ..."
-    // 造成格式漂移（last_failure_reason_buf_ / last_sidecar_failure_reason_buf_ /
-    // MarkTaskFailed 的 detail 都走这里）。
+    // 造成格式漂移。
     static std::string FormatFailureDetail(const char* phase,
                                   const std::string& subphase,
                                   const std::string& extra = std::string()) {
@@ -502,45 +502,50 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
         delete task_map_;
     }
 
-    // 把字符串先拷到成员变量再发布指针，避免栈上临时 string 析构导致悬空。
-    void OpticalNodeManager::SetStatus(const std::string& new_status, const std::string& reason) {
-        status_buf_ = new_status;
-        status_.store(status_buf_.c_str(), std::memory_order_release);
+    void OpticalNodeManager::SetStatus(std::string state, std::string reason) {
+        std::lock_guard<std::mutex> lock(status_mutex_);
+        status_.state = std::move(state);
+        status_.reason = std::move(reason);
+    }
 
-        if (reason.empty()) {
-            last_status_reason_.store("", std::memory_order_release);
-        } else {
-            last_failure_reason_buf_ = reason;
-            last_status_reason_.store(last_failure_reason_buf_.c_str(), std::memory_order_release);
-        }
+    void OpticalNodeManager::SetLastFailure(std::string failure) {
+        std::lock_guard<std::mutex> lock(status_mutex_);
+        status_.last_failure = std::move(failure);
+    }
+
+    void OpticalNodeManager::SetSidecarFailure(std::string failure) {
+        std::lock_guard<std::mutex> lock(status_mutex_);
+        status_.sidecar = std::move(failure);
+    }
+
+    OpticalNodeManager::StatusSnapshot OpticalNodeManager::GetStatusSnapshot() const {
+        std::lock_guard<std::mutex> lock(status_mutex_);
+        return status_;
     }
 
     std::string OpticalNodeManager::GetStatus() const {
-        const char* current = status_.load(std::memory_order_acquire);
-        return current != nullptr ? std::string(current) : std::string(manager_status::kUninitialized);
+        std::lock_guard<std::mutex> lock(status_mutex_);
+        return status_.state;
     }
 
     bool OpticalNodeManager::IsReady() const {
-        const char* current = status_.load(std::memory_order_acquire);
-        return current != nullptr && std::string(current) == manager_status::kRunning;
+        std::lock_guard<std::mutex> lock(status_mutex_);
+        return status_.state == manager_status::kRunning;
+    }
+
+    bool OpticalNodeManager::CheckRunning(const char* phase) {
+        std::lock_guard<std::mutex> lock(status_mutex_);
+        if (status_.state == manager_status::kRunning) return true;
+        status_.last_failure = FormatFailureDetail(phase, "not_ready", "status=" + status_.state);
+        return false;
     }
 
     std::string OpticalNodeManager::GetStatusDetail() const {
-        const char* current = status_.load(std::memory_order_acquire);
-        const char* reason  = last_status_reason_.load(std::memory_order_acquire);
-
-        std::string detail = (current != nullptr) ? current : manager_status::kUninitialized;
-        if (reason != nullptr && reason[0] != '\0') {
-            detail += " (";
-            detail += reason;
-            detail += ")";
-        }
-        // 追加副作用失败上下文（清理残留失败等），与主错分流。
-        if (!last_sidecar_failure_reason_buf_.empty()) {
-            detail += " sidecar=(";
-            detail += last_sidecar_failure_reason_buf_;
-            detail += ")";
-        }
+        const auto snapshot = GetStatusSnapshot();
+        std::string detail = snapshot.state;
+        if (!snapshot.reason.empty()) detail += " (" + snapshot.reason + ")";
+        if (!snapshot.last_failure.empty()) detail += " last_failure=(" + snapshot.last_failure + ")";
+        if (!snapshot.sidecar.empty()) detail += " sidecar=(" + snapshot.sidecar + ")";
         {
             std::lock_guard<std::mutex> lock(archive_backpressure_mutex_);
             if (!archive_failure_.empty()) detail += " last_archive_error=(" + archive_failure_ + ")";
@@ -612,7 +617,7 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
             const auto packed = pack_handoff_.PendingCount(/*include_processing=*/true);
             inv.background_tasks += packed;
             inv.pending_write_tasks += packed;
-            for (const WR_task::WRTask& task : task_map_->SnapshotAll()) {
+            for (const WR_task::WRTask& task : task_map_->SnapshotAll(/*include_failed=*/false)) {
                 if (task.isTaskTerminal()) {
                     continue;
                 }
@@ -647,10 +652,23 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
 
 // #region 2. 生命周期（启动 / 关机）
 
+    std::unique_ptr<volumemanager::VolumeManager> OpticalNodeManager::DetachVolumeManager() {
+        std::lock_guard<std::mutex> lock(archive_backpressure_mutex_);
+        return std::move(volume_manager_);
+    }
+
     // StopBackgroundWorkers 已关闭队列并收回消费者。重试启动不能把上次
     // 未完成的恢复结果再叠加到快照上，也不能沿用已关闭的队列。
     void OpticalNodeManager::ResetForRestart() {
-        volume_manager_.reset();
+        DetachVolumeManager().reset();
+        {
+            std::lock_guard<std::mutex> lock(archive_backpressure_mutex_);
+            archive_failure_.clear();
+        }
+        {
+            std::lock_guard<std::mutex> lock(burn_result_mutex_);
+            burn_result_error_.clear();
+        }
         cd_reads_closed_ = false;
         shared_reads_.clear();
         read_sessions_.CloseAll();
@@ -663,9 +681,8 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
         pending_archive_file_index_ = 0;
         published_pack_.reset();
         resume_archive_flush_ = false;
-        archive_failure_.clear();
-        burn_result_error_.clear();
-        last_sidecar_failure_reason_buf_.clear();
+        SetLastFailure({});
+        SetSidecarFailure({});
         stop_requested_.store(false);
     }
 
@@ -673,8 +690,6 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
         // 状态机守卫：RUNNING 幂等成功；INITIALIZING / STOPPING 重入拒绝。
         const std::string current_status = GetStatus();
         if (current_status == manager_status::kRunning) {
-            // 经 SetStatus 发布原因指针；直接改 last_failure_reason_buf_ 会让
-            // 已发布的 last_status_reason_ 指向重新分配前的旧缓冲。
             SetStatus(manager_status::kRunning,
                       FormatFailureDetail(start_failure_phase::kRunGuard, "idempotent_already_running",
                           "status=" + current_status));
@@ -684,7 +699,6 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
             current_status == manager_status::kStopping) {
             std::string status_lower = current_status;
             for (auto& c : status_lower) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-            // 同上：重入拒绝的原因也要经 SetStatus 发布。
             SetStatus(current_status,
                       FormatFailureDetail(start_failure_phase::kRunGuard, "reentry_during_" + status_lower,
                           "status=" + current_status));
@@ -695,10 +709,10 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
         if (current_status == manager_status::kStopped || current_status == manager_status::kStartFailed)
             ResetForRestart();
 
-        if (!InitializeDir()) {
-            // InitializeDir 已写子阶段到 last_failure_reason_buf_，这里拼顶层 phase。
-            const std::string detailed = FormatFailureDetail(start_failure_phase::kInitializeDir, last_failure_reason_buf_);
-            SetStatus(manager_status::kStartFailed, detailed);
+        // 启动错误沿调用栈传回，避免被并发到达的请求错误覆盖。
+        std::string failure;
+        if (!InitializeDir(failure)) {
+            SetStatus(manager_status::kStartFailed, FormatFailureDetail(start_failure_phase::kInitializeDir, failure));
             // 收尾：StopBackgroundWorkers 负责 joinable / cd_manager_ 守门，
             // 并保持 kStartFailed 与本次失败原因不被覆盖。
             StopBackgroundWorkers();
@@ -722,7 +736,7 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
         }
         RecoveryIds reserved;
         if (!DiscoverRecoveryFiles(reserved)) {
-            SetStatus(manager_status::kStartFailed, last_sidecar_failure_reason_buf_);
+            SetStatus(manager_status::kStartFailed, GetStatusSnapshot().sidecar);
             StopBackgroundWorkers();
             return false;
         }
@@ -730,7 +744,7 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
         // 所有磁盘归属校验成功后才消费快照，失败时下次启动仍可恢复下载断点。
         if (!ReconcileAndReplay() ||
             (load_result == RuntimeStateLoadResult::kLoaded && !ConsumeRuntimeSnapshot())) {
-            SetStatus(manager_status::kStartFailed, last_sidecar_failure_reason_buf_);
+            SetStatus(manager_status::kStartFailed, GetStatusSnapshot().sidecar);
             StopBackgroundWorkers();
             return false;
         }
@@ -751,15 +765,14 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
         telemetry_archive_batches_.store(
             (archive_task_queue_ ? archive_task_queue_->Size() : 0) +
             (pending_archive_request_.has_value() ? 1 : 0));
-        if (!StartBackgroundWorkers()) {
-            // StartBackgroundWorkers 已写完整结构化 KV，直接转发给 SetStatus。
-            SetStatus(manager_status::kStartFailed, last_failure_reason_buf_);
+        if (!StartBackgroundWorkers(failure)) {
+            SetStatus(manager_status::kStartFailed, std::move(failure));
             StopBackgroundWorkers();
-            volume_manager_.reset();
+            DetachVolumeManager().reset();
             if (load_result == RuntimeStateLoadResult::kLoaded &&
                 (::rename((log_dir_ + "runtime_state_snapshot.loaded").c_str(),
                           (log_dir_ + "runtime_state_snapshot").c_str()) || !SyncDiscDirectory(log_dir_)))
-                last_sidecar_failure_reason_buf_ = "restore runtime snapshot after worker startup failed";
+                SetSidecarFailure("restore runtime snapshot after worker startup failed");
             return false;
         }
         // 按原业务号重提，缺卷由 VolumeManager 按需重新上报。
@@ -802,9 +815,9 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
         // 用当前空状态覆盖会让下次启动丢失可恢复状态。
         if (current_status == manager_status::kStartFailed) {
             StopBackgroundWorkers();
-            last_sidecar_failure_reason_buf_ = FormatFailureDetail(
+            SetSidecarFailure(FormatFailureDetail(
                 start_failure_phase::kPersistRuntimeState, "skipped_after_start_failure",
-                "status=" + current_status);
+                "status=" + current_status));
             return true;
         }
 
@@ -812,15 +825,12 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
         // 先停线程再落盘：join 之后没有任何线程会再改 task_map_ / 队列 / 中间态，
         // CDManager 收齐终态回调后，调卷线程和 VolumeManager 依次退出。
         StopBackgroundWorkers();
+        AppendTaskLogs({}, WR_task::NowMs());
 
         for (const auto id : read_sessions_.CloseAll()) CleanupPreparedArtifact(id);
 
         // 内部打包线程也可能停在发布目录与交接回调之间，先等其完全退出。
-        std::unique_ptr<volumemanager::VolumeManager> stopping_manager;
-        {
-            std::lock_guard<std::mutex> lock(archive_backpressure_mutex_);
-            stopping_manager = std::move(volume_manager_);
-        }
+        auto stopping_manager = DetachVolumeManager();
         if (stopping_manager) stopping_manager->Shutdown();
         const bool persisted = PersistRuntimeState();
         stopping_manager.reset();
@@ -830,15 +840,15 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
         return true;
     }
 
-    bool OpticalNodeManager::StartBackgroundWorkers() {
+    bool OpticalNodeManager::StartBackgroundWorkers(std::string& failure) {
         if (!volume_manager_) {
-            last_failure_reason_buf_ = FormatFailureDetail(start_failure_phase::kStartWorkers, "volume_manager_null");
+            failure = FormatFailureDetail(start_failure_phase::kStartWorkers, "volume_manager_null");
             return false;
         }
         if (cd_manager_ == nullptr) {
             // 防御性兜底：InitializeDir 实际未成功但 Run() 仍走到这里。
             // 收尾由 Run() 统一调 StopBackgroundWorkers() 完成。
-            last_failure_reason_buf_ = FormatFailureDetail(start_failure_phase::kStartWorkers, "cd_manager_null");
+            failure = FormatFailureDetail(start_failure_phase::kStartWorkers, "cd_manager_null");
             return false;
         }
 
@@ -864,7 +874,7 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
         try {
             cd_manager_->Start();
         } catch (const std::system_error& e) {
-            last_failure_reason_buf_ = FormatFailureDetail(start_failure_phase::kStartWorkers, "cd_manager_start_failed",
+            failure = FormatFailureDetail(start_failure_phase::kStartWorkers, "cd_manager_start_failed",
                 std::string("what=") + e.what());
             return false;
         }
@@ -876,7 +886,7 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
                 volume_id_thread_ = std::thread(&OpticalNodeManager::EnsureAvailableVolumeIds, this);
                 volume_id_status_ = volumemanager::ErrorCode::SUCCESS;
             } catch (const std::system_error& e) {
-                last_failure_reason_buf_ = FormatFailureDetail(start_failure_phase::kStartWorkers,
+                failure = FormatFailureDetail(start_failure_phase::kStartWorkers,
                     "StartBackgroundWorkers.thread=volume_id", std::string("what=") + e.what());
                 return false;
             }
@@ -886,7 +896,7 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
             try {
                 pack_result_thread_ = std::thread(&OpticalNodeManager::ProcessPackResults, this);
             } catch (const std::system_error& e) {
-                last_failure_reason_buf_ = FormatFailureDetail(start_failure_phase::kStartWorkers,
+                failure = FormatFailureDetail(start_failure_phase::kStartWorkers,
                     "StartBackgroundWorkers.thread=pack_result", std::string("what=") + e.what());
                 return false;
             }
@@ -896,7 +906,7 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
             try {
                 cd_read_task_thread_ = std::thread(&OpticalNodeManager::CDReadTaskProcessor, this);
             } catch (const std::system_error& e) {
-                last_failure_reason_buf_ = FormatFailureDetail(start_failure_phase::kStartWorkers, start_failure_phase::kThreadRead,
+                failure = FormatFailureDetail(start_failure_phase::kStartWorkers, start_failure_phase::kThreadRead,
                     std::string("what=") + e.what());
                 return false;
             }
@@ -907,7 +917,7 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
                 burn_result_thread_ = std::thread(&OpticalNodeManager::BurnResultProcessor, this);
                 cd_burn_task_thread_ = std::thread(&OpticalNodeManager::CDBurnTaskProcessor, this);
             } catch (const std::system_error& e) {
-                last_failure_reason_buf_ = FormatFailureDetail(start_failure_phase::kStartWorkers, start_failure_phase::kThreadBurn,
+                failure = FormatFailureDetail(start_failure_phase::kStartWorkers, start_failure_phase::kThreadBurn,
                     std::string("what=") + e.what());
                 return false;
             }
@@ -917,7 +927,7 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
             try {
                 cleanup_thread_ = std::thread(&OpticalNodeManager::CleanupTaskProcessor, this);
             } catch (const std::system_error& e) {
-                last_failure_reason_buf_ = FormatFailureDetail(start_failure_phase::kStartWorkers, "StartBackgroundWorkers.thread=cleanup",
+                failure = FormatFailureDetail(start_failure_phase::kStartWorkers, "StartBackgroundWorkers.thread=cleanup",
                     std::string("what=") + e.what());
                 return false;
             }
@@ -928,13 +938,12 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
             try {
                 archive_task_thread_ = std::thread(&OpticalNodeManager::ArchiveTaskProcessor, this);
             } catch (const std::system_error& e) {
-                last_failure_reason_buf_ = FormatFailureDetail(start_failure_phase::kStartWorkers, start_failure_phase::kThreadArchive,
+                failure = FormatFailureDetail(start_failure_phase::kStartWorkers, start_failure_phase::kThreadArchive,
                     std::string("what=") + e.what());
                 return false;
             }
         }
 
-        last_failure_reason_buf_.clear();
         return true;
     }
 
@@ -1024,6 +1033,7 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
         if (cd_read_task_thread_.joinable()) cd_read_task_thread_.join();
         // 接收回调与调卷线程均已退出。即使终态事件遗漏，残留句柄也须在快照前归还预留。
         cd_read_by_id_.clear();
+        for (const auto& task : cd_read_active_) task_map_->Erase(task.task_id);
         cd_read_active_.clear();
         cd_read_completed_.clear();
         if (volume_manager_) volume_manager_->StopAsyncReads();
@@ -1047,21 +1057,21 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
 
 // #region 3. 初始化与目录
 
-    bool OpticalNodeManager::InitializeDir() {
+    bool OpticalNodeManager::InitializeDir(std::string& failure) {
         if (!disc_capacity_bytes_ || !disc_block_size_bytes_ || disc_block_size_bytes_ > UINT32_MAX) {
-            last_failure_reason_buf_ = "invalid_disc_capacity_or_block_size";
+            failure = "invalid_disc_capacity_or_block_size";
             return false;
         }
         if (!capacity_bytes_ || !max_write_bytes_) {
-            last_failure_reason_buf_ = "image_capacity_or_write_limit_zero_or_overflow";
+            failure = "image_capacity_or_write_limit_zero_or_overflow";
             return false;
         }
         if (root_dir_.empty()) {
-            last_failure_reason_buf_ = "root_dir_empty";
+            failure = "root_dir_empty";
             return false;
         }
         if (root_dir_.find('\0') != std::string::npos) {
-            last_failure_reason_buf_ = "root_dir_invalid";
+            failure = "root_dir_invalid";
             return false;
         }
 
@@ -1104,24 +1114,23 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
                 if (::stat(dir.c_str(), &dir_stat) == 0 && S_ISDIR(dir_stat.st_mode)) {
                     continue;
                 }
-                last_failure_reason_buf_ = "dir_not_directory path=" + dir;
+                failure = "dir_not_directory path=" + dir;
             } else {
-                last_failure_reason_buf_ = std::string("mkdir_failed path=")
+                failure = std::string("mkdir_failed path=")
                     + dir + " errno=" + std::to_string(error);
             }
             RollbackCreatedDirs(created_dirs);
             return false;
         }
 
-        if (!InitializeManagers()) {
+        if (!InitializeManagers(failure)) {
             RollbackCreatedDirs(created_dirs);
             return false;
         }
-        last_failure_reason_buf_.clear();
         return true;
     }
 
-    bool OpticalNodeManager::InitializeManagers() {
+    bool OpticalNodeManager::InitializeManagers(std::string& failure) {
         // 先用局部对象完成配置，任何一步失败都会在回滚目录前释放本轮资源。
         const char* stage = "CDManager_ctor";
         try {
@@ -1152,25 +1161,25 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
             auto space_manager = std::make_unique<space_manager::SpaceManager>(image_dir_, std::move(callbacks));
             const auto rebuild_ret = space_manager->RebuildManagementTable();
             if (rebuild_ret != volumemanager::ErrorCode::SUCCESS) {
-                last_failure_reason_buf_ = std::string("SpaceManager_Rebuild_failed code=")
+                failure = std::string("SpaceManager_Rebuild_failed code=")
                     + std::to_string(static_cast<int>(rebuild_ret));
                 return false;
             }
             const auto cap_ret = space_manager->SetCapacityInBytes(capacity_bytes_);
             if (cap_ret != volumemanager::ErrorCode::SUCCESS) {
-                last_failure_reason_buf_ = std::string("SpaceManager_SetCapacity_failed code=")
+                failure = std::string("SpaceManager_SetCapacity_failed code=")
                     + std::to_string(static_cast<int>(cap_ret))
                     + " capacity_bytes=" + std::to_string(capacity_bytes_);
                 return false;
             }
 
             stage = "VolumeManager_directories";
-            auto check_dir = [this](const char* operation, const std::string& path,
+            auto check_dir = [&failure](const char* operation, const std::string& path,
                                     volumemanager::ErrorCode result) {
                 if (result == volumemanager::ErrorCode::SUCCESS) {
                     return true;
                 }
-                last_failure_reason_buf_ = std::string(operation) + "_failed path=" + path
+                failure = std::string(operation) + "_failed path=" + path
                     + " code=" + std::to_string(static_cast<int>(result));
                 return false;
             };
@@ -1183,7 +1192,7 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
             stage = "PackHandoff_init";
             const auto handoff = OpenPackHandoff(*space_manager);
             if (handoff != volumemanager::ErrorCode::SUCCESS) {
-                last_failure_reason_buf_ = std::string(stage) + "_failed code=" +
+                failure = std::string(stage) + "_failed code=" +
                     std::to_string(static_cast<int>(handoff)) + " " + pack_handoff_.LastFailure();
                 return false;
             }
@@ -1195,9 +1204,9 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
             volume_manager_ = std::move(volume_manager);
             return true;
         } catch (const std::exception& e) {
-            last_failure_reason_buf_ = std::string(stage) + "_failed what=" + e.what();
+            failure = std::string(stage) + "_failed what=" + e.what();
         } catch (...) {
-            last_failure_reason_buf_ = std::string(stage) + "_failed what=<unknown>";
+            failure = std::string(stage) + "_failed what=<unknown>";
         }
         return false;
     }
@@ -1240,9 +1249,9 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
         std::vector<uint8_t> buffer(static_cast<size_t>(st.st_size));
         const int fd = ::open(path.c_str(), O_RDONLY);
         if (fd < 0) {
-            last_sidecar_failure_reason_buf_ = FormatFailureDetail(
+            SetSidecarFailure(FormatFailureDetail(
                 start_failure_phase::kRebuildDiscImageIndex, "open_failed",
-                "path=" + path + " errno=" + std::to_string(errno));
+                "path=" + path + " errno=" + std::to_string(errno)));
             return;
         }
         size_t read_total = 0;
@@ -1263,10 +1272,10 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
         }
         ::close(fd);
         if (!read_ok || read_total != buffer.size()) {
-            last_sidecar_failure_reason_buf_ = FormatFailureDetail(
+            SetSidecarFailure(FormatFailureDetail(
                 start_failure_phase::kRebuildDiscImageIndex, "read_failed",
                 "path=" + path + " read=" + std::to_string(read_total) +
-                " size=" + std::to_string(buffer.size()));
+                " size=" + std::to_string(buffer.size())));
             return;
         }
 
@@ -1321,12 +1330,12 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
 
         if (!complete) {
             // 保留有效前缀。启动时必须找到可逐字节补全残块的成功回执。
-            last_sidecar_failure_reason_buf_ = FormatFailureDetail(
+            SetSidecarFailure(FormatFailureDetail(
                 start_failure_phase::kRebuildDiscImageIndex, "node_discs_meta_truncated",
                 "path=" + path +
                 " parsed_blocks=" + std::to_string(parsed_blocks) +
                 " parsed_bytes=" + std::to_string(cursor) +
-                " size=" + std::to_string(buffer.size()));
+                " size=" + std::to_string(buffer.size())));
         }
 
         std::lock_guard<std::mutex> lock(disc_image_index_mutex_);
@@ -1579,8 +1588,8 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
     //   待排盘卷（由交接记录和上报结果恢复）、cd_manager 活跃任务与总光盘数。
     bool OpticalNodeManager::PersistRuntimeState() {
         if (log_dir_.empty()) {
-            last_sidecar_failure_reason_buf_ = FormatFailureDetail(
-                start_failure_phase::kPersistRuntimeState, "log_dir_empty");
+            SetSidecarFailure(FormatFailureDetail(
+                start_failure_phase::kPersistRuntimeState, "log_dir_empty"));
             return false;
         }
 
@@ -1623,7 +1632,7 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
         //    必须排除（FINISH 任务本就会被清理线程移除）。
         std::vector<WR_task::WRTask> tasks;
         if (task_map_ != nullptr) {
-            for (const WR_task::WRTask& task : task_map_->SnapshotAll()) {
+            for (const WR_task::WRTask& task : task_map_->SnapshotAll(/*include_failed=*/false)) {
                 // 停机时未完成的调卷没有可复用的传输状态，由 READ 按需重新申请。
                 if (!task.isTaskTerminal() && task.type != WR_task::WRTaskType::CD_READ &&
                     task.type != WR_task::WRTaskType::WRITE) {
@@ -1736,45 +1745,45 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
         const std::string tmp_path = final_path + ".tmp";
         const int fd = ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
         if (fd < 0) {
-            last_sidecar_failure_reason_buf_ = FormatFailureDetail(
+            SetSidecarFailure(FormatFailureDetail(
                 start_failure_phase::kPersistRuntimeState, "open_failed",
-                "path=" + tmp_path + " errno=" + std::to_string(errno));
+                "path=" + tmp_path + " errno=" + std::to_string(errno)));
             return false;
         }
         if (!WriteAll(fd, reinterpret_cast<const char*>(file.data()), file.size())) {
             ::close(fd);
             ::unlink(tmp_path.c_str());
-            last_sidecar_failure_reason_buf_ = FormatFailureDetail(
+            SetSidecarFailure(FormatFailureDetail(
                 start_failure_phase::kPersistRuntimeState, "write_failed",
-                "path=" + tmp_path + " bytes=" + std::to_string(file.size()));
+                "path=" + tmp_path + " bytes=" + std::to_string(file.size())));
             return false;
         }
         // 先落盘再 rename：中断只会留下 .tmp，不会把半截快照当成有效状态读回。
         if (::fsync(fd) != 0) {
             ::close(fd);
             ::unlink(tmp_path.c_str());
-            last_sidecar_failure_reason_buf_ = FormatFailureDetail(
+            SetSidecarFailure(FormatFailureDetail(
                 start_failure_phase::kPersistRuntimeState, "fsync_failed",
-                "path=" + tmp_path + " errno=" + std::to_string(errno));
+                "path=" + tmp_path + " errno=" + std::to_string(errno)));
             return false;
         }
         if (::close(fd) != 0) {
             ::unlink(tmp_path.c_str());
-            last_sidecar_failure_reason_buf_ = FormatFailureDetail(
+            SetSidecarFailure(FormatFailureDetail(
                 start_failure_phase::kPersistRuntimeState, "close_failed",
-                "path=" + tmp_path + " errno=" + std::to_string(errno));
+                "path=" + tmp_path + " errno=" + std::to_string(errno)));
             return false;
         }
         if (::rename(tmp_path.c_str(), final_path.c_str()) != 0) {
             ::unlink(tmp_path.c_str());
-            last_sidecar_failure_reason_buf_ = FormatFailureDetail(
+            SetSidecarFailure(FormatFailureDetail(
                 start_failure_phase::kPersistRuntimeState, "rename_failed",
-                "from=" + tmp_path + " to=" + final_path + " errno=" + std::to_string(errno));
+                "from=" + tmp_path + " to=" + final_path + " errno=" + std::to_string(errno)));
             return false;
         }
         if (!SyncDiscDirectory(log_dir_)) {
-            last_sidecar_failure_reason_buf_ = FormatFailureDetail(
-                start_failure_phase::kPersistRuntimeState, "directory_sync_failed", "path=" + log_dir_);
+            SetSidecarFailure(FormatFailureDetail(
+                start_failure_phase::kPersistRuntimeState, "directory_sync_failed", "path=" + log_dir_));
             return false;
         }
         return true;
@@ -1799,8 +1808,8 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
             const bool exists = ::lstat(path.c_str(), &st) == 0;
             if ((!exists && errno != ENOENT) || (exists && (!S_ISREG(st.st_mode) || st.st_size <= 0))) {
                 load_result = RuntimeStateLoadResult::kLoadFailed;
-                last_sidecar_failure_reason_buf_ = FormatFailureDetail(
-                    start_failure_phase::kLoadRuntimeState, "invalid_snapshot", "path=" + path);
+                SetSidecarFailure(FormatFailureDetail(
+                    start_failure_phase::kLoadRuntimeState, "invalid_snapshot", "path=" + path));
             } else if (exists) {
                 buffer.resize(static_cast<size_t>(st.st_size));
                 const int fd = ::open(path.c_str(), O_RDONLY);
@@ -1828,19 +1837,19 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
                 RuntimeStateMetaHeader header;
                 if (!read_ok || read_total != buffer.size()) {
                     load_result = RuntimeStateLoadResult::kLoadFailed;
-                    last_sidecar_failure_reason_buf_ = FormatFailureDetail(
+                    SetSidecarFailure(FormatFailureDetail(
                         start_failure_phase::kLoadRuntimeState, "read_failed",
                         "path=" + path + " read=" + std::to_string(read_total) +
-                        " size=" + std::to_string(buffer.size()));
+                        " size=" + std::to_string(buffer.size())));
                 } else if (!RuntimeStateMetaHeader::Parse(buffer.data(), buffer.size(), header)) {
                     load_result = RuntimeStateLoadResult::kLoadFailed;
-                    last_sidecar_failure_reason_buf_ = FormatFailureDetail(
-                        start_failure_phase::kLoadRuntimeState, "bad_header", "path=" + path);
+                    SetSidecarFailure(FormatFailureDetail(
+                        start_failure_phase::kLoadRuntimeState, "bad_header", "path=" + path));
                 } else if (header.reserved != ::crc32_z(0, buffer.data() + RUNTIME_STATE_HEADER_SIZE,
                                                          buffer.size() - RUNTIME_STATE_HEADER_SIZE)) {
                     load_result = RuntimeStateLoadResult::kLoadFailed;
-                    last_sidecar_failure_reason_buf_ = FormatFailureDetail(
-                        start_failure_phase::kLoadRuntimeState, "snapshot_crc_mismatch", "path=" + path);
+                    SetSidecarFailure(FormatFailureDetail(
+                        start_failure_phase::kLoadRuntimeState, "snapshot_crc_mismatch", "path=" + path));
                 } else {
                     RuntimeStateReader reader(buffer.data() + RUNTIME_STATE_HEADER_SIZE,
                                               buffer.size() - RUNTIME_STATE_HEADER_SIZE);
@@ -1856,8 +1865,8 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
                     if (reader.remaining() || sections.size() != header.section_count || sections.empty()) {
                         sections.clear();
                         load_result = RuntimeStateLoadResult::kLoadFailed;
-                        last_sidecar_failure_reason_buf_ = FormatFailureDetail(
-                            start_failure_phase::kLoadRuntimeState, "invalid_sections", "path=" + path);
+                        SetSidecarFailure(FormatFailureDetail(
+                            start_failure_phase::kLoadRuntimeState, "invalid_sections", "path=" + path));
                     }
                 }
             }
@@ -1883,8 +1892,8 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
                 next_disk_id_.store(disk_id == 0 ? 1 : disk_id, std::memory_order_relaxed);
             } else {
                 load_result = RuntimeStateLoadResult::kLoadFailed;
-                last_sidecar_failure_reason_buf_ = FormatFailureDetail(
-                    start_failure_phase::kLoadRuntimeState, "counters_truncated");
+                SetSidecarFailure(FormatFailureDetail(
+                    start_failure_phase::kLoadRuntimeState, "counters_truncated"));
             }
         }
 
@@ -1919,8 +1928,8 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
                 available_disk_ids = std::move(disks);
             } else {
                 load_result = RuntimeStateLoadResult::kLoadFailed;
-                last_sidecar_failure_reason_buf_ = FormatFailureDetail(
-                    start_failure_phase::kLoadRuntimeState, "available_ids_truncated");
+                SetSidecarFailure(FormatFailureDetail(
+                    start_failure_phase::kLoadRuntimeState, "available_ids_truncated"));
             }
         }
 
@@ -1931,8 +1940,8 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
             uint32_t count = 0;
             if (!payload.ReadU32(&count)) {
                 load_result = RuntimeStateLoadResult::kLoadFailed;
-                last_sidecar_failure_reason_buf_ = FormatFailureDetail(
-                    start_failure_phase::kLoadRuntimeState, "tasks_truncated");
+                SetSidecarFailure(FormatFailureDetail(
+                    start_failure_phase::kLoadRuntimeState, "tasks_truncated"));
             } else {
                 for (uint32_t i = 0; i < count; ++i) {
                     uint32_t blob_len = 0;
@@ -1942,9 +1951,9 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
                         !ParseWRTaskBlob(blob.remaining_data(), blob.remaining(), task)) {
                         // 只保留此前已成功解析的部分：坏记录之后的内容不可信。
                         load_result = RuntimeStateLoadResult::kLoadFailed;
-                        last_sidecar_failure_reason_buf_ = FormatFailureDetail(
+                        SetSidecarFailure(FormatFailureDetail(
                             start_failure_phase::kLoadRuntimeState, "tasks_record_corrupted",
-                            "index=" + std::to_string(i) + " of=" + std::to_string(count));
+                            "index=" + std::to_string(i) + " of=" + std::to_string(count)));
                         break;
                     }
                     if (task.isTaskTerminal() || task.type == WR_task::WRTaskType::CD_READ ||
@@ -1977,8 +1986,8 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
             }
             if (!ok) {
                 load_result = RuntimeStateLoadResult::kLoadFailed;
-                last_sidecar_failure_reason_buf_ = FormatFailureDetail(
-                    start_failure_phase::kLoadRuntimeState, "queues_truncated");
+                SetSidecarFailure(FormatFailureDetail(
+                    start_failure_phase::kLoadRuntimeState, "queues_truncated"));
             }
         }
 
@@ -2028,8 +2037,8 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
 
             if (!ok) {
                 load_result = RuntimeStateLoadResult::kLoadFailed;
-                last_sidecar_failure_reason_buf_ = FormatFailureDetail(
-                    start_failure_phase::kLoadRuntimeState, "archive_queue_truncated");
+                SetSidecarFailure(FormatFailureDetail(
+                    start_failure_phase::kLoadRuntimeState, "archive_queue_truncated"));
             } else {
                 if (archive_task_queue_ != nullptr && !batches.empty()) {
                     archive_task_queue_->PushAll(batches);
@@ -2065,27 +2074,27 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
             }
             if (!ok) {
                 load_result = RuntimeStateLoadResult::kLoadFailed;
-                last_sidecar_failure_reason_buf_ = FormatFailureDetail(
-                    start_failure_phase::kLoadRuntimeState, "images_truncated");
+                SetSidecarFailure(FormatFailureDetail(
+                    start_failure_phase::kLoadRuntimeState, "images_truncated"));
             } else if (space_manager_ != nullptr) {
                 space_manager::RebuildReport report;
                 const volumemanager::ErrorCode ret =
                     space_manager_->RebuildManagementTable(images, &report);
                 if (ret != volumemanager::ErrorCode::SUCCESS) {
                     load_result = RuntimeStateLoadResult::kLoadFailed;
-                    last_sidecar_failure_reason_buf_ = FormatFailureDetail(
+                    SetSidecarFailure(FormatFailureDetail(
                         start_failure_phase::kLoadRuntimeState, "images_rebuild_failed",
                         std::string("code=") + volumemanager::GetErrorMessage(ret) +
-                        " code_int=" + std::to_string(static_cast<int>(ret)));
+                        " code_int=" + std::to_string(static_cast<int>(ret))));
                 } else {
                     // 重建会复位容量，恢复同一启动配置下的字节上限。
                     (void)space_manager_->SetCapacityInBytes(capacity_bytes_);
                     if (!report.snapshot_only.empty() || !report.disk_only.empty()) {
                         // 两侧差集交由 ReconcileAndReplay 处理，此处只留排障信号。
-                        last_sidecar_failure_reason_buf_ = FormatFailureDetail(
+                        SetSidecarFailure(FormatFailureDetail(
                             start_failure_phase::kLoadRuntimeState, "images_mismatch",
                             "snapshot_only=" + std::to_string(report.snapshot_only.size()) +
-                            " disk_only=" + std::to_string(report.disk_only.size()));
+                            " disk_only=" + std::to_string(report.disk_only.size())));
                     }
                 }
             }
@@ -2097,8 +2106,8 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
             uint64_t used_disc_count = 0;
             if (!it->second.ReadU64(&used_disc_count)) {
                 load_result = RuntimeStateLoadResult::kLoadFailed;
-                last_sidecar_failure_reason_buf_ = FormatFailureDetail(
-                    start_failure_phase::kLoadRuntimeState, "disc_usage_truncated");
+                SetSidecarFailure(FormatFailureDetail(
+                    start_failure_phase::kLoadRuntimeState, "disc_usage_truncated"));
             } else if (cd_manager_ != nullptr) {
                 cd_manager_->SetUsedDiscCount(used_disc_count);
             }
@@ -2186,14 +2195,14 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
         const auto from = log_dir_ + "runtime_state_snapshot";
         const auto to = from + ".loaded";
         if (::rename(from.c_str(), to.c_str()) != 0) {
-            last_sidecar_failure_reason_buf_ = FormatFailureDetail(
-                start_failure_phase::kLoadRuntimeState, "consume_rename_failed", "path=" + from);
+            SetSidecarFailure(FormatFailureDetail(
+                start_failure_phase::kLoadRuntimeState, "consume_rename_failed", "path=" + from));
             return false;
         }
         if (SyncDiscDirectory(log_dir_)) return true;
         ::rename(to.c_str(), from.c_str());
-        last_sidecar_failure_reason_buf_ = FormatFailureDetail(
-            start_failure_phase::kLoadRuntimeState, "consume_sync_failed", "path=" + log_dir_);
+        SetSidecarFailure(FormatFailureDetail(
+            start_failure_phase::kLoadRuntimeState, "consume_sync_failed", "path=" + log_dir_));
         return false;
     }
 
@@ -2234,7 +2243,7 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
 
     bool OpticalNodeManager::DiscoverRecoveryFiles(RecoveryIds& reserved) {
         auto fail = [&](const std::string& reason) {
-            last_sidecar_failure_reason_buf_ = FormatFailureDetail(start_failure_phase::kReconcileAndReplay, reason);
+            SetSidecarFailure(FormatFailureDetail(start_failure_phase::kReconcileAndReplay, reason));
             return false;
         };
         const auto marker = meta_dir_ + "archive_flush";
@@ -2348,14 +2357,14 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
         if (meta_dir_.empty() || disc_sim_dir_.empty()) return true;
         std::unordered_set<uint64_t> ids;
         if (!CollectSealedDiscIds(meta_dir_, &ids)) {
-            last_sidecar_failure_reason_buf_ = "sealed disc scan failed";
+            SetSidecarFailure("sealed disc scan failed");
             return false;
         }
         std::unordered_map<std::string, WR_task::WRTask> live;
         for (const auto& task : task_map_->SnapshotAll()) {
             if (task.type == WR_task::WRTaskType::DISC_BURN && !task.isTaskTerminal() &&
                 !live.emplace(task.disk_id, task).second) {
-                last_sidecar_failure_reason_buf_ = "duplicate burn task disk_id=" + task.disk_id;
+                SetSidecarFailure("duplicate burn task disk_id=" + task.disk_id);
                 return false;
             }
         }
@@ -2369,8 +2378,8 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
         for (uint64_t id : ordered) {
             const auto disk_id = std::to_string(id);
             auto fail = [&](const std::string& reason) {
-                last_sidecar_failure_reason_buf_ = FormatFailureDetail(
-                    start_failure_phase::kReconcileAndReplay, reason, "disk_id=" + disk_id);
+                SetSidecarFailure(FormatFailureDetail(
+                    start_failure_phase::kReconcileAndReplay, reason, "disk_id=" + disk_id));
                 return false;
             };
             BurnResult result;
@@ -2450,7 +2459,7 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
                         return location != disc_image_index_.end() && location->second.disk_id == task.disk_id;
                     });
             if (!finished) {
-                last_sidecar_failure_reason_buf_ = "missing sealed disc disk_id=" + task.disk_id;
+                SetSidecarFailure("missing sealed disc disk_id=" + task.disk_id);
                 return false;
             }
             MarkTaskState(task.task_id, WR_task::WRTaskState::FINISH);
@@ -2523,20 +2532,18 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
     volumemanager::ErrorCode OpticalNodeManager::SendArchiveMetadata(
         const SendArchiveMetadataRequest& request) {
         if (archive_task_queue_ == nullptr) {
-            last_failure_reason_buf_ = FormatFailureDetail(start_failure_phase::kSendArchiveMetadata, "queue_null");
+            SetLastFailure(FormatFailureDetail(start_failure_phase::kSendArchiveMetadata, "queue_null"));
             return volumemanager::ErrorCode::INVALID_PARAMETER;
         }
 
         // 仅 RUNNING 接受归档请求；其它状态下消费线程未运行，入队会无人消费。
-        if (GetStatus() != manager_status::kRunning) {
-            last_failure_reason_buf_ = FormatFailureDetail(start_failure_phase::kSendArchiveMetadata, "not_ready",
-                "status=" + GetStatus());
+        if (!CheckRunning(start_failure_phase::kSendArchiveMetadata)) {
             return volumemanager::ErrorCode::MANAGER_NOT_READY;
         }
 
         if (request.files.empty() && !request.end_of_batch) {
-            last_failure_reason_buf_ = FormatFailureDetail(start_failure_phase::kSendArchiveMetadata, "empty_files",
-                "batch_id=" + std::to_string(request.batch_id));
+            SetLastFailure(FormatFailureDetail(start_failure_phase::kSendArchiveMetadata, "empty_files",
+                "batch_id=" + std::to_string(request.batch_id)));
             return volumemanager::ErrorCode::INVALID_PARAMETER;
         }
 
@@ -2544,12 +2551,12 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
         telemetry_archive_batches_.fetch_add(1);
         if (!archive_task_queue_->Push(request)) {
             telemetry_archive_batches_.fetch_sub(1);
-            last_failure_reason_buf_ = FormatFailureDetail(start_failure_phase::kSendArchiveMetadata, "queue_closed",
-                "batch_id=" + std::to_string(request.batch_id));
+            SetLastFailure(FormatFailureDetail(start_failure_phase::kSendArchiveMetadata, "queue_closed",
+                "batch_id=" + std::to_string(request.batch_id)));
             return volumemanager::ErrorCode::MANAGER_NOT_READY;
         }
 
-        last_failure_reason_buf_.clear();
+        SetLastFailure({});
         return volumemanager::ErrorCode::SUCCESS;
     }
 
@@ -2560,9 +2567,7 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
         }
 
         // 仅 RUNNING 接受准备任务；其它状态返回 NOT_READY。
-        if (GetStatus() != manager_status::kRunning) {
-            last_failure_reason_buf_ = FormatFailureDetail(start_failure_phase::kPrepareRead, "not_ready",
-                "status=" + GetStatus());
+        if (!CheckRunning(start_failure_phase::kPrepareRead)) {
             return volumemanager::ErrorCode::MANAGER_NOT_READY;
         }
 
@@ -2712,9 +2717,7 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
         if (out == nullptr) {
             return volumemanager::ErrorCode::INVALID_PARAMETER;
         }
-        if (GetStatus() != manager_status::kRunning) {
-            last_failure_reason_buf_ = FormatFailureDetail(start_failure_phase::kAcquireReadSession, "not_ready",
-                "status=" + GetStatus());
+        if (!CheckRunning(start_failure_phase::kAcquireReadSession)) {
             return volumemanager::ErrorCode::MANAGER_NOT_READY;
         }
 
@@ -2754,7 +2757,7 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
                                                                  ReadPreparedFileResult* result) {
         using volumemanager::ErrorCode;
         if (!out || !result) return ErrorCode::INVALID_PARAMETER;
-        if (GetStatus() != manager_status::kRunning) return ErrorCode::MANAGER_NOT_READY;
+        if (!IsReady()) return ErrorCode::MANAGER_NOT_READY;
         if (size > kMaxReadBytes) return ErrorCode::INVALID_PARAMETER;
         ReadKey key;
         uint64_t file_size;
@@ -2780,17 +2783,15 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
     }
 
     volumemanager::ErrorCode OpticalNodeManager::ReleaseReadSession(uint64_t read_handle) {
-        if (GetStatus() != manager_status::kRunning) {
-            last_failure_reason_buf_ = FormatFailureDetail(start_failure_phase::kReleaseReadSession, "not_ready",
-                "status=" + GetStatus());
+        if (!CheckRunning(start_failure_phase::kReleaseReadSession)) {
             return volumemanager::ErrorCode::MANAGER_NOT_READY;
         }
         bool cleanable = false;
         const uint64_t task_id = read_sessions_.Release(read_handle, &cleanable);
         if (task_id == 0) {
             // 会话不存在：已关闭 / read_handle 传错。
-            last_failure_reason_buf_ = FormatFailureDetail(start_failure_phase::kReleaseReadSession,
-                "session_not_found", "read_handle=" + std::to_string(read_handle));
+            SetLastFailure(FormatFailureDetail(start_failure_phase::kReleaseReadSession,
+                "session_not_found", "read_handle=" + std::to_string(read_handle)));
             return volumemanager::ErrorCode::TASK_NOT_FOUND;
         }
         // 只释放本次打开的读取引用，不释放准备引用；
@@ -2798,14 +2799,12 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
         if (cleanable) {
             CleanupPreparedArtifact(task_id);
         }
-        last_failure_reason_buf_.clear();
+        SetLastFailure({});
         return volumemanager::ErrorCode::SUCCESS;
     }
 
     volumemanager::ErrorCode OpticalNodeManager::ReleasePreparedRead(uint64_t task_id) {
-        if (GetStatus() != manager_status::kRunning) {
-            last_failure_reason_buf_ = FormatFailureDetail(start_failure_phase::kReleasePreparedRead, "not_ready",
-                "status=" + GetStatus());
+        if (!CheckRunning(start_failure_phase::kReleasePreparedRead)) {
             return volumemanager::ErrorCode::MANAGER_NOT_READY;
         }
 
@@ -2813,27 +2812,27 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
         std::unique_lock<std::mutex> lock(prepared_mutex_);
         auto task_opt = task_map_->Get(task_id);
         if (!task_opt.has_value()) {
-            last_failure_reason_buf_ = FormatFailureDetail(start_failure_phase::kReleasePreparedRead, "task_not_found",
-                "task_id=" + std::to_string(task_id));
+            SetLastFailure(FormatFailureDetail(start_failure_phase::kReleasePreparedRead, "task_not_found",
+                "task_id=" + std::to_string(task_id)));
             return volumemanager::ErrorCode::TASK_NOT_FOUND;
         }
         const WR_task::WRTask& task = *task_opt;
         if (task.type != WR_task::WRTaskType::READ) {
-            last_failure_reason_buf_ = FormatFailureDetail(start_failure_phase::kReleasePreparedRead, "invalid_type",
+            SetLastFailure(FormatFailureDetail(start_failure_phase::kReleasePreparedRead, "invalid_type",
                 "task_id=" + std::to_string(task_id) +
-                " type=" + std::to_string(static_cast<int>(task.type)));
+                " type=" + std::to_string(static_cast<int>(task.type))));
             return volumemanager::ErrorCode::INVALID_PARAMETER;
         }
         if (task.state == WR_task::WRTaskState::FINISH) {
-            last_failure_reason_buf_ = FormatFailureDetail(start_failure_phase::kReleasePreparedRead,
-                "task_already_finish", "task_id=" + std::to_string(task_id));
+            SetLastFailure(FormatFailureDetail(start_failure_phase::kReleasePreparedRead,
+                "task_already_finish", "task_id=" + std::to_string(task_id)));
             return volumemanager::ErrorCode::TASK_ALREADY_FINISH;
         }
         // 本阶段不定义准备中的取消：要求任务已 READY。
         if (!task.isReadTaskReady()) {
-            last_failure_reason_buf_ = FormatFailureDetail(start_failure_phase::kReleasePreparedRead, "task_not_ready",
+            SetLastFailure(FormatFailureDetail(start_failure_phase::kReleasePreparedRead, "task_not_ready",
                 "task_id=" + std::to_string(task_id) +
-                " state=" + std::to_string(static_cast<int>(task.state)));
+                " state=" + std::to_string(static_cast<int>(task.state))));
             return volumemanager::ErrorCode::TASK_NOT_FINISH;
         }
 
@@ -2841,7 +2840,7 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
         const bool cleanable = read_sessions_.ReleasePrepare(task_id);
         lock.unlock();
         if (cleanable) CleanupPreparedArtifact(task_id);
-        last_failure_reason_buf_.clear();
+        SetLastFailure({});
         return volumemanager::ErrorCode::SUCCESS;
     }
 
@@ -2982,9 +2981,9 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
         for (const auto& item : shared_reads_) referenced.insert(item.second.artifact->path);
         DIR* dir = ::opendir(read_dir_.c_str());
         if (!dir) {
-            last_sidecar_failure_reason_buf_ = FormatFailureDetail(
+            SetSidecarFailure(FormatFailureDetail(
                 start_failure_phase::kCleanupOrphanReadArtifacts, "opendir_failed",
-                "read_dir=" + read_dir_ + " errno=" + std::to_string(errno));
+                "read_dir=" + read_dir_ + " errno=" + std::to_string(errno)));
             return;
         }
         while (const auto* entry = ::readdir(dir)) {
@@ -2993,8 +2992,8 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
             const std::string path = read_dir_ + name;
             if (referenced.count(path)) continue;
             if (!RemoveOrphanRead(::dirfd(dir), name, path))
-                last_sidecar_failure_reason_buf_ = FormatFailureDetail(
-                    start_failure_phase::kCleanupOrphanReadArtifacts, "orphan_cleanup_failed", "path=" + path);
+                SetSidecarFailure(FormatFailureDetail(
+                    start_failure_phase::kCleanupOrphanReadArtifacts, "orphan_cleanup_failed", "path=" + path));
         }
         ::closedir(dir);
     }
@@ -3102,7 +3101,7 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
         return true;
     }
 
-    // 置 FAILED 终态 + 写细分错误码 + 写 last_failure_reason_buf_；终态保护。
+    // 置 FAILED 终态 + 写细分错误码 + 记录最近一次失败；终态保护。
     // 副作用（删残留等）由调用方负责。
     bool OpticalNodeManager::MarkTaskFailed(uint64_t task_id,
                                               volumemanager::ErrorCode code,
@@ -3120,14 +3119,14 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
             return false;
         }
 
+        // 失败记录一旦发布就可能被容量策略淘汰。保留本次收尾所需的值。
+        const auto type = current->type;
+        const auto attempt_for_detail = current->attempt_count;
         current->SetFailed(code, detail);
         if (!task_map_->Update(std::move(*current))) {
             return false;
         }
 
-        // 重新读 attempt_count，与 task_map_ 保持一致。
-        const auto updated = task_map_->Get(task_id);
-        const uint32_t attempt_for_detail = updated.has_value() ? updated->attempt_count : 0;
         std::string detail_buf;
         detail_buf.reserve(detail.size() + 96);
         detail_buf.append("task_id=").append(std::to_string(task_id)).append(" code=");
@@ -3138,9 +3137,9 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
         if (!detail.empty()) {
             detail_buf.append(" detail=").append(detail);
         }
-        last_failure_reason_buf_ = std::move(detail_buf);
+        SetLastFailure(std::move(detail_buf));
         // 失败不会释放目录，等待方仍需醒来确认是否还有其他刻录可以推进。
-        if (updated && updated->type == WR_task::WRTaskType::DISC_BURN)
+        if (type == WR_task::WRTaskType::DISC_BURN)
             NotifyArchiveCompressionProgress();
         return true;
     }
@@ -3172,10 +3171,11 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
         }
     }
 
-    void OpticalNodeManager::AppendTaskDoneLog(const WR_task::WRTask& task, uint64_t now_ms) {
-        if (log_dir_.empty()) {
-            return;
-        }
+    void OpticalNodeManager::AppendTaskLogs(const std::vector<WR_task::WRTask>& tasks, uint64_t now_ms) {
+        if (log_dir_.empty()) return;
+        const auto failures = task_map_->TakeFailureSummaries();
+        if (failures.empty() && std::none_of(tasks.begin(), tasks.end(),
+                [](const auto& task) { return task.isTaskFinish(); })) return;
 
         const std::string filename = FormatLocalTimeMs(now_ms, kTaskDoneLogFormat);
         const std::string now_str = FormatLocalTimeMs(now_ms, "%Y-%m-%d %H:%M:%S");
@@ -3187,29 +3187,39 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
         // ios::app：文件不存在时自动新建，已存在则追加到末尾。
         std::ofstream log(log_path, std::ios::app);
         if (!log.is_open()) {
-            last_sidecar_failure_reason_buf_ = FormatFailureDetail(start_failure_phase::kCleanupTaskProcessor, "open_failed",
-                "path=" + log_path + " errno=" + std::to_string(errno));
+            SetSidecarFailure(FormatFailureDetail(start_failure_phase::kCleanupTaskProcessor, "open_failed",
+                "path=" + log_path + " errno=" + std::to_string(errno)));
             return;
         }
 
-        log << now_str
-            << " task_id=" << task.task_id
-            << " type=" << WR_task::WRTaskTypeToString(task.type)
-            << " state=" << WR_task::WRTaskStateToString(task.state)
-            << " state_changed_at="
-            << FormatLocalTimeMs(task.state_changed_at_ms, "%Y-%m-%d %H:%M:%S")
-            << " disk_id=" << task.disk_id
-            << " volume_id=" << task.volume_id
-            << " inode_id=" << task.inode_id
-            << " file_path=" << task.file_path
-            << " attempt_count=" << task.attempt_count
-            << " error_code=" << volumemanager::GetErrorMessage(task.last_error_code)
-            << '\n';
+        for (const auto& task : tasks) {
+            if (!task.isTaskFinish()) continue;
+            log << now_str
+                << " task_id=" << task.task_id
+                << " type=" << WR_task::WRTaskTypeToString(task.type)
+                << " state=" << WR_task::WRTaskStateToString(task.state)
+                << " state_changed_at="
+                << FormatLocalTimeMs(task.state_changed_at_ms, "%Y-%m-%d %H:%M:%S")
+                << " disk_id=" << task.disk_id
+                << " volume_id=" << task.volume_id
+                << " inode_id=" << task.inode_id
+                << " file_path=" << task.file_path
+                << " attempt_count=" << task.attempt_count
+                << " error_code=" << volumemanager::GetErrorMessage(task.last_error_code)
+                << '\n';
+        }
+        for (const auto& failure : failures) {
+            log << now_str << " type=" << WR_task::WRTaskTypeToString(failure.type)
+                << " state=FAILED count=" << failure.count
+                << " last_task_id=" << failure.last_task_id
+                << " last_attempt_count=" << failure.last_attempt_count
+                << " last_error_code=" << volumemanager::GetErrorMessage(failure.last_error) << '\n';
+        }
         log.flush();
 
         if (!log.good()) {
-            last_sidecar_failure_reason_buf_ = FormatFailureDetail(start_failure_phase::kCleanupTaskProcessor, "write_failed",
-                "path=" + log_path + " task_id=" + std::to_string(task.task_id));
+            SetSidecarFailure(FormatFailureDetail(start_failure_phase::kCleanupTaskProcessor, "write_failed",
+                "path=" + log_path));
         }
     }
 // #endregion
@@ -3365,6 +3375,7 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
             std::this_thread::sleep_for(kTick);
             if (stop_requested_.load(std::memory_order_relaxed)) break;
             const auto now = Clock::now();
+            task_map_->ExpireFailures(now);
             if (now >= next_session_scan) {
                 for (auto id : read_sessions_.ExpireIdleSessions(now)) CleanupPreparedArtifact(id);
                 next_session_scan = now + session_interval;
@@ -3380,36 +3391,22 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
             const uint64_t now_ms = WR_task::NowMs();
             PruneTaskDoneLogs(log_dir_, now_ms);
 
-            // 一次遍历同时做两件事：
-            //   1) 回收过期的读任务（仅 READ、已 READY、有有效期、已超时、且无读取引用）：
-            //      释放产物并置 FINISH；
-            //   2) 清理 FINISH 终态任务：落审计日志后 Erase（含本轮刚被回收的）。
-            for (const WR_task::WRTask& task : task_map_->SnapshotAll()) {
-                const uint64_t task_id = task.task_id;
-
-                // 过期的读任务：释放产物并置 FINISH。
-                if (task.type == WR_task::WRTaskType::READ &&
-                    task.state == WR_task::WRTaskState::READY &&
-                    task.read_expire_at_ms != 0 &&
-                    now_ms >= task.read_expire_at_ms &&
-                    read_sessions_.ExpireIfIdle(task_id)) {
-                    CleanupPreparedArtifact(task_id);
-                    // 刚被置为 FINISH：只有这一种情况需要取当前态落日志。
-                    auto current = task_map_->Get(task_id);
-                    if (current.has_value() && current->isTaskFinish()) {
-                        AppendTaskDoneLog(*current, now_ms);
-                        task_map_->Erase(task_id);
-                        read_sessions_.Forget(task_id);
-                    }
-                    continue;
+            // 回收到期的 READY 后，按本轮快照批量记日志，最后移除 FINISH。
+            auto tasks = task_map_->SnapshotAll(/*include_failed=*/false);
+            for (auto& task : tasks) {
+                if (task.type == WR_task::WRTaskType::READ && task.isReadTaskReady() &&
+                    task.read_expire_at_ms && now_ms >= task.read_expire_at_ms &&
+                    read_sessions_.ExpireIfIdle(task.task_id)) {
+                    CleanupPreparedArtifact(task.task_id);
+                    auto current = task_map_->Get(task.task_id);
+                    if (current) task = std::move(*current);
                 }
-
-                // 其余任务直接用快照副本判断，无需再查一次 task_map_。
-                if (task.isTaskFinish()) {
-                    AppendTaskDoneLog(task, now_ms);
-                    task_map_->Erase(task_id);
-                    if (task.type == WR_task::WRTaskType::READ) read_sessions_.Forget(task_id);
-                }
+            }
+            AppendTaskLogs(tasks, now_ms);
+            for (const auto& task : tasks) {
+                if (!task.isTaskFinish()) continue;
+                task_map_->Erase(task.task_id);
+                if (task.type == WR_task::WRTaskType::READ) read_sessions_.Forget(task.task_id);
             }
         }
     }
@@ -3478,8 +3475,12 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
             task.task_id, loc.disk_id, loc.offset_in_disc, loc.image_size_bytes};
         // 回调可能早于 SubmitReadTask 返回，提交时不持有队列锁。
         {
-            std::lock_guard<std::mutex> lock(cd_read_mutex_);
-            if (stop_requested_) return;
+            std::unique_lock<std::mutex> lock(cd_read_mutex_);
+            if (stop_requested_) {
+                lock.unlock();
+                task_map_->Erase(task.task_id);
+                return;
+            }
             cd_read_by_id_.emplace(task.task_id, item.begin());
             cd_read_active_.splice(cd_read_active_.end(), item);
         }
@@ -3616,24 +3617,30 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
             MarkTaskState(task.task_id, WR_task::WRTaskState::FINISH);
             return;
         }
-        if (stop_requested_ || error == ErrorCode::TASK_CANCELLED) return;
-
-        MarkTaskFailed(task.task_id, error, "CD_READ volume_id=" + std::to_string(task.volume_id));
-        if (task.retry_after_epoch) {
-            // 终态事件可能晚于空间释放。持队列锁复核代数，避免漏掉唤醒。
+        // 完成事件已从活动表摘除，句柄已归还。重排保留次数，下一次提交使用新任务号。
+        if (stop_requested_ || error == ErrorCode::TASK_CANCELLED) {
+            task_map_->Erase(task.task_id);
+            return;
+        }
+        const bool retry_io = (error == ErrorCode::READ_FAILED || error == ErrorCode::IO_ERROR) &&
+                              task.attempt_count < attempt_count_max_;
+        if (task.retry_after_epoch || retry_io) {
+            task_map_->Erase(task.task_id);
             std::lock_guard<std::mutex> lock(cd_read_mutex_);
             if (stop_requested_) return;
-            auto& queue = read_image_epoch_.load() == *task.retry_after_epoch
-                ? cd_read_waiting_for_space_ : cd_read_task_queue_;
-            queue.emplace_back(task.volume_id, task.attempt_count);
+            if (task.retry_after_epoch) {
+                // 终态事件可能晚于空间释放。持队列锁复核代数，避免漏掉唤醒。
+                auto& queue = read_image_epoch_.load() == *task.retry_after_epoch
+                    ? cd_read_waiting_for_space_ : cd_read_task_queue_;
+                queue.emplace_back(task.volume_id, task.attempt_count, task.space_requeues + 1);
+            } else {
+                cd_read_task_queue_.emplace_back(task.volume_id, task.attempt_count + 1, task.space_requeues);
+            }
             return;
         }
-        if ((error == ErrorCode::READ_FAILED || error == ErrorCode::IO_ERROR) &&
-            task.attempt_count < attempt_count_max_) {
-            std::lock_guard<std::mutex> lock(cd_read_mutex_);
-            if (!stop_requested_) cd_read_task_queue_.emplace_back(task.volume_id, task.attempt_count + 1);
-            return;
-        }
+        MarkTaskFailed(task.task_id, error, "CD_READ volume_id=" + std::to_string(task.volume_id) +
+                       " retries=" + std::to_string(task.attempt_count) +
+                       " space_requeues=" + std::to_string(task.space_requeues));
         volume_manager_->NotifyVolumeLoadFailed(task.volume_id, error);
     }
 // #endregion

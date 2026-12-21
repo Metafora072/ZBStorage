@@ -121,6 +121,22 @@ volume images, packs those images onto optical discs, burns the discs, and serve
   `AcquireReadSession` / `ReadPreparedFile` / `ReleaseReadSession` / `ReleasePreparedRead`) plus the
   server-pushed `ReadReady` event. Optical nodes are excluded from normal replica placement by default.
 
+## 状态查询与失败任务保留
+
+`GetStatusDetail()` 一次读取节点状态、进入该状态的原因、最近的请求或任务错误（`last_failure`）和附加错误（`sidecar`）。普通请求不会覆盖启动或停机原因。归档、刻录、打包错误和背压数据由各组件分别提供。
+
+节点在任务首次进入 FAILED 时，按类型分别记录失败历史。
+
+| 任务类型 | 每类最多保留 | 到期时间 |
+| --- | ---: | --- |
+| 业务读 `READ` | 10,000 条 | 30 分钟 |
+| 最终调卷失败 `CD_READ` | 1,000 条 | 30 分钟 |
+| `DISC_BURN`、`ARCHIVE_FLUSH`、`WRITE`、`CD_BURN` | 各 1,000 条 | 24 小时 |
+
+超出条数上限时立即淘汰同类最早失败的记录。到期时间按单调时钟计算，清理线程每秒每类最多回收 256 条，集中到期时分批清理。保留期间，`AcquireReadSession` 能返回该次读的错误码，回收后返回 `TASK_NOT_FOUND`。归档任务查询也只返回仍保留的失败历史。重启不恢复失败历史，补刻所需的源卷、封盘记录和回执独立保留。
+
+每次调卷使用新的任务号。返回接收句柄后，重新排队的尝试立即移出任务表。读错误最多重试 32 次，等待空间引起的重排单独计数。最终失败按类型汇总到 `log/task_done_YYYYMMDD.log`，每 10 分钟和正常关机时写入新增失败数、最近任务号、重试次数和错误码。
+
 ## 归档重启恢复
 
 未封盘的卷只在内存中按交接顺序积累。每次加入一卷，节点更新包含卷尾和块填充的累计字节数，按新条目数计算盘元数据预留空间。封盘时一次确定各卷偏移，先同步盘头，再原子发布 `disc_<盘号>_meta`。元数据发布前中断时，重启按卷交接记录重新组盘。发布后按已固化的布局恢复刻录。旧版本留下的 `pending_disc_meta` 不参与恢复。

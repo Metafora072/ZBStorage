@@ -74,7 +74,7 @@ public:
     // 简化判断：等价于 GetStatus() == kRunning。
     bool IsReady() const;
 
-    // 在状态字符串后追加最近一次失败原因，仅用于排障 / 日志。
+    // 返回状态及其原因的快照，附加最近一次请求、任务和组件错误，用于排障。
     std::string GetStatusDetail() const;
 
     // 采集一次光盘库库存快照（光驱忙闲 / 盘片 / 暂存区 / 后台任务）。
@@ -114,7 +114,7 @@ public:
     // 幂等：已 STOPPED 或从未 Run 过时直接返回 true。
     // kStartFailed 下只收尾不落盘——此时 runtime_state_snapshot 可能仍是上次未消费的
     // 快照，用当前空状态覆盖会让下次启动丢失可恢复状态。
-    // 落盘失败不影响关机（原因记入 last_sidecar_failure_reason_buf_）。
+    // 落盘失败不影响关机（原因记入附加错误信息）。
     bool Shutdown();
     // #endregion
 
@@ -169,16 +169,28 @@ private:
 
     // #region 1. 状态设置
 
-    // 原子地更新 status_ 与 last_status_reason_；提供稳定的字符串生命周期。
-    void SetStatus(const std::string& new_status, const std::string& reason = std::string());
+    // 一次发布状态及原因。请求错误、清理错误不能改写生命周期状态的原因。
+    struct StatusSnapshot {
+        std::string state{manager_status::kUninitialized};
+        std::string reason;
+        std::string last_failure;
+        std::string sidecar;
+    };
+    void SetStatus(std::string state, std::string reason = {});
+    void SetLastFailure(std::string failure);
+    void SetSidecarFailure(std::string failure);
+    bool CheckRunning(const char* phase);
+    StatusSnapshot GetStatusSnapshot() const;
     // #endregion
 
     // #region 2. 生命周期（启动 / 关机）
 
     // 重启时只从持久化状态恢复，关闭的队列与上次运行的任务不能继续使用。
     void ResetForRestart();
+    // 与状态查询同步摘下卷管理器，调用方在锁外等待其内部线程退出。
+    std::unique_ptr<volumemanager::VolumeManager> DetachVolumeManager();
     // 启动 cd_manager 与后台工作线程；任一失败回滚并返回 false。
-    bool StartBackgroundWorkers();
+    bool StartBackgroundWorkers(std::string& failure);
 
     // 请求后台线程退出并完成资源回收。
     void StopBackgroundWorkers();
@@ -187,10 +199,10 @@ private:
     // #region 3. 初始化与目录
 
     // 规范化 root_dir_，创建七个子目录并初始化底层组件；失败回滚本次新建的目录。
-    bool InitializeDir();
+    bool InitializeDir(std::string& failure);
 
     // 三个管理器全部就绪后再交给节点。image/ 由空间管理器管理。
-    bool InitializeManagers();
+    bool InitializeManagers(std::string& failure);
 
     // 倒序删除 InitializeDir 内部本次新建的目录；非空 / 无权限时静默跳过。
     void RollbackCreatedDirs(const std::vector<std::string>& created_dirs);
@@ -208,7 +220,7 @@ private:
     // 中断只会留下 .tmp，不会产生半截快照）。
     // 仅 Shutdown 调用，此时全部后台线程已 join、cd_manager 已 Stop，无并发写入，
     // 因此各容器可直接快照而无需逐字段加锁。
-    // 失败返回 false，原因写在 last_sidecar_failure_reason_buf_，不影响关机流程。
+    // 失败返回 false，原因记入附加错误信息，不影响关机流程。
     bool PersistRuntimeState();
 
     // 尚未交接的卷、成功回执及仿真文件可能占有快照未记录的编号。
@@ -267,7 +279,7 @@ private:
     // 更新任务状态；终态保护（FINISH/FAILED 不再回退中间态）。
     bool MarkTaskState(uint64_t task_id, WR_task::WRTaskState new_state);
 
-    // 置 FAILED 终态并写入细分错误码 + 上下文；终态保护；同步写入 last_failure_reason_buf_。
+    // 置 FAILED 终态并写入细分错误码 + 上下文；终态保护；同步记录最近一次失败。
     bool MarkTaskFailed(uint64_t task_id,
                         volumemanager::ErrorCode code,
                         const std::string& detail = "");
@@ -280,7 +292,7 @@ private:
 
     // 按本轮清理时间追加到 log/task_done_YYYYMMDD.log，保留当天及前 29 个本地自然日。
     // 写入失败仅记录 sidecar 原因，不影响清理主流程。
-    void AppendTaskDoneLog(const WR_task::WRTask& task, uint64_t now_ms);
+    void AppendTaskLogs(const std::vector<WR_task::WRTask>& tasks, uint64_t now_ms);
 
     // 准备任务 READY 后触发完成回调：读取 task_id 对应任务，组装 PreparedFileReadyEvent
     // 交给已注册的回调（session_id==0 或未注册回调时静默跳过）。
@@ -587,17 +599,9 @@ private:
     size_t pending_archive_file_index_{0};
 
 
-    // 当前运行状态字符串（manager_status::k*）。
-    mutable std::atomic<const char*> status_{manager_status::kUninitialized};
-    // 进入当前状态的最近原因。
-    mutable std::atomic<const char*> last_status_reason_{""};
-
-    // 持有 SetStatus 写入的字符串，确保发布的指针不会悬空。
-    mutable std::string last_failure_reason_buf_;
-    mutable std::string status_buf_;
-
-    // 副作用失败（清理残留 unlink 失败等），与主错分流。
-    mutable std::string last_sidecar_failure_reason_buf_;
+    // 只保护状态值。读取归档、刻录、打包等组件的详情前须先释放此锁。
+    mutable std::mutex status_mutex_;
+    StatusSnapshot status_;
 
     // 单任务重试上限；超限后由 ShouldGiveUpRetry 强制置 FAILED。
     static constexpr uint32_t attempt_count_max_ = 32;

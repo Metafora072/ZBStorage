@@ -16,6 +16,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <iterator>
 #include <list>
 #include <memory>
 #include <mutex>
@@ -152,7 +153,7 @@ namespace WR_task {
 // READY 读产物已解压可读（仅 READ）；ZIPPED 压缩完成；CD_BURNING 刻录中（仅 CD_BURN / DISC_BURN）；
 // FINISH 已消费完毕（READ 读完 / WRITE 压缩完 / CD_BURN 烧完 / DISC_BURN 刻录完 / CD_READ 调卷完成）；FAILED 终态。
 // BURN_FINALIZING 表示刻录已确认，正在登记索引、上报或释放。追加枚举值以保留已有快照编号。
-// FINISH / FAILED 为终态，由清理线程周期性从 task_map_ 移除 FINISH 任务。
+// FINISH 由清理线程周期性移除。FAILED 按类型限制留存时间与条数。
 enum class WRTaskState { START, WAITING, LOADING, READY, ZIPPED, CD_BURNING, FINISH, FAILED, BURN_FINALIZING };
 
 inline const char* WRTaskStateToString(WRTaskState state) {
@@ -621,68 +622,76 @@ private:
 
 // 以 task_id 为键的线程安全任务索引表；返回副本避免外部持悬空引用。
 class WRTaskMap {
+    using Clock = std::chrono::steady_clock;
+
 public:
     WRTaskMap() = default;
-
     WRTaskMap(const WRTaskMap&) = delete;
     WRTaskMap& operator=(const WRTaskMap&) = delete;
 
-    void Insert(const WRTask& task) {
-        std::lock_guard<std::mutex> lock(mutex_);
-        task_map_[task.task_id] = task;
+    // 每类只记一份待写日志的统计，淘汰历史时无需在回调线程中写盘。
+    struct FailureSummary {
+        WRTaskType type{};
+        uint64_t count = 0;
+        uint64_t last_task_id = 0;
+        volumemanager::ErrorCode last_error = volumemanager::ErrorCode::SUCCESS;
+        uint32_t last_attempt_count = 0;
+    };
+
+    void Insert(WRTask task) {
+        Store(std::move(task), false);
     }
 
-    void Insert(WRTask&& task) {
-        std::lock_guard<std::mutex> lock(mutex_);
-        const uint64_t task_id = task.task_id;
-        task_map_[task_id] = std::move(task);
+    bool Update(WRTask task) {
+        return Store(std::move(task), true);
     }
 
     bool HasActiveDiscBurn() const {
         std::lock_guard<std::mutex> lock(mutex_);
         for (const auto& kv : task_map_) {
-            if (kv.second.type == WRTaskType::DISC_BURN && !kv.second.isTaskTerminal()) return true;
+            const auto& task = kv.second.task;
+            if (task.type == WRTaskType::DISC_BURN && !task.isTaskTerminal()) return true;
         }
         return false;
     }
 
-    // 不存在时返回空值。
     std::optional<WRTask> Get(uint64_t task_id) const {
         std::lock_guard<std::mutex> lock(mutex_);
         auto it = task_map_.find(task_id);
-        if (it == task_map_.end()) {
-            return std::nullopt;
-        }
-
-        return it->second;
+        if (it == task_map_.end()) return std::nullopt;
+        return it->second.task;
     }
 
-    bool Update(const WRTask& task) {
-        std::lock_guard<std::mutex> lock(mutex_);
-        auto it = task_map_.find(task.task_id);
-        if (it == task_map_.end()) {
-            return false;
-        }
-
-        it->second = task;
-        return true;
-    }
-
-    bool Update(WRTask&& task) {
-        std::lock_guard<std::mutex> lock(mutex_);
-        auto it = task_map_.find(task.task_id);
-        if (it == task_map_.end()) {
-            return false;
-        }
-
-        it->second = std::move(task);
-        return true;
-    }
-
-    // 成功删除返回 true。
     bool Erase(uint64_t task_id) {
         std::lock_guard<std::mutex> lock(mutex_);
-        return task_map_.erase(task_id) > 0;
+        auto it = task_map_.find(task_id);
+        if (it == task_map_.end()) return false;
+        const auto& entry = it->second;
+        if (entry.task.state == WRTaskState::FAILED)
+            failures_.at(entry.task.type).expiry.erase(entry.position);
+        task_map_.erase(it);
+        return true;
+    }
+
+    // 每次每类至多移除一批，避免大量任务同时到期时长时间持有任务表锁。
+    void ExpireFailures(Clock::time_point now) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (auto& item : failures_) {
+            auto& queue = item.second.expiry;
+            for (size_t n = 0; n < 256 && !queue.empty() && queue.front().deadline <= now; ++n)
+                DropOldestLocked(queue);
+        }
+    }
+
+    std::vector<FailureSummary> TakeFailureSummaries() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        std::vector<FailureSummary> result;
+        result.reserve(failures_.size());
+        for (auto& item : failures_) {
+            auto& summary = item.second.summary;
+            if (summary.count) result.push_back(std::exchange(summary, {}));
+        }
+        return result;
     }
 
     bool Contains(uint64_t task_id) const {
@@ -690,14 +699,19 @@ public:
         return task_map_.find(task_id) != task_map_.end();
     }
 
-    // 导出全部任务的副本，按 task_id 升序（保证同一份输入的结果可复现），
-    // 供关机快照落盘。返回副本，调用方自行筛掉终态任务。
-    std::vector<WRTask> SnapshotAll() const {
-        std::lock_guard<std::mutex> lock(mutex_);
+    // 归档查询保留终态错误。心跳、清理和快照落盘可跳过失败历史。
+    std::vector<WRTask> SnapshotAll(bool include_failed = true) const {
         std::vector<WRTask> out;
-        out.reserve(task_map_.size());
-        for (const auto& kv : task_map_) {
-            out.push_back(kv.second);
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            auto count = task_map_.size();
+            if (!include_failed)
+                for (const auto& item : failures_) count -= item.second.expiry.size();
+            out.reserve(count);
+            for (const auto& kv : task_map_) {
+                const auto& task = kv.second.task;
+                if (include_failed || task.state != WRTaskState::FAILED) out.push_back(task);
+            }
         }
         std::sort(out.begin(), out.end(), [](const WRTask& lhs, const WRTask& rhs) {
             return lhs.task_id < rhs.task_id;
@@ -708,11 +722,11 @@ public:
     void Clear() {
         std::lock_guard<std::mutex> lock(mutex_);
         task_map_.clear();
+        failures_.clear();
     }
 
     bool Empty() const {
-        std::lock_guard<std::mutex> lock(mutex_);
-        return task_map_.empty();
+        return Size() == 0;
     }
 
     std::size_t Size() const {
@@ -721,8 +735,61 @@ public:
     }
 
 private:
+    struct Expiry {
+        uint64_t id;
+        Clock::time_point deadline;
+    };
+    using ExpiryList = std::list<Expiry>;
+    struct History {
+        ExpiryList expiry;
+        FailureSummary summary;
+    };
+    struct Entry {
+        WRTask task;
+        ExpiryList::iterator position{};  // 仅 FAILED 持有到期链表节点
+    };
+
+    // 只移除任务元数据。封盘标记、回执和 WRITE 源卷由刻录恢复流程管理。
+    void DropOldestLocked(ExpiryList& queue) {
+        task_map_.erase(queue.front().id);
+        queue.pop_front();
+    }
+
+    bool Store(WRTask&& task, bool existing_only) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const auto id = task.task_id;
+        auto it = task_map_.find(id);
+        if (existing_only && it == task_map_.end()) return false;
+        // Get 返回的旧副本不能覆盖已经到达的终态，也不能重复登记失败。
+        if (it != task_map_.end() && it->second.task.isTaskTerminal()) return false;
+        if (task.state != WRTaskState::FAILED) {
+            task_map_.insert_or_assign(id, Entry{std::move(task)});
+            return true;
+        }
+
+        // 同类固定期限，锁内按单调时钟登记，系统时间回拨不影响过期次序。
+        const auto type = task.type;
+        const auto limit = type == WRTaskType::READ ? 10000u : 1000u;
+        const auto ttl = type == WRTaskType::READ || type == WRTaskType::CD_READ
+            ? std::chrono::minutes(30) : std::chrono::hours(24);
+        auto& history = failures_[type];
+        auto& queue = history.expiry;
+        queue.push_back({id, Clock::now() + ttl});
+        try {
+            it = task_map_.insert_or_assign(id, Entry{std::move(task), std::prev(queue.end())}).first;
+        } catch (...) {
+            queue.pop_back();
+            throw;
+        }
+        auto& summary = history.summary;
+        summary = {type, summary.count + 1, id, it->second.task.last_error_code, it->second.task.attempt_count};
+        if (queue.size() > limit) DropOldestLocked(queue);
+        return true;
+    }
+
     mutable std::mutex mutex_;
-    std::unordered_map<uint64_t, WRTask> task_map_;
+    std::unordered_map<WRTaskType, History> failures_;
+    std::unordered_map<uint64_t, Entry> task_map_;
 };
 
 }  // namespace WR_task

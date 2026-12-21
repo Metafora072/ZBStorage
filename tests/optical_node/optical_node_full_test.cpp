@@ -293,6 +293,135 @@ struct Node {
     }
 };
 
+void FailureRetention() {
+    using namespace WR_task;
+    using Code = volumemanager::ErrorCode;
+    using Clock = std::chrono::steady_clock;
+    WRTaskMap tasks;
+    tasks.Insert(WRTask(1, WRTaskType::READ));
+    tasks.Insert(WRTask(2, WRTaskType::DISC_BURN));
+    const auto before = Clock::now();
+    for (auto type : {WRTaskType::READ, WRTaskType::CD_READ, WRTaskType::DISC_BURN,
+                      WRTaskType::ARCHIVE_FLUSH, WRTaskType::WRITE, WRTaskType::CD_BURN}) {
+        const auto base = 100000u * (1 + static_cast<unsigned>(type));
+        const auto limit = type == WRTaskType::READ ? 10000u : 1000u;
+        // 倒序编号，确保容量淘汰按进入 FAILED 的顺序。
+        for (unsigned i = limit + 1; i > 0; --i) {
+            WRTask task(base + i, type);
+            if (i % 2) tasks.Insert(task);
+            task.SetFailed(Code::IO_ERROR, "failed");
+            if (i % 2) REQUIRE(tasks.Update(std::move(task)));
+            else tasks.Insert(std::move(task));
+        }
+        REQUIRE(!tasks.Contains(base + limit + 1) && tasks.Contains(base + limit));
+        REQUIRE(!tasks.Update(WRTask(base + 1, type)));
+        REQUIRE(tasks.Get(base + 1)->last_error_detail == "failed");
+    }
+    REQUIRE(tasks.Size() == 15002 && tasks.SnapshotAll(false).size() == 2);
+    REQUIRE(tasks.HasActiveDiscBurn());
+    const auto summaries = tasks.TakeFailureSummaries();
+    REQUIRE(summaries.size() == 6 && tasks.TakeFailureSummaries().empty());
+    for (const auto& item : summaries)
+        REQUIRE(item.count == (item.type == WRTaskType::READ ? 10001 : 1001));
+    tasks.ExpireFailures(before + 29min);
+    REQUIRE(tasks.Size() == 15002);
+    const auto after = Clock::now();
+    tasks.ExpireFailures(after + 30min);
+    REQUIRE(tasks.Size() == 15002 - 2 * 256);
+    for (int i = 0; i < 40; ++i) tasks.ExpireFailures(after + 30min);
+    REQUIRE(tasks.Size() == 4002);
+    for (int i = 0; i < 4; ++i) tasks.ExpireFailures(after + 24h);
+    REQUIRE(tasks.Size() == 2 && tasks.Contains(1) && tasks.Contains(2));
+    WRTask failed(3, WRTaskType::READ);
+    failed.SetFailed(Code::IO_ERROR);
+    tasks.Insert(failed);
+    REQUIRE(tasks.Erase(3));
+    tasks.Insert(WRTask(3, WRTaskType::READ));
+    tasks.ExpireFailures(Clock::now() + 24h);
+    REQUIRE(tasks.Contains(3));
+    tasks.Insert(std::move(failed));
+    tasks.Clear();
+    tasks.Insert(WRTask(3, WRTaskType::READ));
+    tasks.ExpireFailures(Clock::now() + 24h);
+    REQUIRE(tasks.Size() == 1 && tasks.TakeFailureSummaries().empty());
+    std::cerr << "PASS failure limits, monotonic expiry, terminal guards and history reset\n";
+}
+
+std::string TaskLogs(const fs::path& root) {
+    std::string logs;
+    for (const auto& file : fs::directory_iterator(root / "log")) {
+        if (file.path().filename().string().rfind("task_done_", 0) != 0) continue;
+        std::ifstream input(file.path());
+        logs.append(std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>());
+    }
+    return logs;
+}
+
+void MissingVolumeReads(const fs::path& root) {
+    using namespace optical_node_manager;
+    using Code = volumemanager::ErrorCode;
+    volumemanager::VolumeManagerOptions options;
+    options.volume_size = 4 * MiB;
+    options.read_worker_thread_count = options.write_worker_thread_count = 2;
+    cd_manager_sim::CDManagerConfig drives;
+    drives.num_drives = 2;
+    drives.total_disc_count = 10;
+    {
+        OpticalNodeManager invalid(options, "", 16, 2, 16 * MiB, 4, 2048, 8, "", drives);
+        REQUIRE(!invalid.Run());
+        REQUIRE(invalid.SendArchiveMetadata({}) == Code::MANAGER_NOT_READY);
+        REQUIRE(invalid.Shutdown());
+        const auto detail = invalid.GetStatusDetail();
+        REQUIRE(detail.find("START_FAILED (phase=InitializeDir subphase=root_dir_empty)") == 0);
+        REQUIRE(detail.find("last_failure=(phase=SendArchiveMetadata subphase=not_ready status=START_FAILED)") != std::string::npos);
+        REQUIRE(detail.find("skipped_after_start_failure") != std::string::npos);
+    }
+    OpticalNodeManager node(options, root, 16, 2, 16 * MiB, 4, 2048, 8, "", drives);
+    REQUIRE(node.Run());
+    const auto state = node.GetStatusDetail();
+    REQUIRE(state.find("RUNNING (Run() succeeded") == 0);
+    auto writer = std::async(std::launch::async, [&] {
+        for (int i = 0; i < 2000; ++i) {
+            REQUIRE(node.SendArchiveMetadata({}) == Code::INVALID_PARAMETER);
+            REQUIRE(node.ReleaseReadSession(i + 1) == Code::TASK_NOT_FOUND);
+        }
+    });
+    auto reader = std::async(std::launch::async, [&] {
+        for (int i = 0; i < 2000; ++i) {
+            REQUIRE(node.IsReady() && node.GetStatus() == manager_status::kRunning);
+            REQUIRE(node.GetStatusDetail().find("RUNNING (Run() succeeded, no runtime snapshot)") == 0);
+        }
+    });
+    PrepareReadParams request;
+    request.volume_id = "1";
+    std::vector<uint64_t> ids;
+    for (int round = 0; round < 4; ++round) {
+        for (int i = 0; i < 5000; ++i) {
+            request.inode_id = std::to_string(ids.size() + 1);
+            uint64_t id = 0;
+            REQUIRE(node.SubmitPrepareTask(request, &id) == Code::READ_DELAY);
+            ids.push_back(id);
+        }
+        Wait("missing volume completion", [&] { return !node.GetInventory().pending_read_tasks; });
+    }
+    writer.get();
+    reader.get();
+    AcquireReadSessionResult out;
+    for (size_t i = 0; i < ids.size(); ++i) {
+        const auto expected = i < 10000 ? Code::TASK_NOT_FOUND : Code::VOLUME_NOT_FOUND;
+        REQUIRE(node.AcquireReadSession(ids[i], &out) == expected);
+    }
+    REQUIRE(node.Shutdown());
+    REQUIRE(node.ReleaseReadSession(1) == Code::MANAGER_NOT_READY);
+    REQUIRE(node.GetStatusDetail().find("STOPPED (Shutdown completed, runtime state persisted)") == 0);
+    REQUIRE(TaskLogs(root).find("type=READ state=FAILED count=20000 ") != std::string::npos);
+    REQUIRE(node.Run());
+    REQUIRE(node.GetStatusDetail().find("last_failure=") == std::string::npos);
+    REQUIRE(node.AcquireReadSession(ids.back(), &out) == Code::TASK_NOT_FOUND);
+    REQUIRE(node.Shutdown());
+    std::cerr << "PASS concurrent status reads, 20000 missing reads, bounded final errors and restart\n";
+}
+
 void TaskLogRetention(OpticalNodeConfig config) {
     config.archive_root += "-logs";
     const auto dir = fs::path(config.archive_root) / "log";
@@ -725,7 +854,8 @@ void CorruptRead(Node& node, const Image& image) {
     const auto interrupted = probe.Submit(image, "short", 14, sliced);
     probe.Acquire(interrupted, sliced, zb::rpc::OPTICAL_INTERNAL_ERROR);
     std::atomic_store(&media_gate, std::shared_ptr<MediaGate>{});
-    REQUIRE(gate->calls > 1 && probe.client.DrainReadReady().empty() && !fs::exists(node.cache(image)));
+    REQUIRE(gate->calls == 33 && probe.client.DrainReadReady().empty() && !fs::exists(node.cache(image)));
+    REQUIRE(node.service.GetArchiveStatusDetail().find("retries=32 space_requeues=0") != std::string::npos);
     node.CheckIdle(gate->calls, gate->calls * MiB);
     std::cerr << "PASS interrupted transfer, retries exhausted, no partial publication\n";
     // 只改本次测试临时光盘的一个载荷字节。传输长度正确，失败必须来自摘要检查。
@@ -1152,6 +1282,8 @@ void InterruptedBurn(OpticalNodeConfig config, const Corpus& corpus) {
 
 void Run(const fs::path& work) {
     CheckRuntimeStateCodec();
+    FailureRetention();
+    MissingVolumeReads(work / "missing");
     Corpus corpus;
     Generate(corpus);
     FakeRealNodeService real(&corpus);
@@ -1180,6 +1312,8 @@ void Run(const fs::path& work) {
         SharedReads(node, corpus);
         SessionLimits(node, corpus);
     }
+    // 33 次短读和一次摘要不符分别只留一个最终调卷失败。
+    REQUIRE(TaskLogs(config.archive_root).find("type=CD_READ state=FAILED count=2 ") != std::string::npos);
     IdleSessions(config, corpus);
     Restart(config, corpus);
     Reporting(work, config, scheduler);

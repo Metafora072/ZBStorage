@@ -1,4 +1,5 @@
 #include <brpc/channel.h>
+#include <brpc/controller.h>
 #include <brpc/errno.pb.h>
 #include <brpc/server.h>
 #include <gflags/gflags.h>
@@ -7,9 +8,12 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <condition_variable>
 #include <filesystem>
+#include <functional>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <thread>
 #include <utility>
 #include <limits>
@@ -55,21 +59,17 @@ uint64_t InventoryBytes(uint64_t count, uint64_t unit, bool* valid) {
 class OpticalNodeSchedulerRegistrar {
 public:
     OpticalNodeSchedulerRegistrar(std::string scheduler_addr,
-                                  zb::rpc::RegisterManagedNodeRequest register_request,
-                                  uint32_t interval_ms)
+                                  zb::rpc::RegisterManagedNodeRequest register_request)
         : scheduler_addr_(std::move(scheduler_addr)),
-          register_request_(std::move(register_request)),
-          interval_ms_(interval_ms == 0 ? 2000 : interval_ms) {}
+          register_request_(std::move(register_request)) {}
 
     // 同步注册：返回是否已确认（SCHED_OK / SCHED_ALREADY_EXISTS）。
     // 传输层失败重试至多 kMaxAttempts 次；服务端明确拒绝则立即停止并回填 *error。
-    bool Register(std::string* error) {
+    bool Register(std::string* error, const std::function<bool()>& wait_for_stop) {
         reporting_only_peer_ = false;
         for (int attempt = 1; attempt <= kMaxAttempts; ++attempt) {
+            if (attempt > 1 && wait_for_stop()) return false;
             if (!EnsureChannel()) {
-                if (attempt < kMaxAttempts) {
-                    std::this_thread::sleep_for(std::chrono::milliseconds(interval_ms_));
-                }
                 continue;
             }
             std::string attempt_error;
@@ -88,9 +88,6 @@ public:
             std::cerr << "Scheduler managed-node registration failed (attempt " << attempt << "/"
                       << kMaxAttempts << "): " << attempt_error << std::endl;
             channel_.reset();
-            if (attempt < kMaxAttempts) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(interval_ms_));
-            }
         }
         return false;
     }
@@ -178,7 +175,6 @@ private:
 
     std::string scheduler_addr_;
     zb::rpc::RegisterManagedNodeRequest register_request_;
-    uint32_t interval_ms_{2000};
     std::unique_ptr<brpc::Channel> channel_;
     bool reporting_only_peer_{false};
 
@@ -225,7 +221,11 @@ public:
     }
 
     void Stop() {
-        stop_.store(true);
+        {
+            std::lock_guard<std::mutex> lock(stop_mutex_);
+            stop_.store(true);
+        }
+        stop_cv_.notify_one();
         if (thread_.joinable()) {
             thread_.join();
         }
@@ -234,6 +234,13 @@ public:
     ~SchedulerHeartbeatReporter() { Stop(); }
 
 private:
+    // 注册退避和心跳间隔共用可唤醒的等待，关机无需等到下一次上报。
+    bool WaitForStop() {
+        std::unique_lock<std::mutex> lock(stop_mutex_);
+        return stop_cv_.wait_for(lock, std::chrono::milliseconds(interval_ms_),
+                                 [this] { return stop_.load(); });
+    }
+
     // 出站 channel 懒初始化；失败返回 false，由调用方按间隔重试。
     bool EnsureChannel(std::unique_ptr<brpc::Channel>* channel) {
         if (*channel) {
@@ -324,22 +331,21 @@ private:
 
     void Run() {
         std::unique_ptr<brpc::Channel> channel;
-        OpticalNodeSchedulerRegistrar registrar(scheduler_addr_, registration_, interval_ms_);
+        OpticalNodeSchedulerRegistrar registrar(scheduler_addr_, registration_);
         bool registered = false;
-        while (!stop_.load()) {
+        for (; !stop_.load(); WaitForStop()) {
             if (!registered) {
                 std::string error;
-                registered = registrar.Register(&error);
+                registered = registrar.Register(&error, [this] { return WaitForStop(); });
+                if (stop_.load()) break;
                 if (!registered) {
                     std::cerr << "Scheduler optical registration unconfirmed: " << error << std::endl;
                     if (!registrar.reporting_only_peer()) {
-                        std::this_thread::sleep_for(std::chrono::milliseconds(interval_ms_));
                         continue;
                     }
                 }
             }
             if (!EnsureChannel(&channel)) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(interval_ms_));
                 continue;
             }
 
@@ -433,12 +439,10 @@ private:
                 else if (response.status().code() != zb::rpc::SCHED_OK) {
                     std::cerr << "Scheduler optical heartbeat rejected: " << response.status().message() << std::endl;
                     registered = false;
-                    std::this_thread::sleep_for(std::chrono::milliseconds(interval_ms_));
                     continue;
                 }
                 // 仅心跳观察端不提供受管权威，不消费其角色分配，也不确认指标窗口。
                 if (!registered) {
-                    std::this_thread::sleep_for(std::chrono::milliseconds(interval_ms_));
                     continue;
                 }
 
@@ -467,8 +471,6 @@ private:
                     std::cerr << "Scheduler library migration metrics report failed: " << metrics_error << std::endl;
                 }
             }
-
-            std::this_thread::sleep_for(std::chrono::milliseconds(interval_ms_));
         }
     }
 
@@ -486,6 +488,8 @@ private:
     zb::rpc::RegisterManagedNodeRequest registration_;
     zb::optical_node::OpticalStorageServiceImpl* service_{};
     std::atomic<bool> stop_{false};
+    std::mutex stop_mutex_;
+    std::condition_variable stop_cv_;
     std::thread thread_;
 };
 
@@ -579,7 +583,10 @@ zb::rpc::NodeRole ParseRole(const std::string& role) {
 } // namespace
 
 int main(int argc, char* argv[]) {
+    google::SetCommandLineOptionWithMode("graceful_quit_on_sigterm", "true", google::SET_FLAGS_DEFAULT);
     google::ParseCommandLineFlags(&argc, &argv, true);
+    // brpc 首次查询时安装信号处理器，提前到启动归档引擎和开放端口之前。
+    (void)brpc::IsAskedToQuit();
 
     if (FLAGS_config.empty()) {
         std::cerr << "Missing --config, please specify config file path" << std::endl;
@@ -657,7 +664,11 @@ int main(int argc, char* argv[]) {
 
     // 正常关机（SIGINT / SIGTERM 由 brpc 处理）：先停心跳上报，避免调度器在节点
     // 停止期间继续派发归档任务，再把归档引擎的运行期状态落盘，供下次启动恢复。
+    std::cerr << "Optical node shutdown phase=stop_reporter" << std::endl;
     reporter.Stop();
+    std::cerr << "Optical node shutdown phase=stop_storage" << std::endl;
     storage_service.Shutdown();
+    std::cerr << "Optical node shutdown phase=finished status="
+              << storage_service.GetArchiveStatusDetail() << std::endl;
     return 0;
 }

@@ -60,6 +60,20 @@ On the client host:
 bash scripts/deploy/check_cluster.sh
 ```
 
+## 5. Stop data nodes
+
+On the data-node host, stop the optical node before the virtual and real nodes.
+
+```bash
+bash scripts/deploy/stop_data_nodes.sh
+```
+
+The script sends SIGTERM to the optical node and waits up to 30 seconds by default.
+Set `OPTICAL_NODE_STOP_TIMEOUT_SEC` in the stop command's environment to allow more time.
+On timeout the script keeps the PID file, leaves the remaining nodes running and exits
+with an error. Check `logs/optical_node.log` before retrying. See the
+[optical node shutdown guide](../../src/data_node/optical_node/README.md#正常停机).
+
 ## Notes
 
 - These scripts do not use SSH. Run each role script on the host that owns that role.

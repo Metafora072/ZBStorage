@@ -3,6 +3,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 source "${ROOT_DIR}/scripts/common_demo_env.sh"
+source "${ROOT_DIR}/scripts/common_optical_node.sh"
 BUILD_DIR="${BUILD_DIR:-${ROOT_DIR}/build}"
 DEMO_ROOT="${DEMO_ROOT:-$(resolve_demo_root "${ROOT_DIR}")}"
 RUN_DIR="${RUN_DIR:-${DEMO_ROOT}}"
@@ -478,7 +479,8 @@ start_all() {
 
   if [[ "${START_OPTICAL}" == "true" ]]; then
     start_component optical_node "${OPTICAL_PORT}" \
-      "${BUILD_DIR}/optical_node_server" --config="${CFG_DIR}/optical_node.conf" --port="${OPTICAL_PORT}"
+      "${BUILD_DIR}/optical_node_server" --config="${CFG_DIR}/optical_node.conf" --port="${OPTICAL_PORT}" \
+      --graceful_quit_on_sigterm=true
   fi
 
   start_component mds "${MDS_PORT}" \
@@ -521,7 +523,7 @@ stop_all() {
   unmount_fuse
   stop_by_name "fuse"
   stop_by_name "mds"
-  stop_by_name "optical_node"
+  stop_optical_node "${PID_DIR}/optical_node.pid" "${LOG_DIR}/optical_node.log"
   stop_by_name "virtual_node"
   stop_by_name "second_real_node"
   stop_by_name "real_node"

@@ -282,6 +282,22 @@ START_OPTICAL=true scripts/start_demo_stack.sh
 ./build/optical_node_server --config=<path>/optical_node.conf --port=39080
 ```
 
+### 正常停机
+
+`optical_node_server` 默认通过 brpc 处理 SIGTERM 和 SIGINT。停止接收 RPC 并等待在途请求结束后，节点依次停止心跳上报、关闭归档服务、刷出待写任务日志并保存运行快照。停机通知会唤醒心跳间隔和注册重试中的等待。直接运行时可用 `kill -TERM <pid>` 请求停机。
+
+演示和多机部署脚本对光盘节点显式启用 `--graceful_quit_on_sigterm=true`。停止脚本默认等待 30 秒，每 0.1 秒检查一次进程。可在调用停止脚本时用环境变量 `OPTICAL_NODE_STOP_TIMEOUT_SEC` 调整等待秒数。有慢盘或在途刻录时应按实际收尾耗时留出余量。
+
+```bash
+# 单机演示环境
+OPTICAL_NODE_STOP_TIMEOUT_SEC=120 bash scripts/start_demo_stack.sh stop
+
+# 多机部署的数据节点主机
+OPTICAL_NODE_STOP_TIMEOUT_SEC=120 bash scripts/deploy/stop_data_nodes.sh
+```
+
+脚本通过 Linux `/proc` 核对进程。超时会保留 PID 文件，返回非零状态并中断后续步骤，包括演示环境的自动重启。脚本不会自动发送 SIGKILL。检查 `logs/optical_node.log` 中的 `stop_reporter`、`stop_storage` 和 `finished` 阶段，确认进程退出后可再次执行停止命令。脚本确认进程已经退出，写盘结果还需核对最终状态、当次任务日志和 `OPTICAL_ARCHIVE_ROOT/log/runtime_state_snapshot`。
+
 ## Tests
 
 The manual `optical_node_full_test` target exercises the node with 1 GiB discs and

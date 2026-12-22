@@ -1219,26 +1219,35 @@ void Reporting(const fs::path& work, const OpticalNodeConfig& config, const Fake
             REQUIRE(rc > 0 && WIFEXITED(status) && WEXITSTATUS(status) == 0);
             return true;
         }
-    } child;
+    };
     std::string binary = OPTICAL_SERVER_PATH;
     std::string cfg = "--config=" + (work / "optical.conf").string();
     std::string port = "--port=0";
     char* args[]{binary.data(), cfg.data(), port.data(), nullptr};
-    pid_t pid = -1;
-    const int result = ::posix_spawn(&pid, binary.c_str(), nullptr, nullptr, args, environ);
-    if (result != 0) throw std::system_error(result, std::generic_category(), binary);
-    child.pid = pid;
-    Wait("optical_node_server reporting", [&] {
-        REQUIRE(!child.Exited());
-        return scheduler.heartbeat_calls >= 2 && scheduler.optical_status_calls >= 2;
-    }, 30s);
-    REQUIRE(::kill(child.pid, SIGINT) == 0);
-    Wait("optical_node_server graceful exit", [&] { return child.Exited(); }, 30s);
-    REQUIRE(fs::file_size(fs::path(config.archive_root) / "log/runtime_state_snapshot") > 0);
+    const auto snapshot = fs::path(config.archive_root) / "log/runtime_state_snapshot";
+    for (int signal : {SIGTERM, SIGINT}) {
+        Child child;
+        const int heartbeats = scheduler.heartbeat_calls.load();
+        const int reports = scheduler.optical_status_calls.load();
+        const int registrations = scheduler.register_calls.load();
+        pid_t pid = -1;
+        const int result = ::posix_spawn(&pid, binary.c_str(), nullptr, nullptr, args, environ);
+        if (result != 0) throw std::system_error(result, std::generic_category(), binary);
+        child.pid = pid;
+        Wait("optical_node_server reporting", [&] {
+            REQUIRE(!child.Exited());
+            return scheduler.heartbeat_calls >= heartbeats + 2 && scheduler.optical_status_calls >= reports + 2;
+        }, 30s);
+        REQUIRE(!fs::exists(snapshot));  // 已消费上次快照，退出后必须重新生成。
+        REQUIRE(::kill(child.pid, signal) == 0);
+        Wait("optical_node_server graceful exit", [&] { return child.Exited(); }, 30s);
+        REQUIRE(fs::file_size(snapshot) > 0);
+        REQUIRE(scheduler.register_calls == registrations + 1);
+    }
 
     const auto reg = scheduler.RegisterSnapshot();
     const auto& spec = reg.spec();
-    REQUIRE(scheduler.register_calls == 1 && spec.node_id() == config.node_id);
+    REQUIRE(spec.node_id() == config.node_id);
     REQUIRE(spec.kind() == zb::rpc::MANAGED_KIND_OPTICAL_LIBRARY &&
           spec.execution_mode() == zb::rpc::MANAGED_EXECUTION_PHYSICAL);
     REQUIRE(!reg.activate_immediately() && !spec.participates_in_placement() && spec.device_groups_size() == 3);
@@ -1272,7 +1281,7 @@ void Reporting(const fs::path& work, const OpticalNodeConfig& config, const Fake
     REQUIRE(st.blank_disc_count() == config.total_disc_count - 1 && st.recording_disc_count() == 0);
     REQUIRE(st.staging_capacity_bytes() == cache_bytes && st.busy_drives() == 0);
     REQUIRE(scheduler.node_metrics_calls == 0);
-    std::cerr << "PASS real server registration, restored inventory, heartbeat and graceful exit\n";
+    std::cerr << "PASS real server registration, restored inventory, heartbeat and graceful SIGTERM/SIGINT exit\n";
 }
 
 void RejectedRequests(Node& node) {

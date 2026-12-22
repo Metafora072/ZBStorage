@@ -293,58 +293,107 @@ struct Node {
     }
 };
 
-void FailureRetention() {
+void TerminalRetention() {
     using namespace WR_task;
     using Code = volumemanager::ErrorCode;
     using Clock = std::chrono::steady_clock;
     WRTaskMap tasks;
-    tasks.Insert(WRTask(1, WRTaskType::READ));
+    WRTask ready(1, WRTaskType::READ);
+    ready.state = WRTaskState::READY;
+    ready.read_expire_at_ms = 100;
+    tasks.Insert(ready);
     tasks.Insert(WRTask(2, WRTaskType::DISC_BURN));
     const auto before = Clock::now();
     for (auto type : {WRTaskType::READ, WRTaskType::CD_READ, WRTaskType::DISC_BURN,
                       WRTaskType::ARCHIVE_FLUSH, WRTaskType::WRITE, WRTaskType::CD_BURN}) {
-        const auto base = 100000u * (1 + static_cast<unsigned>(type));
         const auto limit = type == WRTaskType::READ ? 10000u : 1000u;
-        // 倒序编号，确保容量淘汰按进入 FAILED 的顺序。
-        for (unsigned i = limit + 1; i > 0; --i) {
-            WRTask task(base + i, type);
-            if (i % 2) tasks.Insert(task);
-            task.SetFailed(Code::IO_ERROR, "failed");
-            if (i % 2) REQUIRE(tasks.Update(std::move(task)));
-            else tasks.Insert(std::move(task));
+        for (auto state : {WRTaskState::FINISH, WRTaskState::FAILED}) {
+            const auto base = 100000u * (1 + static_cast<unsigned>(type)) +
+                              (state == WRTaskState::FAILED ? 50000u : 0u);
+            // 倒序编号，容量淘汰必须按终态登记顺序，覆盖直接插入和在途转终态。
+            for (unsigned i = limit + 1; i > 0; --i) {
+                WRTask task(base + i, type);
+                if (i % 2) tasks.Insert(task);
+                if (state == WRTaskState::FAILED) task.SetFailed(Code::IO_ERROR, "failed");
+                else task.state = state;
+                if (i % 2) REQUIRE(tasks.Update(std::move(task)));
+                else tasks.Insert(std::move(task));
+            }
+            REQUIRE(!tasks.Contains(base + limit + 1) && tasks.Contains(base + limit));
+            REQUIRE(!tasks.Update(WRTask(base + 1, type)));
+            REQUIRE(tasks.Get(base + 1)->state == state);
         }
-        REQUIRE(!tasks.Contains(base + limit + 1) && tasks.Contains(base + limit));
-        REQUIRE(!tasks.Update(WRTask(base + 1, type)));
-        REQUIRE(tasks.Get(base + 1)->last_error_detail == "failed");
     }
-    REQUIRE(tasks.Size() == 15002 && tasks.SnapshotAll(false).size() == 2);
-    REQUIRE(tasks.HasActiveDiscBurn());
-    const auto summaries = tasks.TakeFailureSummaries();
-    REQUIRE(summaries.size() == 6 && tasks.TakeFailureSummaries().empty());
-    for (const auto& item : summaries)
-        REQUIRE(item.count == (item.type == WRTaskType::READ ? 10001 : 1001));
-    tasks.ExpireFailures(before + 29min);
-    REQUIRE(tasks.Size() == 15002);
+    REQUIRE(tasks.Size() == 30002 && tasks.SnapshotAll(false).size() == 2);
+    REQUIRE(tasks.GetActivity().reads == 1 && tasks.GetActivity().writes == 1 && tasks.HasActiveDiscBurn());
+    REQUIRE(tasks.ExpiredReadyReads(99).empty() && tasks.ExpiredReadyReads(100) == std::vector<uint64_t>{1});
     const auto after = Clock::now();
-    tasks.ExpireFailures(after + 30min);
+    auto drain = [&](auto age) {
+        for (int i = 0; i < 40; ++i) tasks.ExpireTerminalTasks(after + age);
+    };
+    tasks.ExpireTerminalTasks(before + 29s);
+    REQUIRE(tasks.Size() == 30002);
+    tasks.ExpireTerminalTasks(after + 30s);
+    REQUIRE(tasks.Size() == 30002 - 256);
+    drain(30s);
+    REQUIRE(tasks.Size() == 29002);
+    drain(60s);
+    REQUIRE(tasks.Size() == 19002);
+    drain(10min);
+    REQUIRE(tasks.Size() == 15002);
+    tasks.ExpireTerminalTasks(after + 30min);
     REQUIRE(tasks.Size() == 15002 - 2 * 256);
-    for (int i = 0; i < 40; ++i) tasks.ExpireFailures(after + 30min);
+    drain(30min);
     REQUIRE(tasks.Size() == 4002);
-    for (int i = 0; i < 4; ++i) tasks.ExpireFailures(after + 24h);
+    drain(24h);
     REQUIRE(tasks.Size() == 2 && tasks.Contains(1) && tasks.Contains(2));
-    WRTask failed(3, WRTaskType::READ);
-    failed.SetFailed(Code::IO_ERROR);
-    tasks.Insert(failed);
-    REQUIRE(tasks.Erase(3));
-    tasks.Insert(WRTask(3, WRTaskType::READ));
-    tasks.ExpireFailures(Clock::now() + 24h);
-    REQUIRE(tasks.Contains(3));
-    tasks.Insert(std::move(failed));
-    tasks.Clear();
-    tasks.Insert(WRTask(3, WRTaskType::READ));
-    tasks.ExpireFailures(Clock::now() + 24h);
-    REQUIRE(tasks.Size() == 1 && tasks.TakeFailureSummaries().empty());
-    std::cerr << "PASS failure limits, monotonic expiry, terminal guards and history reset\n";
+
+    // 历史全部淘汰后仍有完整统计。提前写明细不会打断高频任务的十分钟计数。
+    REQUIRE(tasks.TaskLogsDue(false));
+    const auto details = tasks.TakeTaskLogs(false);
+    REQUIRE(details.summaries.empty() && details.details.size() == 6 * 1001);
+    std::set<uint64_t> logged;
+    for (const auto& item : details.details) {
+        REQUIRE(logged.insert(item.task_id).second);
+        REQUIRE(item.type == WRTaskType::DISC_BURN || item.type == WRTaskType::CD_BURN ||
+                item.type == WRTaskType::ARCHIVE_FLUSH);
+        if (item.state == WRTaskState::FAILED)
+            REQUIRE(item.error == Code::IO_ERROR && item.error_detail == "failed");
+        else REQUIRE(item.state == WRTaskState::FINISH);
+    }
+    REQUIRE(!tasks.TaskLogsDue(false) && tasks.TaskLogsDue(true));
+    const auto batch = tasks.TakeTaskLogs();
+    REQUIRE(batch.summaries.size() == 6 && batch.details.empty() && !tasks.TaskLogsDue(true));
+    for (const auto& item : batch.summaries) {
+        REQUIRE(!item.detail_overflow && item.count == (item.type == WRTaskType::READ ? 10001 : 1001));
+        REQUIRE((item.state == WRTaskState::FAILED) == (item.last_error == Code::IO_ERROR));
+    }
+    REQUIRE(tasks.Erase(2) && !tasks.HasActiveDiscBurn() && !tasks.GetActivity().writes);
+    for (const auto state : {WRTaskState::FINISH, WRTaskState::FAILED}) {
+        WRTask terminal(3, WRTaskType::READ);
+        terminal.state = state;
+        tasks.Insert(terminal);
+        REQUIRE(tasks.Erase(3));
+        tasks.Insert(WRTask(3, WRTaskType::READ));
+        drain(24h);
+        REQUIRE(tasks.Contains(3));
+        REQUIRE(tasks.Update(std::move(terminal)));
+        tasks.Clear();
+        tasks.Insert(WRTask(3, WRTaskType::READ));
+        drain(24h);
+        REQUIRE(tasks.Size() == 1 && tasks.GetActivity().reads == 1 && !tasks.TaskLogsDue(true));
+    }
+    // 模拟日志消费者停滞。超出明细预算的记录按类型和终态汇总，任务仍然正常完成。
+    for (uint64_t i = 10; i < 15; ++i) {
+        WRTask task(i, WRTaskType::DISC_BURN);
+        task.file_path.assign(MiB, 'x');
+        task.state = WRTaskState::FINISH;
+        tasks.Insert(std::move(task));
+    }
+    const auto overflow = tasks.TakeTaskLogs();
+    REQUIRE(overflow.details.size() == 3 && overflow.summaries.size() == 1);
+    REQUIRE(overflow.summaries.front().count == 2 && overflow.summaries.front().detail_overflow);
+    std::cerr << "PASS independent terminal limits, expiry, activity counts, log batching and bounded overflow\n";
 }
 
 std::string TaskLogs(const fs::path& root) {
@@ -1282,7 +1331,7 @@ void InterruptedBurn(OpticalNodeConfig config, const Corpus& corpus) {
 
 void Run(const fs::path& work) {
     CheckRuntimeStateCodec();
-    FailureRetention();
+    TerminalRetention();
     MissingVolumeReads(work / "missing");
     Corpus corpus;
     Generate(corpus);
@@ -1313,7 +1362,14 @@ void Run(const fs::path& work) {
         SessionLimits(node, corpus);
     }
     // 33 次短读和一次摘要不符分别只留一个最终调卷失败。
-    REQUIRE(TaskLogs(config.archive_root).find("type=CD_READ state=FAILED count=2 ") != std::string::npos);
+    const auto logs = TaskLogs(config.archive_root);
+    REQUIRE(logs.find("type=CD_READ state=FAILED count=2 ") != std::string::npos);
+    REQUIRE(logs.find("type=READ state=FINISH count=") != std::string::npos);
+    REQUIRE(logs.find("type=CD_READ state=FINISH count=") != std::string::npos);
+    REQUIRE(logs.find("type=DISC_BURN state=FINISH state_changed_at=") != std::string::npos);
+    REQUIRE(logs.find("type=ARCHIVE_FLUSH state=FINISH state_changed_at=") != std::string::npos);
+    REQUIRE(logs.find("type=READ state=FINISH state_changed_at=") == std::string::npos);
+    std::cerr << "PASS shutdown flushes read summaries and individual burn and archive flush records\n";
     IdleSessions(config, corpus);
     Restart(config, corpus);
     Reporting(work, config, scheduler);

@@ -617,26 +617,10 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
             const auto packed = pack_handoff_.PendingCount(/*include_processing=*/true);
             inv.background_tasks += packed;
             inv.pending_write_tasks += packed;
-            for (const WR_task::WRTask& task : task_map_->SnapshotAll(/*include_failed=*/false)) {
-                if (task.isTaskTerminal()) {
-                    continue;
-                }
-                ++inv.background_tasks;
-                switch (task.type) {
-                    case WR_task::WRTaskType::READ:
-                    case WR_task::WRTaskType::CD_READ:
-                        ++inv.pending_read_tasks;
-                        break;
-                    case WR_task::WRTaskType::WRITE:
-                    case WR_task::WRTaskType::CD_BURN:
-                    case WR_task::WRTaskType::DISC_BURN:
-                    case WR_task::WRTaskType::ARCHIVE_FLUSH:
-                        ++inv.pending_write_tasks;
-                        break;
-                    default:
-                        break;
-                }
-            }
+            const auto active = task_map_->GetActivity();
+            inv.pending_read_tasks += active.reads;
+            inv.pending_write_tasks += active.writes;
+            inv.background_tasks += active.reads + active.writes;
         }
         if (!inv.background_valid) inv.collection_error += "background task statistics unavailable; ";
         if (!inv.metadata_ready) inv.collection_error += "runtime metadata recovery incomplete; ";
@@ -825,13 +809,14 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
         // 先停线程再落盘：join 之后没有任何线程会再改 task_map_ / 队列 / 中间态，
         // CDManager 收齐终态回调后，调卷线程和 VolumeManager 依次退出。
         StopBackgroundWorkers();
-        AppendTaskLogs({}, WR_task::NowMs());
 
         for (const auto id : read_sessions_.CloseAll()) CleanupPreparedArtifact(id);
 
         // 内部打包线程也可能停在发布目录与交接回调之间，先等其完全退出。
         auto stopping_manager = DetachVolumeManager();
         if (stopping_manager) stopping_manager->Shutdown();
+        // 关停读会话也可能产生 FINISH。所有生产者退出后再刷最后一批日志。
+        AppendTaskLogs(WR_task::NowMs(), /*periodic=*/true);
         const bool persisted = PersistRuntimeState();
         stopping_manager.reset();
         SetStatus(manager_status::kStopped,
@@ -1629,14 +1614,13 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
         }
 
         // ③ 任务表：只留非终态任务。FINISH / FAILED 重放会把已完成的工作再做一遍，
-        //    必须排除（FINISH 任务本就会被清理线程移除）。
+        //    必须排除。
         std::vector<WR_task::WRTask> tasks;
         if (task_map_ != nullptr) {
-            for (const WR_task::WRTask& task : task_map_->SnapshotAll(/*include_failed=*/false)) {
+            for (auto& task : task_map_->SnapshotAll(/*include_terminal=*/false)) {
                 // 停机时未完成的调卷没有可复用的传输状态，由 READ 按需重新申请。
-                if (!task.isTaskTerminal() && task.type != WR_task::WRTaskType::CD_READ &&
-                    task.type != WR_task::WRTaskType::WRITE) {
-                    tasks.push_back(task);
+                if (task.type != WR_task::WRTaskType::CD_READ && task.type != WR_task::WRTaskType::WRITE) {
+                    tasks.push_back(std::move(task));
                 }
             }
         }
@@ -2844,16 +2828,22 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
         return volumemanager::ErrorCode::SUCCESS;
     }
 
-    void OpticalNodeManager::CleanupPreparedArtifact(uint64_t task_id) {
+    void OpticalNodeManager::CleanupPreparedArtifact(uint64_t task_id, uint64_t expire_before_ms) {
         ReadKey key;
         {
             std::lock_guard<std::mutex> lock(prepared_mutex_);
             const auto task = task_map_->Get(task_id);
-            if (!task || !ParseUint64Decimal(task->volume_id, key.first)) return;
+            if (!task || !task->isReadTaskReady() || !ParseUint64Decimal(task->volume_id, key.first)) return;
             key.second = task->inode_id_num;
             const auto it = shared_reads_.find(key);
-            if (it == shared_reads_.end() || !it->second.tasks.erase(task_id)) return;
-            MarkTaskState(task_id, WR_task::WRTaskState::FINISH);
+            if (it == shared_reads_.end() || !it->second.tasks.count(task_id)) return;
+            // 扫描只提供候选编号。持准备锁复核，避免迟到的扫描在 Forget 后写回释放标记。
+            if (expire_before_ms && (!task->read_expire_at_ms || task->read_expire_at_ms > expire_before_ms ||
+                                     !read_sessions_.ExpireIfIdle(task_id))) return;
+            if (!MarkTaskState(task_id, WR_task::WRTaskState::FINISH)) return;
+            it->second.tasks.erase(task_id);
+            // Acquire / ReleasePrepare 也持准备锁并检查任务状态。即便历史立即淘汰也不会再打开。
+            read_sessions_.Forget(task_id);
         }
         TryRemoveArtifact(key);
     }
@@ -3171,29 +3161,23 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
         }
     }
 
-    void OpticalNodeManager::AppendTaskLogs(const std::vector<WR_task::WRTask>& tasks, uint64_t now_ms) {
-        if (log_dir_.empty()) return;
-        const auto failures = task_map_->TakeFailureSummaries();
-        if (failures.empty() && std::none_of(tasks.begin(), tasks.end(),
-                [](const auto& task) { return task.isTaskFinish(); })) return;
-
+    bool OpticalNodeManager::AppendTaskLogs(uint64_t now_ms, bool periodic) {
+        if (log_dir_.empty() || !task_map_->TaskLogsDue(periodic)) return true;
         const std::string filename = FormatLocalTimeMs(now_ms, kTaskDoneLogFormat);
         const std::string now_str = FormatLocalTimeMs(now_ms, "%Y-%m-%d %H:%M:%S");
-        if (filename.empty() || now_str.empty()) {
-            return;
-        }
+        if (filename.empty() || now_str.empty()) return false;
 
         const std::string log_path = log_dir_ + filename;
-        // ios::app：文件不存在时自动新建，已存在则追加到末尾。
         std::ofstream log(log_path, std::ios::app);
         if (!log.is_open()) {
             SetSidecarFailure(FormatFailureDetail(start_failure_phase::kCleanupTaskProcessor, "open_failed",
                 "path=" + log_path + " errno=" + std::to_string(errno)));
-            return;
+            return false;
         }
 
-        for (const auto& task : tasks) {
-            if (!task.isTaskFinish()) continue;
+        // 一次取走待写批次，不在任务锁内进行 I/O。水位触发时仅刷明细。
+        const auto batch = task_map_->TakeTaskLogs(periodic);
+        for (const auto& task : batch.details) {
             log << now_str
                 << " task_id=" << task.task_id
                 << " type=" << WR_task::WRTaskTypeToString(task.type)
@@ -3205,22 +3189,27 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
                 << " inode_id=" << task.inode_id
                 << " file_path=" << task.file_path
                 << " attempt_count=" << task.attempt_count
-                << " error_code=" << volumemanager::GetErrorMessage(task.last_error_code)
-                << '\n';
+                << " error_code=" << volumemanager::GetErrorMessage(task.error);
+            if (!task.error_detail.empty()) log << " detail=" << task.error_detail;
+            log << '\n';
         }
-        for (const auto& failure : failures) {
-            log << now_str << " type=" << WR_task::WRTaskTypeToString(failure.type)
-                << " state=FAILED count=" << failure.count
-                << " last_task_id=" << failure.last_task_id
-                << " last_attempt_count=" << failure.last_attempt_count
-                << " last_error_code=" << volumemanager::GetErrorMessage(failure.last_error) << '\n';
+        for (const auto& item : batch.summaries) {
+            log << now_str << " type=" << WR_task::WRTaskTypeToString(item.type)
+                << " state=" << WR_task::WRTaskStateToString(item.state)
+                << " count=" << item.count
+                << " last_task_id=" << item.last_task_id
+                << " last_attempt_count=" << item.last_attempt_count
+                << " last_error_code=" << volumemanager::GetErrorMessage(item.last_error);
+            if (item.detail_overflow) log << " detail_overflow=1";
+            log << '\n';
         }
-        log.flush();
-
+        log.close();
         if (!log.good()) {
             SetSidecarFailure(FormatFailureDetail(start_failure_phase::kCleanupTaskProcessor, "write_failed",
                 "path=" + log_path));
+            return false;
         }
+        return true;
     }
 // #endregion
 
@@ -3365,49 +3354,32 @@ uint64_t OpticalNodeManager::AllocateArchiveId(bool image) {
     }
 
     void OpticalNodeManager::CleanupTaskProcessor() {
-        // 读句柄单独扫描，保持任务表和日志原有的 10 分钟清理周期。
         using Clock = std::chrono::steady_clock;
         const auto session_interval = std::min(read_sessions_.IdleTimeout(), std::chrono::seconds(60));
         auto next_session_scan = Clock::now() + session_interval;
-        constexpr auto kTick = std::chrono::milliseconds(1000);
-        auto elapsed = std::chrono::milliseconds(0);
+        auto next_maintenance = Clock::now() + cleanup_interval_;
+        auto next_log_attempt = Clock::now();
         while (!stop_requested_.load(std::memory_order_relaxed)) {
-            std::this_thread::sleep_for(kTick);
+            std::this_thread::sleep_for(std::chrono::seconds(1));
             if (stop_requested_.load(std::memory_order_relaxed)) break;
             const auto now = Clock::now();
-            task_map_->ExpireFailures(now);
+            task_map_->ExpireTerminalTasks(now);
             if (now >= next_session_scan) {
                 for (auto id : read_sessions_.ExpireIdleSessions(now)) CleanupPreparedArtifact(id);
                 next_session_scan = now + session_interval;
             }
-            elapsed += kTick;
-            if (elapsed < cleanup_interval_) {
-                continue;
-            }
-            elapsed = std::chrono::milliseconds(0);
 
-            RetryArtifactCleanup();
-            // 有效期判定、日志清理和追加共用本轮时间，避免跨午夜时多留一天日志。
-            const uint64_t now_ms = WR_task::NowMs();
-            PruneTaskDoneLogs(log_dir_, now_ms);
-
-            // 回收到期的 READY 后，按本轮快照批量记日志，最后移除 FINISH。
-            auto tasks = task_map_->SnapshotAll(/*include_failed=*/false);
-            for (auto& task : tasks) {
-                if (task.type == WR_task::WRTaskType::READ && task.isReadTaskReady() &&
-                    task.read_expire_at_ms && now_ms >= task.read_expire_at_ms &&
-                    read_sessions_.ExpireIfIdle(task.task_id)) {
-                    CleanupPreparedArtifact(task.task_id);
-                    auto current = task_map_->Get(task.task_id);
-                    if (current) task = std::move(*current);
-                }
+            const bool periodic = now >= next_maintenance;
+            const auto now_ms = WR_task::NowMs();
+            if (periodic) {
+                next_maintenance = now + cleanup_interval_;
+                RetryArtifactCleanup();
+                PruneTaskDoneLogs(log_dir_, now_ms);
+                for (auto id : task_map_->ExpiredReadyReads(now_ms)) CleanupPreparedArtifact(id, now_ms);
             }
-            AppendTaskLogs(tasks, now_ms);
-            for (const auto& task : tasks) {
-                if (!task.isTaskFinish()) continue;
-                task_map_->Erase(task.task_id);
-                if (task.type == WR_task::WRTaskType::READ) read_sessions_.Forget(task.task_id);
-            }
+            // 日常只查内存水位。日志目录异常时避免每秒重试打开文件。
+            if ((periodic || now >= next_log_attempt) && !AppendTaskLogs(now_ms, periodic))
+                next_log_attempt = now + std::chrono::minutes(1);
         }
     }
 // #endregion

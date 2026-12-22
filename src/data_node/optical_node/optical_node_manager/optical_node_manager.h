@@ -292,7 +292,7 @@ private:
 
     // 按本轮清理时间追加到 log/task_done_YYYYMMDD.log，保留当天及前 29 个本地自然日。
     // 写入失败仅记录 sidecar 原因，不影响清理主流程。
-    void AppendTaskLogs(const std::vector<WR_task::WRTask>& tasks, uint64_t now_ms);
+    bool AppendTaskLogs(uint64_t now_ms, bool periodic);
 
     // 准备任务 READY 后触发完成回调：读取 task_id 对应任务，组装 PreparedFileReadyEvent
     // 交给已注册的回调（session_id==0 或未注册回调时静默跳过）。
@@ -300,7 +300,7 @@ private:
     void NotifyPreparedFileReady(uint64_t task_id);
 
     // 准备和会话引用归零后结束业务任务，最后一个共享引用退出后删除产物。
-    void CleanupPreparedArtifact(uint64_t task_id);
+    void CleanupPreparedArtifact(uint64_t task_id, uint64_t expire_before_ms = 0);
 
     // 单线程恢复 READY 共享关系，清理无人认领的读取产物，再启动工作线程重提等待任务。
     volumemanager::ErrorCode RestoreReadyRead(const WR_task::WRTask& task);
@@ -322,7 +322,7 @@ private:
     // 并行从热节点下载到 raw，接收结束后在归档线程内完成批尾封卷与封盘。
     void ArchiveTaskProcessor();
 
-    // 清理线程主体：周期性扫描 task_map_，移除 FINISH 终态任务（含 inode 索引清理）。
+    // 清理线程按终态期限、读句柄空闲时间和维护周期分别推进回收。
     void CleanupTaskProcessor();
     // #endregion
 
@@ -612,7 +612,7 @@ private:
     // 读产物有效期：READY 后保留 2 小时；到期且无读取引用时由清理线程回收产物。
     static constexpr uint64_t kReadTaskTtlMs = 2ull * 60ull * 60ull * 1000ull;
 
-    // 清理线程扫描间隔：每 10 分钟移除一次 task_map_ 中的 FINISH 任务。
+    // READY 扫描、删除重试、日志汇总和旧日志清理周期。
     static constexpr std::chrono::seconds cleanup_interval_ = std::chrono::seconds(600);
 
 };

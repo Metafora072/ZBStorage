@@ -64,7 +64,7 @@ volume images, packs those images onto optical discs, burns the discs, and serve
   in memory and must be restarted if interrupted. Runtime recovery accepts V3 snapshots only.
   The node reopens validated prepared files and resubmits pending reads with their original
   task IDs. Read handles and notification streams expire on restart.
-- Completed tasks share one `log/task_done_YYYYMMDD.log` per local calendar day. The node
+- Terminal task summaries and details share one `log/task_done_YYYYMMDD.log` per local calendar day. The node
   keeps today's log and the preceding 29 days. Cleanup runs at startup and every ten
   minutes. It skips snapshots, symbolic links, directories and files with invalid dates.
 - Scheduler heartbeat reports readiness from `IsArchiveEngineReady()` and now carries a device
@@ -121,21 +121,28 @@ volume images, packs those images onto optical discs, burns the discs, and serve
   `AcquireReadSession` / `ReadPreparedFile` / `ReleaseReadSession` / `ReleasePreparedRead`) plus the
   server-pushed `ReadReady` event. Optical nodes are excluded from normal replica placement by default.
 
-## 状态查询与失败任务保留
+## 状态查询与终态任务保留
 
 `GetStatusDetail()` 一次读取节点状态、进入该状态的原因、最近的请求或任务错误（`last_failure`）和附加错误（`sidecar`）。普通请求不会覆盖启动或停机原因。归档、刻录、打包错误和背压数据由各组件分别提供。
 
-节点在任务首次进入 FAILED 时，按类型分别记录失败历史。
+任务表按任务类型分别管理 FINISH 和 FAILED，两种终态互不占用额度。心跳读取在途任务计数。停机快照排除两种终态，重启后不恢复历史。补刻所需的源卷、封盘记录和回执独立保留。
 
-| 任务类型 | 每类最多保留 | 到期时间 |
-| --- | ---: | --- |
-| 业务读 `READ` | 10,000 条 | 30 分钟 |
-| 最终调卷失败 `CD_READ` | 1,000 条 | 30 分钟 |
-| `DISC_BURN`、`ARCHIVE_FLUSH`、`WRITE`、`CD_BURN` | 各 1,000 条 | 24 小时 |
+| 任务类型 | 每种终态的条数上限 | FINISH 到期时间 | FAILED 到期时间 | 日志方式 |
+| --- | ---: | --- | --- | --- |
+| 业务读 `READ` | 10,000 | 60 秒 | 30 分钟 | 按终态汇总 |
+| 调卷 `CD_READ` | 1,000 | 30 秒 | 30 分钟 | 按终态汇总 |
+| `WRITE` | 1,000 | 10 分钟 | 24 小时 | 按终态汇总 |
+| `DISC_BURN`、`CD_BURN`、`ARCHIVE_FLUSH` | 各 1,000 | 10 分钟 | 24 小时 | 逐条记录 |
 
-超出条数上限时立即淘汰同类最早失败的记录。到期时间按单调时钟计算，清理线程每秒每类最多回收 256 条，集中到期时分批清理。保留期间，`AcquireReadSession` 能返回该次读的错误码，回收后返回 `TASK_NOT_FOUND`。归档任务查询也只返回仍保留的失败历史。重启不恢复失败历史，补刻所需的源卷、封盘记录和回执独立保留。
+每组超限时立即淘汰最早进入该终态的记录。清理线程使用单调时钟，每秒每组最多回收 256 条到期记录。六种类型合计最多保留 30,000 条终态历史。每条任务的动态字段长度各异，条数上限只约束历史记录数量。
 
-每次调卷使用新的任务号。返回接收句柄后，重新排队的尝试立即移出任务表。读错误最多重试 32 次，等待空间引起的重排单独计数。最终失败按类型汇总到 `log/task_done_YYYYMMDD.log`，每 10 分钟和正常关机时写入新增失败数、最近任务号、重试次数和错误码。
+读任务完成时即清除会话释放标记。历史保留期间，管理器的 `AcquireReadSession` 对 FINISH 返回 `TASK_ALREADY_FINISH`，对 FAILED 返回原始错误码。回收后返回 `TASK_NOT_FOUND`。归档查询只返回仍保留的历史。每次调卷沿用独立任务号，重新排队时立即移除本次尝试。读错误最多重试 32 次，等待空间引起的重排单独计数。
+
+### 终态日志
+
+任务首次进入终态时独立登记日志，历史回收不会导致重记或漏记。节点每 10 分钟及正常关机时批量追加到 `log/task_done_YYYYMMDD.log`。高频任务记录新增数量、最近任务号、重试次数和错误码。刻录及批尾明细包含任务号、终态时间、盘号、错误码等字段。
+
+明细估算占用达到 1 MiB 时，清理线程提前批量写入明细，高频任务仍按原周期汇总。若写入滞后或目录不可用，超出 4 MiB 待写预算的新增明细转为同类型、同终态的汇总，并附加 `detail_overflow=1`。日志打开失败时保留待写记录，写入错误通过 `sidecar` 报告。日志用于排障，异常退出或写盘失败可能丢失尚未写完的记录。
 
 ## 归档重启恢复
 

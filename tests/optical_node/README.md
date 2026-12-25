@@ -1,6 +1,6 @@
 # 光盘节点单模块全量测试
 
-`optical_node_full_test` 是本目录的手动测试入口。测试会启动真实光盘节点服务，使用生产读客户端、卷镜像管理器、空间管理器和 `cd_manager_sim`。热节点、MDS 和 Scheduler 使用进程内 brpc 替身，无需部署集群、准备语料或挂载 FUSE。节点注册与心跳由单独启动的 `optical_node_server` 验证。
+`optical_node_full_test` 是本目录的 C++ 手动测试入口。测试会启动真实光盘节点服务，使用生产读客户端、卷镜像管理器、空间管理器和 `cd_manager_sim`。热节点、MDS 和 Scheduler 使用进程内 brpc 替身，无需部署集群、准备语料或挂载 FUSE。节点注册与心跳由单独启动的 `optical_node_server` 验证。启动/停机脚本由下文的独立 Python 测试覆盖。
 
 ## 运行
 
@@ -14,7 +14,7 @@ timeout -k 15s 1200s build/optical_node_full_test
 
 目标会同时构建所需的服务端程序，默认构建和全仓 CTest 不执行本测试。运行时每组检查输出 `PASS`。**退出码为 0 且最后出现 `PASS optical_node_full_test`** 表示全部通过。超时由 `timeout` 返回非零退出码。
 
-测试在 `${TMPDIR:-/tmp}` 下独占新建 `zb-optical-full-XXXXXX` 目录。启动时打印 `work=` 路径，成功后删除，断言失败时打印 `FAIL` 和 `retained` 路径。需要保留日志或将临时文件放到另一块盘时，可在 Bash 中这样运行。
+测试在 `${TMPDIR:-/tmp}` 下独占新建 `zb-optical-full-XXXXXX` 目录。启动时打印 `work=` 路径，成功后删除，断言失败时打印 `FAIL` 和 `retained` 路径。日志中的 `disc=`、`volume=`、`frame=`、`raw_cache=` 为本次实际规模，应与下文测试规模表一致。需要保留日志或将临时文件放到另一块盘时，可在 Bash 中这样运行。
 
 ```bash
 set -o pipefail
@@ -25,7 +25,7 @@ TMPDIR="$run_dir" timeout -k 15s 1200s build/optical_node_full_test 2>&1 | tee "
 
 ## 部署脚本停机测试
 
-构建 `optical_node_server` 后，可单独运行以下测试。脚本支持通过 `BUILD_DIR` 指定构建目录。
+构建 `optical_node_server` 后，可单独运行以下测试。该测试独立于 `optical_node_full_test`，也不注册到 CTest。脚本支持通过 `BUILD_DIR` 指定构建目录。
 
 ```bash
 python3 tests/optical_node/check_stop_scripts.py
@@ -69,7 +69,7 @@ python3 tests/optical_node/check_stop_scripts.py
 | 停机恢复 | 检查快照编解码、截断和损坏记录。恢复已准备和在途读取，拒绝旧句柄。刻录尚未确认时停机，重启后继续完成并读回 |
 | 终态日志 | 验证任务淘汰后仍按类型和终态统计，明细达到水位可提前写出，超出预算有标记。正常关机后检查读与调卷汇总、逐条刻录和批尾日志 |
 | 日志保留 | 启动时按本地日期保留当天及前 29 天的任务日志，跳过快照、无效日期、备份文件、符号链接和目录 |
-| 节点上报与信号停机 | 真实服务端加载已有盘片，检查注册、周期心跳、设备容量、盘片计数和空闲时指标。默认参数下分别发送 SIGTERM 和 SIGINT，每次确认旧快照已消费、进程以 0 退出并生成非空新快照 |
+| 节点上报与信号停机 | 真实服务端加载已有盘片，检查注册、周期心跳、设备容量、盘片计数和空闲时指标。真实服务端进程分别收到 SIGTERM 和 SIGINT，每次确认旧快照已消费、进程以 0 退出并生成非空新快照 |
 
 范围限于光盘节点及其接口。实际硬件、真实 MDS 和 Scheduler 的业务流程、整库迁移、断电恢复和长时间压力测试需另行验证。
 

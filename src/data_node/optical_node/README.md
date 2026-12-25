@@ -148,7 +148,7 @@ volume images, packs those images onto optical discs, burns the discs, and serve
 
 未封盘的卷只在内存中按交接顺序积累。每次加入一卷，节点更新包含卷尾和块填充的累计字节数，按新条目数计算盘元数据预留空间。封盘时一次确定各卷偏移，先同步盘头，再原子发布 `disc_<盘号>_meta`。元数据发布前中断时，重启按卷交接记录重新组盘。发布后按已固化的布局恢复刻录。旧版本留下的 `pending_disc_meta` 不参与恢复。
 
-光盘节点启动时先核对磁盘上的卷目录、交接记录、封盘记录和刻录索引，再恢复任务与预取编号。正常关机生成的 `log/runtime_state_snapshot` 在核对通过后改名为 `runtime_state_snapshot.loaded`。V2 快照校验全部数据段的 CRC32，也可读取 V1 快照。校验失败时保留原快照，节点依靠磁盘记录恢复，库存上报标记 `metadata_ready=false`。
+光盘节点启动时先核对磁盘上的卷目录、交接记录、封盘记录和刻录索引，再恢复任务与预取编号。正常关机生成的 `log/runtime_state_snapshot` 在核对通过后改名为 `runtime_state_snapshot.loaded`。快照格式为 V3，读取时先校验魔数、格式版本和整个段区的 CRC32，只接受当前版本；缺失的段按空状态处理。校验失败时保留原快照，节点依靠磁盘记录恢复，库存上报标记 `metadata_ready=false`。
 
 | 重启时的磁盘记录 | 节点处理 |
 | --- | --- |
@@ -303,5 +303,7 @@ OPTICAL_NODE_STOP_TIMEOUT_SEC=120 bash scripts/deploy/stop_data_nodes.sh
 The manual `optical_node_full_test` target exercises the node with 1 GiB discs and
 102.4 MiB volumes. It uses the production read client, simulated media and loopback
 brpc peers for the hot node, MDS and Scheduler. A separate server process verifies
-registration and reporting after recovery. See the [test instructions](../../../tests/optical_node/README.md)
-for the build command, capacity scaling and fault scenarios.
+registration, heartbeat and graceful SIGTERM/SIGINT exit after recovery. The start and
+stop shell scripts have their own manual regression, `tests/optical_node/check_stop_scripts.py`.
+See the [test instructions](../../../tests/optical_node/README.md) for the build commands,
+capacity scaling and fault scenarios.

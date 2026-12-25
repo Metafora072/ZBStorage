@@ -8,37 +8,40 @@
 namespace volumemanager {
 
 /**
- * @brief 错误码枚举
+ * @brief 卷管理器与光盘节点共用的错误码
+ * 光盘节点将 WRTask::last_error_code 以 int32_t 写入运行快照。
+ * 0～23 沿用旧管理器的编号，新增错误码在末尾追加。
  */
 enum class ErrorCode {
-    SUCCESS = 0,           // 成功
-    FILE_NOT_FOUND,        // 文件未找到
-    INVALID_PATH,          // 无效路径
-    VOLUME_FULL,           // 卷镜像已满
-    VOLUME_NOT_FOUND,      // 卷镜像未找到
-    VOLUME_ALREADY_EXISTS, // image_dir_ 中已有同名 volume_id 的镜像（MoveFrom 专用）
-    INVALID_VOLUME_FORMAT, // 无效的卷镜像格式
-    INODE_NOT_FOUND,       // inode未找到
-    SERIALIZATION_ERROR,   // 序列化/反序列化错误
-    IO_ERROR,              // IO错误
-    OUT_OF_MEMORY,         // 内存不足
-    INVALID_VOLUME_ID,     // 无效的卷镜像ID
-    READ_DELAY,            // 读取延后
-    TASK_NOT_FOUND,        //任务未找到
-    TASK_NOT_FINISH,       //任务未完成
-    TASK_ALREADY_FINISH,   //任务已结束（FINISH 终态，读产物已消费）
-    INVALID_PARAMETER,     // 无效参数
-    MANAGER_NOT_READY,     // 管理器未处于 RUNNING 状态（各对外接口调用前置守卫使用）
-    VOLUME_FULL_NO_READABLE, // image_dir_ 已满且没有 READ 镜像可换出（MoveFrom 专用）
-    // ----- 任务阶段失败错误码（TODO-04）-----
-    // 这些错误码用于把"任务在某一阶段失败"显式暴露给上层，避免 ZipTaskProcessor /
-    // CDBurnTaskProcessor / OnCDReadComplete / OnCDBurnComplete 静默 continue。
-    // 上层可通过 WRTask::last_error_code 直接匹配这些枚举做精确告警。
-    READ_FAILED,            // 读阶段失败：MountVolume 异常 / cd_manager 读提交失败 / inode 无法解析
-    WRITE_FAILED,           // 写任务前置失败：inode 解析失败 / 任务状态异常
-    COMPRESS_FAILED,        // AddFileToCollect 返回非 SUCCESS（写入失败 / 编码失败）
-    PACK_FAILED,            // ShouldPackVolume 后 PackVolume 返回非 SUCCESS（镜像封装失败）
-    BURN_FAILED             // SubmitBurnTask 返回 false / cd_manager 刻录回调报错
+    SUCCESS = 0,                  // 成功
+    FILE_NOT_FOUND = 1,           // 文件未找到
+    INVALID_PATH = 2,             // 无效路径
+    VOLUME_FULL = 3,              // 卷镜像已满
+    VOLUME_NOT_FOUND = 4,         // 卷镜像未找到
+    VOLUME_ALREADY_EXISTS = 5,    // 镜像目录中已有同卷号的镜像
+    INVALID_VOLUME_FORMAT = 6,    // 无效的卷镜像格式
+    INODE_NOT_FOUND = 7,          // inode 未找到
+    SERIALIZATION_ERROR = 8,      // 序列化或反序列化错误
+    IO_ERROR = 9,                 // I/O 错误
+    OUT_OF_MEMORY = 10,           // 内存不足
+    INVALID_VOLUME_ID = 11,       // 无效的卷镜像 ID
+    READ_DELAY = 12,              // 异步读取已受理
+    TASK_NOT_FOUND = 13,          // 任务未找到
+    TASK_NOT_FINISH = 14,         // 读产物尚未就绪
+    TASK_ALREADY_FINISH = 15,     // 读产物已消费
+    INVALID_PARAMETER = 16,       // 无效参数
+    MANAGER_NOT_READY = 17,       // 光盘节点管理器未处于 RUNNING 状态
+    VOLUME_FULL_NO_READABLE = 18, // 镜像目录已满且没有可换出的读镜像
+    READ_FAILED = 19,             // 读阶段失败
+    WRITE_FAILED = 20,            // 写任务前置失败
+    COMPRESS_FAILED = 21,         // 压缩阶段失败
+    PACK_FAILED = 22,             // 封装阶段失败
+    BURN_FAILED = 23,             // 刻录阶段失败
+    TEMP_QUOTA_EXCEEDED = 24,     // 压缩暂存或分片预算不足
+    RAW_CACHE_FULL = 25,          // 写缓存暂时不足，释放额度后可重试
+    SLICE_REQUIRED = 26,          // 文件需要分片接收或分片采集
+    VOLUME_BUSY = 27,             // 镜像正在使用或逐出中
+    TASK_CANCELLED = 28           // 异步读取在交接前被取消
 };
 
 /**

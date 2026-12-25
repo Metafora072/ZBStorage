@@ -1,10 +1,16 @@
 #include <cd_manager_sim/cd_manager.h>
 
 #include <algorithm>
+#include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
 #include <functional>
+#include <list>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -15,6 +21,10 @@
 #include <unordered_set>
 #include <utility>
 #include <vector>
+
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 namespace cd_manager_sim {
 namespace {
@@ -38,6 +48,52 @@ int RackIndexBound(double dimension) {
     return cells > 1 ? cells - 1 : 0;
 }
 
+// 每个请求只生成自己的临时文件。长度、流返回值、文件同步都确认后才发布盘文件。
+bool WriteVdisc(const std::string& path, uint64_t expected, const BurnSource& source,
+                const std::atomic<bool>& stopping) {
+    if (stopping.load()) return false;
+    const auto parent = std::filesystem::path(path).parent_path();
+    std::string tmp = path + ".tmp.XXXXXX";
+    const int dir = ::open(parent.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dir < 0) return false;
+    const int fd = ::mkostemp(tmp.data(), O_CLOEXEC);
+    if (fd < 0) {
+        ::close(dir);
+        return false;
+    }
+
+    uint64_t written = 0;
+    bool ok = true;
+    try {
+        const bool complete = source([&](const uint8_t* bytes, size_t size) {
+            // sink 拒写后保持失败，即使上游忽略返回值也不能发布。
+            if (!ok || stopping.load() || (!bytes && size) || size > expected - written)
+                return ok = false;
+            while (size) {
+                if (stopping.load()) return ok = false;
+                const auto n = ::write(fd, bytes, size);
+                if (n < 0 && errno == EINTR) continue;
+                if (n <= 0) return ok = false;
+                bytes += n;
+                size -= n;
+                written += n;
+            }
+            return true;
+        });
+        ok = ok && complete && written == expected && !stopping.load() && ::fsync(fd) == 0;
+    } catch (...) {
+        ok = false;
+    }
+    if (::close(fd) != 0) ok = false;
+    if (!ok || stopping.load() || ::rename(tmp.c_str(), path.c_str()) != 0) {
+        ::unlink(tmp.c_str());
+        ok = false;
+    } else {
+        ok = ::fsync(dir) == 0;
+    }
+    return ::close(dir) == 0 && ok;
+}
+
 }  // namespace
 
 struct CDManager::Impl {
@@ -53,7 +109,7 @@ struct CDManager::Impl {
     enum class TaskType { READ, BURN };
 
     // ActiveTask 保存一个任务在模拟器中的完整生命周期状态：
-    // 支持读任务和刻录任务，从进入队列、预测装载/操作完成，到回调发出及资源释放。
+    // 支持读任务和刻录任务，从进入队列、预测装盘/操作完成，到回调发出及资源释放。
     struct ActiveTask {
         TaskType type;
         ReadRequest read_request;
@@ -63,6 +119,10 @@ struct CDManager::Impl {
         TimePoint predicted_complete_at;  // 读完成或刻录完成时刻
         TimePoint predicted_unload_complete_at;
         bool complete_notified;  // 读/刻录完成已通知标志
+        // 预测与实际传输独立完成，只有调度线程合并两个结果。
+        bool prediction_elapsed = false;
+        std::optional<ReadCompleteEvent> read_result;
+        std::optional<bool> stream_written;
         int assigned_drive_index;
         int assigned_load_arm_index;
         int assigned_unload_arm_index;
@@ -119,7 +179,25 @@ struct CDManager::Impl {
     mutable std::mutex mutex;
     std::condition_variable cv;
     bool running = false;
-    bool stop_requested = false;
+    std::atomic<bool> stop_requested{false};
+    std::mutex lifecycle_mutex;
+    // 受理时分配队列节点，工作线程用 splice 交回结果，不在传输完成后重新分配。
+    struct StreamJob {
+        uint64_t id;
+        ReadCompleteEvent read;
+        bool written = false;
+        explicit StreamJob(uint64_t task_id) : id(task_id) {}
+    };
+    struct StreamPool {
+        std::condition_variable wake;
+        std::list<StreamJob> pending;
+        std::vector<std::thread> threads;
+    };
+    StreamPool read_stream_pool_, burn_stream_pool_;
+    std::list<StreamJob> results;
+    bool pools_stopped = false;
+    ReadReadyCallback read_ready_callback;
+    ReadDataCallback read_data_callback;
     std::thread worker;
     ReadCompleteCallback read_complete_callback;
     BurnCompleteCallback burn_complete_callback;
@@ -143,105 +221,230 @@ struct CDManager::Impl {
     std::uniform_int_distribution<int> dist_col;
     std::uniform_int_distribution<int> dist_depth;
 
-    // Start/Stop 维护一个后台调度线程：
-    // 线程只负责等待最早完成的任务并在到点后触发回调。
-    void Start() {
-        std::lock_guard<std::mutex> lock(mutex);
-        if (running) {
-            return;
+    void JoinPools() {
+        read_stream_pool_.wake.notify_all();
+        burn_stream_pool_.wake.notify_all();
+        for (auto* pool : {&read_stream_pool_, &burn_stream_pool_}) {
+            for (auto& thread : pool->threads) thread.join();
+            pool->threads.clear();
         }
+    }
+
+    void Start() {
+        std::lock_guard<std::mutex> lifecycle(lifecycle_mutex);
+        std::unique_lock<std::mutex> lock(mutex);
+        if (running) return;
 
         stop_requested = false;
-        running = true;
-        worker = std::thread([this] {
-            WorkerLoop();
-        });
+        pools_stopped = false;
+        try {
+            const int count = std::max(1, config.num_drives);
+            for (auto* pool : {&read_stream_pool_, &burn_stream_pool_}) {
+                pool->threads.reserve(count);
+                for (int i = 0; i < count; ++i)
+                    pool->threads.emplace_back([this, pool] { StreamLoop(*pool); });
+            }
+            worker = std::thread([this] { WorkerLoop(); });
+            running = true;
+        } catch (...) {
+            stop_requested = true;
+            lock.unlock();
+            JoinPools();
+            throw;
+        }
     }
 
-    // 停止后台调度线程：先在锁内设置停止标志，再唤醒工作线程，
-    // 最后在锁外 join，避免持锁等待线程退出造成死锁。
     void Stop() {
+        std::lock_guard<std::mutex> lifecycle(lifecycle_mutex);
         {
             std::lock_guard<std::mutex> lock(mutex);
-            if (!running) {
-                return;
-            }
+            if (!running) return;
             stop_requested = true;
+            // 排队中的读任务没有在途回调，可以直接交给调度线程报告取消。
+            results.splice(results.end(), read_stream_pool_.pending);
+            burn_stream_pool_.pending.clear();
         }
-        cv.notify_all();
-
-        if (worker.joinable()) {
-            worker.join();
+        cv.notify_one();
+        JoinPools();
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            pools_stopped = true;
         }
+        cv.notify_one();
+        worker.join();
 
-        std::lock_guard<std::mutex> lock(mutex);
-        running = false;
+        // 未完成的刻录由节点持久化，锁外释放流源及其引用。
+        decltype(active_tasks) aborted;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            aborted.swap(active_tasks);
+            read_complete_heap = {};
+            burn_complete_heap = {};
+            schedule_dirty = false;
+            running = false;
+        }
     }
 
-    // 向模拟器提交一个新的读请求。
-    // 成功后任务会进入 active_tasks，并把调度标记为失效，
-    // 由后台线程按最新资源占用关系统一重建所有任务的完成时刻。
-    bool SubmitReadTask(const ReadRequest& request) {
-        std::lock_guard<std::mutex> lock(mutex);
-        if (!running || stop_requested) {
-            return false;
-        }
-        if (active_tasks.find(request.task_id) != active_tasks.end()) {
-            return false;
-        }
-
-        ActiveTask task;
-        task.type = TaskType::READ;
-        task.read_request = request;
+    // 先登记再唤醒。锁内拒绝的请求没有可见的队列节点，也不产生回调。
+    bool EnqueueLocked(uint64_t id, ActiveTask task, StreamPool& pool) {
         task.disc_location = GenerateRandomDiscLocationLocked();
-        // 优先使用调用方在 ReadRequest 中提供的真实读取字节数；
-        // 未提供（0）时回退到 config.volume_size，保持纯模拟场景兼容。
-        task.read_size_bytes = (request.read_size_bytes != 0)
-                                   ? request.read_size_bytes
-                                   : config.volume_size;
         task.arrival_time = Clock::now();
-        active_tasks.emplace(request.task_id, std::move(task));
-
+        auto inserted = active_tasks.emplace(id, std::move(task));
+        if (!inserted.second) return false;
+        try {
+            pool.pending.emplace_back(id);
+        } catch (...) {
+            active_tasks.erase(inserted.first);
+            return false;
+        }
         schedule_dirty = true;
-        cv.notify_all();
+        pool.wake.notify_one();
+        cv.notify_one();
         return true;
     }
 
-    // 向模拟器提交一个新的刻录请求。
-    // 刻录任务不经过缓存，直接进行调度。
-    bool SubmitBurnTask(const BurnRequest& request) {
+    bool SubmitReadTask(const ReadRequest& request) {
+        if (!request.image_size_bytes || request.disc_id.empty() ||
+            request.disc_id.find('/') != std::string::npos ||
+            request.disc_id.find('\0') != std::string::npos || config.workspace_root.empty() ||
+            request.offset_in_disc > UINT64_MAX - request.image_size_bytes) return false;
         std::lock_guard<std::mutex> lock(mutex);
-        if (!running || stop_requested) {
-            return false;
-        }
-        if (active_tasks.find(request.task_id) != active_tasks.end()) {
-            return false;
+        if (!running || stop_requested || !read_ready_callback ||
+            !read_data_callback || !read_complete_callback) return false;
+        ActiveTask task;
+        task.read_request = request;
+        task.read_size_bytes = request.image_size_bytes;
+        return EnqueueLocked(request.task_id, std::move(task), read_stream_pool_);
+    }
+
+    // 受理即异步拉流，不等模拟光驱空闲或装盘完成。调度锁不覆盖流回调和文件 IO。
+    bool SubmitBurnTask(const BurnRequest& request) {
+        namespace fs = std::filesystem;
+        // 沿用原来的长度回退规则。预测和文件完整性校验使用相同的长度。
+        const auto image_size = request.image_size_bytes ? request.image_size_bytes : config.burn_image_size;
+        if (!request.stream || !image_size || request.disk_id.empty() ||
+            request.disk_id.find('/') != std::string::npos || request.disk_id.find('\0') != std::string::npos ||
+            config.workspace_root.empty()) return false;
+        const auto root = fs::path(config.workspace_root);
+        auto path = root / ("disc_" + request.disk_id + ".vdisc");
+        if (!request.image_path.empty()) {
+            const fs::path requested(request.image_path);
+            if (request.image_path.find('\0') != std::string::npos || requested.extension() != ".vdisc")
+                return false;
+            path = root / requested.filename();
+            if (requested.lexically_normal() != path.lexically_normal()) return false;
         }
 
+        std::lock_guard<std::mutex> lock(mutex);
+        if (!running || stop_requested || active_tasks.count(request.task_id)) return false;
+        for (const auto& pair : active_tasks) {
+            const auto& burn = pair.second.burn_request;
+            if (pair.second.type == TaskType::BURN &&
+                (burn.disk_id == request.disk_id || burn.image_path == path.native())) return false;
+        }
         ActiveTask task;
         task.type = TaskType::BURN;
         task.burn_request = request;
-        task.disc_location = GenerateRandomDiscLocationLocked();
-        // 优先使用调用方在 BurnRequest 中提供的真实镜像字节数；
-        // 未提供（0）时回退到 config.burn_image_size，保持纯模拟场景兼容。
-        task.burn_image_size_bytes = (request.image_size_bytes != 0)
-                                         ? request.image_size_bytes
-                                         : config.burn_image_size;
-        task.arrival_time = Clock::now();
-        active_tasks.emplace(request.task_id, std::move(task));
-
-        schedule_dirty = true;
-        cv.notify_all();
-        return true;
+        task.burn_request.image_path = path.string();
+        task.burn_image_size_bytes = image_size;
+        return EnqueueLocked(request.task_id, std::move(task), burn_stream_pool_);
     }
 
-    // 注册读完成回调。回调会在后台线程判断某个任务到达预计读完成时刻后触发。
+    ReadCompleteEvent ReadVdisc(const ReadRequest& request, const ReadReadyCallback& ready,
+                                const ReadDataCallback& consume) const {
+        ReadCompleteEvent result{request.task_id, ReadStatus::SinkRejected, 0};
+        try {
+            if (stop_requested || !ready(request.task_id) || stop_requested) return result;
+        } catch (...) {
+            return result;
+        }
+
+        result.status = ReadStatus::MediaError;
+        const auto file = std::filesystem::path(config.workspace_root) /
+                          ("disc_" + request.disc_id + ".vdisc");
+        struct File {
+            int fd;
+            ~File() { if (fd >= 0) ::close(fd); }
+        } input{::open(file.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW)};
+        struct stat st {};
+        if (input.fd < 0 || ::fstat(input.fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+            st.st_size < 0 || request.offset_in_disc + request.image_size_bytes >
+                                static_cast<uint64_t>(st.st_size)) return result;
+
+        std::vector<uint8_t> buffer(std::min<uint64_t>(1U << 20, request.image_size_bytes));
+        while (!stop_requested && result.bytes_delivered < request.image_size_bytes) {
+            const size_t size = std::min<uint64_t>(buffer.size(),
+                                                   request.image_size_bytes - result.bytes_delivered);
+            const auto offset = static_cast<off_t>(request.offset_in_disc + result.bytes_delivered);
+            const auto n = ::pread(input.fd, buffer.data(), size, offset);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0 || stop_requested) return result;
+            try {
+                if (!consume(request.task_id, buffer.data(), n)) {
+                    result.status = ReadStatus::SinkRejected;
+                    return result;
+                }
+            } catch (...) {
+                result.status = ReadStatus::SinkRejected;
+                return result;
+            }
+            result.bytes_delivered += static_cast<size_t>(n);
+        }
+        result.status = stop_requested ? ReadStatus::Cancelled : ReadStatus::Success;
+        return result;
+    }
+
+    void StreamLoop(StreamPool& pool) {
+        std::list<StreamJob> current;
+        std::unique_lock<std::mutex> lock(mutex);
+        for (;;) {
+            pool.wake.wait(lock, [&] { return stop_requested || !pool.pending.empty(); });
+            if (stop_requested) return;
+            current.splice(current.end(), pool.pending, pool.pending.begin());
+            auto& job = current.front();
+            // 在交回结果前，调度线程不会删除任务或修改请求。
+            auto& task = active_tasks.at(job.id);
+            if (task.type == TaskType::READ) {
+                auto ready = read_ready_callback;
+                auto consume = read_data_callback;
+                lock.unlock();
+                try {
+                    job.read = ReadVdisc(task.read_request, ready, consume);
+                } catch (...) {
+                    job.read = {job.id, ReadStatus::MediaError, 0};
+                }
+            } else {
+                auto source = std::move(task.burn_request.stream);
+                lock.unlock();
+                try {
+                    job.written = WriteVdisc(task.burn_request.image_path,
+                                             task.burn_image_size_bytes, source, stop_requested);
+                } catch (...) {
+                    job.written = false;
+                }
+            }
+            lock.lock();
+            results.splice(results.end(), current);
+            cv.notify_one();
+        }
+    }
+
+    void SetReadReadyCallback(ReadReadyCallback callback) {
+        std::lock_guard<std::mutex> lock(mutex);
+        read_ready_callback = std::move(callback);
+    }
+
+    void SetReadDataCallback(ReadDataCallback callback) {
+        std::lock_guard<std::mutex> lock(mutex);
+        read_data_callback = std::move(callback);
+    }
+
     void SetReadCompleteCallback(ReadCompleteCallback callback) {
         std::lock_guard<std::mutex> lock(mutex);
         read_complete_callback = std::move(callback);
     }
 
-    // 注册刻录完成回调。回调会在后台线程判断某个任务到达预计刻录完成时刻后触发。
+    // 注册刻录完成回调，预测到点和文件发布由同一调度线程汇合。
     void SetBurnCompleteCallback(BurnCompleteCallback callback) {
         std::lock_guard<std::mutex> lock(mutex);
         burn_complete_callback = std::move(callback);
@@ -278,12 +481,14 @@ struct CDManager::Impl {
     }
 
     // 返回当前被活动任务占用的光驱数：按 assigned_drive_index 去重，
-    // 同一光驱被多个任务短时共用（卸载与新任务重叠）时只计一次。
+    // 同一光驱被多个任务短时共用（卸盘与新任务重叠）时只计一次。
     std::size_t BusyDriveCount() const {
         std::lock_guard<std::mutex> lock(mutex);
         std::unordered_set<int> busy_drives;
+        const auto now = Clock::now();
         for (const auto& pair : active_tasks) {
-            if (pair.second.assigned_drive_index >= 0) {
+            if (pair.second.assigned_drive_index >= 0 &&
+                pair.second.predicted_unload_complete_at > now) {
                 busy_drives.insert(pair.second.assigned_drive_index);
             }
         }
@@ -302,143 +507,103 @@ struct CDManager::Impl {
         return count;
     }
 
-    // 后台线程维护一个预测调度：
-    // 它会等待下一次"读/刻录完成回调"或"卸盘完成释放"时刻到达，再推进状态。
+    // 只有调度线程发送完成通知。传输线程无需等待模拟光驱或预测时刻。
     void WorkerLoop() {
         std::unique_lock<std::mutex> lock(mutex);
-        while (true) {
-            if (stop_requested) {
-                break;
-            }
-
-            if (schedule_dirty) {
-                RebuildScheduleLocked();
-                schedule_dirty = false;
-            }
-            // 清理过期的截止时间
-            DiscardStaleDeadlinesLocked();
-            ReleaseCompletedResourcesLocked();
-
-            const std::optional<TimePoint> next_wakeup = NextWakeupTimeLocked();
-            // 当前没有任何可等待的未来事件，挂起等待新任务或停止信号。
-            if (!next_wakeup.has_value()) {
-                cv.wait(lock, [this] {
-                    return stop_requested || schedule_dirty || !active_tasks.empty();
-                });
-                continue;
-            }
-
-            cv.wait_until(lock, *next_wakeup, [this, next_wakeup] {
-                if (stop_requested || schedule_dirty) {
-                    return true;
+        for (;;) {
+            if (!results.empty()) {
+                auto job = results.front();
+                results.pop_front();
+                auto& task = active_tasks.at(job.id);
+                if (task.type == TaskType::READ) {
+                    job.read.task_id = job.id;
+                    task.read_result = job.read;
+                    NotifyReadCompleteLocked(job.id, lock);
+                } else if (!stop_requested) {
+                    task.stream_written = job.written;
+                    NotifyBurnCompleteLocked(job.id, lock);
                 }
-                const std::optional<TimePoint> updated = NextWakeupTimeLocked();
-                return !updated.has_value() || updated != next_wakeup;
-            });
-
-            if (stop_requested) {
-                break;
+                continue;
             }
-
-            if (schedule_dirty) {
-                RebuildScheduleLocked();
-                schedule_dirty = false;
+            if (stop_requested) {
+                // 已传输完、尚在等待预测的读取也必须收到且只收到一次终态。
+                for (const auto& entry : active_tasks) {
+                    if (entry.second.read_result && !entry.second.complete_notified)
+                        NotifyReadCompleteLocked(entry.first, lock);
+                }
+                if (pools_stopped && results.empty()) return;
+                cv.wait(lock, [&] { return pools_stopped || !results.empty(); });
+                continue;
             }
             DiscardStaleDeadlinesLocked();
             ReleaseCompletedResourcesLocked();
 
-            const std::optional<TimePoint> current_wakeup = NextWakeupTimeLocked();
-            // 即便线程已经醒来，也不代表一定到了目标时间，再次确认。
-            if (current_wakeup.has_value() && *current_wakeup > Clock::now()) {
+            // 先消费已经到期的事件，避免重排时重新计算已到期任务。
+            const auto now = Clock::now();
+            if (!read_complete_heap.empty() && read_complete_heap.top().due_time <= now) {
+                const auto id = read_complete_heap.top().task_id;
+                read_complete_heap.pop();
+                active_tasks.at(id).prediction_elapsed = true;
+                NotifyReadCompleteLocked(id, lock);
                 continue;
             }
-
-            // 检查读完成事件
-            if (!read_complete_heap.empty() && read_complete_heap.top().due_time <= Clock::now()) {
-                const ReadCompleteDeadline current_deadline = read_complete_heap.top();
-                read_complete_heap.pop();
-                NotifyReadCompleteLocked(current_deadline.task_id, lock);
-            }
-
-            // 检查刻录完成事件
-            if (!burn_complete_heap.empty() && burn_complete_heap.top().due_time <= Clock::now()) {
-                const BurnCompleteDeadline current_deadline = burn_complete_heap.top();
+            if (!burn_complete_heap.empty() && burn_complete_heap.top().due_time <= now) {
+                const auto id = burn_complete_heap.top().task_id;
                 burn_complete_heap.pop();
-                NotifyBurnCompleteLocked(current_deadline.task_id, lock);
+                active_tasks.at(id).prediction_elapsed = true;
+                NotifyBurnCompleteLocked(id, lock);
+                continue;
             }
-
-            // 完成后资源释放
-            ReleaseCompletedResourcesLocked();
+            if (schedule_dirty) {
+                RebuildScheduleLocked();
+                schedule_dirty = false;
+                continue;
+            }
+            const auto next = NextWakeupTimeLocked();
+            if (next) cv.wait_until(lock, *next);
+            else cv.wait(lock);
         }
-
-        ReleaseCompletedResourcesLocked();
     }
 
-    // 在确认读任务已达到预测读完成时刻后，构造回调事件并发出通知。
     void NotifyReadCompleteLocked(uint64_t task_id, std::unique_lock<std::mutex>& lock) {
-        auto it = active_tasks.find(task_id);
-        if (it == active_tasks.end()) {
-            return;
-        }
-        if (it->second.complete_notified) {
-            return;
-        }
-        if (Clock::now() < it->second.predicted_complete_at) {
-            return;
-        }
+        auto& task = active_tasks.at(task_id);
+        if (task.complete_notified || !task.read_result) return;
+        auto event = *task.read_result;
+        if (stop_requested) event.status = ReadStatus::Cancelled;
+        if (event.status == ReadStatus::Success && !task.prediction_elapsed) return;
 
-        it->second.complete_notified = true;
-
-        ReadCompleteEvent event;
-        event.task_id = it->second.read_request.task_id;
-        event.disk_id = it->second.read_request.disk_id;
-        event.volume_id = it->second.read_request.volume_id;
-        event.inode_id = it->second.read_request.inode_id;
-        ReadCompleteCallback callback = read_complete_callback;
-
+        task.complete_notified = true;
+        if (event.status != ReadStatus::Success) task.predicted_unload_complete_at = Clock::now();
+        auto callback = read_complete_callback;
         lock.unlock();
         try {
             if (callback) callback(event);
         } catch (...) {
-            lock.lock();
-            throw;
+            // 回调已经交付，不能重发或终止其他任务的调度。
         }
         lock.lock();
     }
 
-    // 在确认刻录任务已达到预测刻录完成时刻后，构造回调事件并发出通知。
+    // 写入失败直接通知。成功必须同时满足预计刻录结束与实际文件发布完成。
     void NotifyBurnCompleteLocked(uint64_t task_id, std::unique_lock<std::mutex>& lock) {
-        auto it = active_tasks.find(task_id);
-        if (it == active_tasks.end()) {
-            return;
-        }
-        if (it->second.complete_notified) {
-            return;
-        }
-        if (Clock::now() < it->second.predicted_complete_at) {
-            return;
-        }
+        auto& task = active_tasks.at(task_id);
+        if (task.complete_notified || !task.stream_written.has_value()) return;
+        const bool written = *task.stream_written;
+        if (written && !task.prediction_elapsed) return;
 
-        it->second.complete_notified = true;
+        task.complete_notified = true;
+        if (written) ++used_disc_count_;
+        else task.predicted_unload_complete_at = Clock::now();
 
-        // 一张盘刻录完成即视为占用一张盘片，累计已使用光盘数。
-        // complete_notified 保证同一任务只递增一次；未完成的刻录在重启后重刻时再计数，
-        // 因此与快照注入的历史计数不会重复。
-        ++used_disc_count_;
-
-        BurnCompleteEvent event;
-        event.task_id = it->second.burn_request.task_id;
-        event.disk_id = it->second.burn_request.disk_id;
-        event.volume_id = it->second.burn_request.volume_id;
-        event.image_path = it->second.burn_request.image_path;
+        const auto& request = task.burn_request;
+        const BurnCompleteEvent event{request.task_id, request.disk_id, request.volume_id,
+                                      request.image_path, written};
         BurnCompleteCallback callback = burn_complete_callback;
-
         lock.unlock();
         try {
             if (callback) callback(event);
         } catch (...) {
-            lock.lock();
-            throw;
+            // 回调已经交付，不能重发或终止其他任务的调度。
         }
         lock.lock();
     }
@@ -459,7 +624,7 @@ struct CDManager::Impl {
             }
         }
 
-        // 检查待卸载任务的完成时间
+        // 检查待卸盘任务的完成时间
         for (const auto& pair : active_tasks) {
             const ActiveTask& task = pair.second;
             if (!task.complete_notified) {
@@ -517,9 +682,9 @@ struct CDManager::Impl {
 
     // 基于当前 active_tasks 从头重建整条预测调度时间线。
     // 调度语义贴合 ODL_simulation.cpp：
-    // 1. 光驱在任务进入系统后先被占住，直到卸载完成才释放；
-    // 2. 机械臂在装载完成后立即释放，不等待读盘/刻录；
-    // 3. 完成后任务进入"等待卸载臂"队列，机械臂优先处理卸载；
+    // 1. 光驱在任务进入系统后先被占住，直到卸盘完成才释放；
+    // 2. 机械臂在装盘完成后立即释放，不等待读盘/刻录；
+    // 3. 完成后任务进入"等待卸盘臂"队列，机械臂优先处理卸盘；
     // 4. 读任务优先于刻录任务分配光驱。
     void RebuildScheduleLocked() {
         std::vector<uint64_t> pending_read_ids;
@@ -528,7 +693,7 @@ struct CDManager::Impl {
         pending_burn_ids.reserve(active_tasks.size());
 
         for (const auto& pair : active_tasks) {
-            if (!pair.second.complete_notified) {
+            if (!pair.second.complete_notified && !pair.second.prediction_elapsed) {
                 if (pair.second.type == TaskType::READ) {
                     pending_read_ids.push_back(pair.first);
                 } else {
@@ -579,6 +744,16 @@ struct CDManager::Impl {
         std::vector<TimePoint> drive_available_at(num_drives, now);
         std::vector<TimePoint> arm_available_at(num_arms, now);
 
+        // 已到期任务仍按原预测时间卸盘。实际数据回调阻塞不延长模拟光驱占用。
+        for (const auto& entry : active_tasks) {
+            const auto& task = entry.second;
+            if (!task.prediction_elapsed || task.predicted_unload_complete_at <= now) continue;
+            auto& drive = drive_available_at[task.assigned_drive_index];
+            auto& arm = arm_available_at[task.assigned_unload_arm_index];
+            drive = std::max(drive, task.predicted_unload_complete_at);
+            arm = std::max(arm, task.predicted_unload_complete_at);
+        }
+
         const Duration drive_load_duration = CalculateDriveLoadDuration();
         const Duration drive_eject_duration = CalculateDriveEjectDuration();
 
@@ -612,7 +787,7 @@ struct CDManager::Impl {
                             std::vector<PendingUnloadTask>,
                             decltype(compare_ready_unload)> unload_queue(compare_ready_unload);
 
-        // 将读任务和刻录任务都加入装载队列
+        // 将读任务和刻录任务都加入装盘队列
         for (uint64_t task_id : pending_read_ids) {
             load_queue.push({task_id, TaskType::READ, active_tasks.at(task_id).arrival_time});
         }
@@ -628,9 +803,11 @@ struct CDManager::Impl {
             const std::size_t load_arm_idx = IndexOfEarliestTime(arm_available_at);
             const TimePoint next_arm_available = arm_available_at[load_arm_idx];
 
-            // 优先处理卸载队列
-            const bool can_unload = !unload_queue.empty() && unload_queue.top().ready_time <= next_arm_available;
-            if (can_unload) {
+            // 卸盘完成前不能复用同一台光驱。所有光驱均在用时先安排最早的卸盘。
+            const auto drive_idx = IndexOfEarliestTime(drive_available_at);
+            const auto next_load = std::max(next_arm_available, drive_available_at[drive_idx]);
+            if (load_queue.empty() ||
+                (!unload_queue.empty() && unload_queue.top().ready_time <= next_load)) {
                 const PendingUnloadTask pending = unload_queue.top();
                 unload_queue.pop();
 
@@ -648,33 +825,11 @@ struct CDManager::Impl {
                 continue;
             }
 
-            // 装载队列为空但有卸载任务时，分配机械臂处理卸载
-            if (load_queue.empty()) {
-                const PendingUnloadTask pending = unload_queue.top();
-                unload_queue.pop();
-
-                ActiveTask& task = active_tasks.at(pending.task_id);
-                const std::size_t unload_arm_idx = IndexOfEarliestTime(arm_available_at);
-                const TimePoint arm_ready = arm_available_at[unload_arm_idx];
-                const TimePoint unload_start = std::max(arm_ready, task.predicted_complete_at);
-                const Duration unload_move = CalculateArmMoveDuration(task.disc_location);
-                const TimePoint unload_complete = unload_start + drive_eject_duration + unload_move;
-
-                task.assigned_unload_arm_index = static_cast<int>(unload_arm_idx);
-                task.predicted_unload_complete_at = unload_complete;
-                arm_available_at[unload_arm_idx] = unload_complete;
-                if (task.assigned_drive_index >= 0 && task.assigned_drive_index < num_drives) {
-                    drive_available_at[task.assigned_drive_index] = unload_complete;
-                }
-                continue;
-            }
-
-            // 处理装载队列
+            // 处理装盘队列
             const PendingLoadTask pending = load_queue.top();
             load_queue.pop();
 
             ActiveTask& task = active_tasks.at(pending.task_id);
-            const std::size_t drive_idx = IndexOfEarliestTime(drive_available_at);
             const TimePoint drive_ready = drive_available_at[drive_idx];
             const std::size_t arm_idx = IndexOfEarliestTime(arm_available_at);
             const TimePoint arm_ready = arm_available_at[arm_idx];
@@ -706,7 +861,7 @@ struct CDManager::Impl {
             task.predicted_unload_complete_at = complete;
 
             arm_available_at[arm_idx] = load_complete;
-            drive_available_at[drive_idx] = complete;
+            drive_available_at[drive_idx] = TimePoint::max();
 
             // 根据任务类型放入对应的完成堆
             if (pending.type == TaskType::READ) {
@@ -739,8 +894,7 @@ struct CDManager::Impl {
 
     // 估算一次刻录请求的纯刻录阶段耗时。
     // 参照 ODL_simulation.cpp 中的 calculate_burn_time()。
-    // 入参为实际待刻录镜像的字节数，而不是固定用 config.burn_image_size，
-    // 否则 10MB 的小镜像也会按默认 10GB 计算，导致刻录耗时被放大数百倍。
+    // 优先使用请求携带的流长度，缺省时使用 config.burn_image_size。
     Duration CalculateBurnDuration(uint64_t image_size_bytes) const {
         const double burn_image_size_mb = static_cast<double>(image_size_bytes) / (1024.0 * 1024.0);
         const double transfer_time = burn_image_size_mb / config.burn_bandwidth_mbps;
@@ -800,6 +954,14 @@ bool CDManager::SubmitReadTask(const ReadRequest& request) {
 // 向内部实现提交一个刻录请求。
 bool CDManager::SubmitBurnTask(const BurnRequest& request) {
     return impl_->SubmitBurnTask(request);
+}
+
+void CDManager::SetReadReadyCallback(ReadReadyCallback callback) {
+    impl_->SetReadReadyCallback(std::move(callback));
+}
+
+void CDManager::SetReadDataCallback(ReadDataCallback callback) {
+    impl_->SetReadDataCallback(std::move(callback));
 }
 
 // 设置读完成事件的回调函数。

@@ -1,13 +1,10 @@
-// 运行期状态快照（meta/runtime_state_meta）编解码单测。
+// 全量测试中的运行期快照（log/runtime_state_snapshot）编解码检查。
 //
 // 覆盖三类性质：
 //   1. round-trip：每种任务类型 / 归档批次逐字段往返一致（含空串、定长子段、嵌入 '\0' 的字符串）；
 //   2. 截断鲁棒性：任意长度前缀、尾部多余字节、枚举越界，都必须只返回 false，
 //      既不崩溃也不抛异常（这是「关机快照被截断后重启仍能启动」的前提）；
 //   3. 边界：读取游标的越界 / 空指针 / 伪长度，以及文件头与 section 帧的自洽。
-//
-// 只依赖头文件 optical_node_manager_classes.h（快照编解码全为 inline），不需要链接
-// optical_node_manager 静态库。
 #include <optical_node_manager_classes.h>
 
 #include <cstdint>
@@ -60,9 +57,10 @@ void PatchU32(std::vector<uint8_t>* blob, size_t offset, uint32_t value) {
 WR_task::WRTask MakeReadReadyTask() {
     WR_task::WRTask task(41, WR_task::WRTaskType::READ);
     task.SetReadTask("7", "1009", "12345");
+    task.SetPrepareContext("read-request", 3701, 104857600, true, 42);
     task.state = WR_task::WRTaskState::READY;
     task.state_changed_at_ms = 1758900000123ull;
-    task.file_path = "read/file_12345_data.bin";
+    task.file_path = "read/v1009_i12345.raw";
     task.attempt_count = 3;
     task.last_error_code = volumemanager::ErrorCode::SUCCESS;
     task.last_error_detail.clear();
@@ -106,10 +104,11 @@ WR_task::WRTask MakeCDBurnTask() {
     return task;
 }
 
-// READ_BATCH_BY_VOLUME：仅 volume_id，其余字符串全为空（覆盖零长度字符串）。
-WR_task::WRTask MakeReadBatchTask() {
-    WR_task::WRTask task(46, WR_task::WRTaskType::READ_BATCH_BY_VOLUME);
-    task.SetReadBatchByVolumeTask("1009");
+// WAITING 读任务需在恢复后按原业务任务号重新受理。
+WR_task::WRTask MakeWaitingReadTask() {
+    WR_task::WRTask task(46, WR_task::WRTaskType::READ);
+    task.SetReadTask("3", "1009", "19");
+    task.state = WR_task::WRTaskState::WAITING;
     task.state_changed_at_ms = 1758900001100ull;
     return task;
 }
@@ -154,6 +153,10 @@ std::string FirstTaskMismatch(const WR_task::WRTask& expected, const WR_task::WR
     if (expected.last_error_code != actual.last_error_code) return "last_error_code";
     if (expected.last_error_detail != actual.last_error_detail) return "last_error_detail";
     if (expected.attempt_count != actual.attempt_count) return "attempt_count";
+    if (actual.session_id != 0 || expected.request_id != actual.request_id ||
+        expected.expected_file_size != actual.expected_file_size ||
+        expected.has_file_version != actual.has_file_version || expected.file_version != actual.file_version)
+        return "prepare context";
     if (expected.is_failed_terminal != actual.is_failed_terminal) return "is_failed_terminal";
     return std::string();
 }
@@ -175,8 +178,11 @@ void TestWriterTaskRoundTrip() {
     RoundTripTask(MakeWriteTask(), "WRITE/START");
     RoundTripTask(MakeCDReadTask(), "CD_READ/LOADING");
     RoundTripTask(MakeDiscBurnTask(), "DISC_BURN/CD_BURNING");
+    auto finalizing = MakeDiscBurnTask();
+    finalizing.state = WR_task::WRTaskState::BURN_FINALIZING;
+    RoundTripTask(finalizing, "DISC_BURN/BURN_FINALIZING");
     RoundTripTask(MakeCDBurnTask(), "CD_BURN/START");
-    RoundTripTask(MakeReadBatchTask(), "READ_BATCH_BY_VOLUME");
+    RoundTripTask(MakeWaitingReadTask(), "READ/WAITING");
     RoundTripTask(MakeFailedTask(), "READ/FAILED");
     RoundTripTask(MakeEmptyPayloadWriteTask(), "WRITE/empty inode");
 
@@ -210,7 +216,7 @@ void TestWriterTaskRoundTrip() {
 void TestWriterTaskTruncationAndCorruption() {
     const std::vector<WR_task::WRTask> samples = {
         MakeReadReadyTask(), MakeWriteTask(),      MakeCDReadTask(),    MakeDiscBurnTask(),
-        MakeCDBurnTask(),    MakeReadBatchTask(),  MakeFailedTask(),    MakeEmptyPayloadWriteTask(),
+        MakeCDBurnTask(),    MakeWaitingReadTask(),  MakeFailedTask(),    MakeEmptyPayloadWriteTask(),
     };
 
     for (const WR_task::WRTask& task : samples) {
@@ -241,6 +247,13 @@ void TestWriterTaskTruncationAndCorruption() {
         std::vector<uint8_t> bad_type = blob;
         PatchU32(&bad_type, 8, 200);
         Check(!ParseWRTaskBlob(bad_type.data(), bad_type.size(), parsed), "越界 type 被接受");
+        PatchU32(&bad_type, 8, 4);
+        Check(!ParseWRTaskBlob(bad_type.data(), bad_type.size(), parsed), "旧批量读取类型被接受");
+        if (task.type == WR_task::WRTaskType::READ) {
+            auto bad_version = blob;
+            bad_version[bad_version.size() - sizeof(uint64_t) - 1] = 2;
+            Check(!ParseWRTaskBlob(bad_version.data(), bad_version.size(), parsed), "非法版本标志被接受");
+        }
 
         std::vector<uint8_t> bad_state = blob;
         PatchU32(&bad_state, 12, 200);
@@ -252,11 +265,13 @@ void TestArchiveRequestRoundTrip() {
     // 空批次（files 为空）也要能往返。
     SendArchiveMetadataRequest empty_batch;
     empty_batch.batch_id = 77;
+    empty_batch.end_of_batch = true;
     const std::vector<uint8_t> empty_blob = SerializeArchiveRequestBlob(empty_batch);
     SendArchiveMetadataRequest parsed_empty;
     Check(ParseArchiveRequestBlob(empty_blob.data(), empty_blob.size(), parsed_empty),
           "空批次解析失败");
-    Check(parsed_empty.batch_id == 77 && parsed_empty.files.empty(), "空批次字段不一致");
+    Check(parsed_empty.batch_id == 77 && parsed_empty.files.empty() && parsed_empty.end_of_batch,
+          "独立批尾标记丢失");
 
     // 多文件批次：逐字段往返（含空 target_node_id / target_disk_id 的边界样本）。
     SendArchiveMetadataRequest batch;
@@ -269,7 +284,13 @@ void TestArchiveRequestRoundTrip() {
     const std::vector<uint8_t> blob = SerializeArchiveRequestBlob(batch);
     SendArchiveMetadataRequest parsed;
     Check(ParseArchiveRequestBlob(blob.data(), blob.size(), parsed), "归档批次解析失败");
-    Check(parsed.batch_id == batch.batch_id, "batch_id 不一致");
+    Check(parsed.batch_id == batch.batch_id && !parsed.end_of_batch, "普通批次字段不一致");
+    auto last = batch;
+    last.end_of_batch = true;
+    const auto marked = SerializeArchiveRequestBlob(last);
+    SendArchiveMetadataRequest parsed_last;
+    Check(ParseArchiveRequestBlob(marked.data(), marked.size(), parsed_last) && parsed_last.end_of_batch &&
+          parsed_last.files.size() == batch.files.size(), "携带文件的批尾标记丢失");
     Check(parsed.files.size() == batch.files.size(), "files 数量不一致");
     for (size_t i = 0; i < batch.files.size(); ++i) {
         Check(parsed.files[i].inode_id == batch.files[i].inode_id, "inode_id 不一致");
@@ -327,6 +348,14 @@ void TestHeaderRoundTripAndRejection() {
     PatchU32(&bad_magic, 0, RUNTIME_STATE_MAGIC + 1);
     Check(!RuntimeStateMetaHeader::Parse(bad_magic.data(), bad_magic.size(), null_header),
           "错误魔数被接受");
+
+    Check(RUNTIME_STATE_FORMAT_VERSION == 3, "V3 快照版本不一致");
+    for (uint32_t version : {1u, 2u}) {
+        auto legacy = bytes;
+        PatchU32(&legacy, 4, version);
+        Check(!RuntimeStateMetaHeader::Parse(legacy.data(), legacy.size(), parsed),
+              "不应接收缺少 READ 请求上下文的旧快照");
+    }
 
     std::vector<uint8_t> bad_version = bytes;
     PatchU32(&bad_version, 4, RUNTIME_STATE_FORMAT_VERSION + 1);
@@ -455,18 +484,12 @@ void TestSectionFramingRoundTrip() {
 
 }  // namespace
 
-int main() {
-    try {
-        TestHeaderRoundTripAndRejection();
-        TestPrimitivesAndReaderBounds();
-        TestWriterTaskRoundTrip();
-        TestWriterTaskTruncationAndCorruption();
-        TestArchiveRequestRoundTrip();
-        TestSectionFramingRoundTrip();
-        std::cout << "PASS: runtime_state 文件头 / 原语边界 / 任务往返 / 截断鲁棒性 / 归档批次 / section 帧\n";
-        return 0;
-    } catch (const std::exception& e) {
-        std::cerr << "FAIL: " << e.what() << '\n';
-        return 1;
-    }
+void CheckRuntimeStateCodec() {
+    TestHeaderRoundTripAndRejection();
+    TestPrimitivesAndReaderBounds();
+    TestWriterTaskRoundTrip();
+    TestWriterTaskTruncationAndCorruption();
+    TestArchiveRequestRoundTrip();
+    TestSectionFramingRoundTrip();
+    std::cerr << "PASS snapshot codec, truncation, corrupt records and section bounds\n";
 }

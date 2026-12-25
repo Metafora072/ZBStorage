@@ -58,6 +58,7 @@ jobs:
             libprotoc-dev \
             libsnappy-dev \
             libssl-dev \
+            libzstd-dev \
             ninja-build \
             pkg-config \
             protobuf-compiler \

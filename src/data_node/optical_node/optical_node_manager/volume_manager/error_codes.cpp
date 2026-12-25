@@ -52,6 +52,16 @@ const char* GetErrorMessage(ErrorCode code) {
             return "封装阶段失败";
         case ErrorCode::BURN_FAILED:
             return "刻录阶段失败";
+        case ErrorCode::TEMP_QUOTA_EXCEEDED:
+            return "临时盘预算不足";
+        case ErrorCode::RAW_CACHE_FULL:
+            return "写缓存可用额度不足";
+        case ErrorCode::SLICE_REQUIRED:
+            return "文件需要分片采集";
+        case ErrorCode::VOLUME_BUSY:
+            return "卷镜像正在使用或逐出中";
+        case ErrorCode::TASK_CANCELLED:
+            return "读取任务已取消";
         default:
             return "未知错误";
     }

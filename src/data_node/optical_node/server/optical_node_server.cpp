@@ -1,4 +1,5 @@
 #include <brpc/channel.h>
+#include <brpc/controller.h>
 #include <brpc/errno.pb.h>
 #include <brpc/server.h>
 #include <gflags/gflags.h>
@@ -7,9 +8,12 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <condition_variable>
 #include <filesystem>
+#include <functional>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <thread>
 #include <utility>
 #include <limits>
@@ -33,9 +37,7 @@ uint64_t NowMs() {
 }
 
 // 心跳设备清单所需的静态量（从节点配置取），避免把整个 cfg 传入 reporter。
-// 库存快照只给「镜像个数 / 盘片数」等计数，这里提供换算成字节所需的单卷镜像大小与单盘容量。
 struct HeartbeatInventoryConfig {
-    uint64_t volume_size_bytes{0};           // 单卷镜像大小（换算 cache 容量）
     uint64_t disc_capacity_bytes{0};         // 单盘容量
     uint64_t cache_read_bytes_per_sec{0};    // hdd-cache 读带宽
     uint64_t cache_write_bytes_per_sec{0};   // hdd-cache 写带宽
@@ -57,21 +59,17 @@ uint64_t InventoryBytes(uint64_t count, uint64_t unit, bool* valid) {
 class OpticalNodeSchedulerRegistrar {
 public:
     OpticalNodeSchedulerRegistrar(std::string scheduler_addr,
-                                  zb::rpc::RegisterManagedNodeRequest register_request,
-                                  uint32_t interval_ms)
+                                  zb::rpc::RegisterManagedNodeRequest register_request)
         : scheduler_addr_(std::move(scheduler_addr)),
-          register_request_(std::move(register_request)),
-          interval_ms_(interval_ms == 0 ? 2000 : interval_ms) {}
+          register_request_(std::move(register_request)) {}
 
     // 同步注册：返回是否已确认（SCHED_OK / SCHED_ALREADY_EXISTS）。
     // 传输层失败重试至多 kMaxAttempts 次；服务端明确拒绝则立即停止并回填 *error。
-    bool Register(std::string* error) {
+    bool Register(std::string* error, const std::function<bool()>& wait_for_stop) {
         reporting_only_peer_ = false;
         for (int attempt = 1; attempt <= kMaxAttempts; ++attempt) {
+            if (attempt > 1 && wait_for_stop()) return false;
             if (!EnsureChannel()) {
-                if (attempt < kMaxAttempts) {
-                    std::this_thread::sleep_for(std::chrono::milliseconds(interval_ms_));
-                }
                 continue;
             }
             std::string attempt_error;
@@ -90,9 +88,6 @@ public:
             std::cerr << "Scheduler managed-node registration failed (attempt " << attempt << "/"
                       << kMaxAttempts << "): " << attempt_error << std::endl;
             channel_.reset();
-            if (attempt < kMaxAttempts) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(interval_ms_));
-            }
         }
         return false;
     }
@@ -180,7 +175,6 @@ private:
 
     std::string scheduler_addr_;
     zb::rpc::RegisterManagedNodeRequest register_request_;
-    uint32_t interval_ms_{2000};
     std::unique_ptr<brpc::Channel> channel_;
     bool reporting_only_peer_{false};
 
@@ -227,7 +221,11 @@ public:
     }
 
     void Stop() {
-        stop_.store(true);
+        {
+            std::lock_guard<std::mutex> lock(stop_mutex_);
+            stop_.store(true);
+        }
+        stop_cv_.notify_one();
         if (thread_.joinable()) {
             thread_.join();
         }
@@ -236,6 +234,13 @@ public:
     ~SchedulerHeartbeatReporter() { Stop(); }
 
 private:
+    // 注册退避和心跳间隔共用可唤醒的等待，关机无需等到下一次上报。
+    bool WaitForStop() {
+        std::unique_lock<std::mutex> lock(stop_mutex_);
+        return stop_cv_.wait_for(lock, std::chrono::milliseconds(interval_ms_),
+                                 [this] { return stop_.load(); });
+    }
+
     // 出站 channel 懒初始化；失败返回 false，由调用方按间隔重试。
     bool EnsureChannel(std::unique_ptr<brpc::Channel>* channel) {
         if (*channel) {
@@ -270,14 +275,6 @@ private:
             static_cast<uint32_t>(std::min<uint64_t>(inv.disc_used, disc_count));
         const uint32_t recording =
             static_cast<uint32_t>(std::min<uint64_t>(inv.disc_burning, disc_count - recorded));
-        const uint64_t staging_capacity = InventoryBytes(
-            inv.staging_capacity_images, inventory_config_.volume_size_bytes, &valid);
-        const uint64_t staging_used = InventoryBytes(
-            inv.staging_used_images, inventory_config_.volume_size_bytes, &valid);
-        const uint64_t read_reserved = InventoryBytes(
-            inv.staging_read_images, inventory_config_.volume_size_bytes, &valid);
-        const uint64_t write_reserved = InventoryBytes(
-            inv.staging_write_images, inventory_config_.volume_size_bytes, &valid);
 
         zb::rpc::ReportOpticalLibraryStatusRequest request;
         request.set_node_id(node_id_);
@@ -290,8 +287,13 @@ private:
         status->set_recording_disc_count(recording);
         status->set_recorded_disc_count(recorded);
         status->set_defective_disc_count(0);
-        status->set_staging_capacity_bytes(staging_capacity);
-        status->set_staging_used_bytes(staging_used);
+        status->set_staging_capacity_bytes(inv.staging_capacity_bytes);
+        // 协议要求占用不超过容量。恢复时若已超额，保留盘片库存并标记缓存统计无效。
+        if (inv.staging_valid) {
+            status->set_staging_used_bytes(inv.staging_used_bytes);
+            status->set_staging_read_reserved_bytes(inv.staging_read_bytes);
+            status->set_staging_write_reserved_bytes(inv.staging_write_bytes);
+        }
         status->set_pending_write_tasks(
             static_cast<uint32_t>(std::min<uint64_t>(inv.pending_write_tasks, 0xFFFFFFFFull)));
         status->set_pending_read_tasks(
@@ -304,12 +306,10 @@ private:
         status->set_background_valid(inv.background_valid &&
             inv.pending_write_tasks <= 0xFFFFFFFFull && inv.pending_read_tasks <= 0xFFFFFFFFull);
         status->set_physical_health_observed(false); // 当前没有 SMART/光驱/坏盘硬件探测源。
-        status->set_observation_source("cd_manager_sim; staging=image_reservations; health=software/model");
+        status->set_observation_source("cd_manager_sim; staging=allocated_blocks+read_reservations; health=software/model");
         status->set_collection_error(inv.collection_error + (valid ? "" : "inventory unverified; "));
         status->set_pending_archive_batches(inv.pending_archive_batches);
         status->set_background_tasks(inv.background_tasks);
-        status->set_staging_read_reserved_bytes(read_reserved);
-        status->set_staging_write_reserved_bytes(write_reserved);
         for (const auto& group : registration_.spec().device_groups())
             if (group.kind() == zb::rpc::MANAGED_DEVICE_DISC)
                 status->set_configured_disc_count(group.device_count());
@@ -331,22 +331,21 @@ private:
 
     void Run() {
         std::unique_ptr<brpc::Channel> channel;
-        OpticalNodeSchedulerRegistrar registrar(scheduler_addr_, registration_, interval_ms_);
+        OpticalNodeSchedulerRegistrar registrar(scheduler_addr_, registration_);
         bool registered = false;
-        while (!stop_.load()) {
+        for (; !stop_.load(); WaitForStop()) {
             if (!registered) {
                 std::string error;
-                registered = registrar.Register(&error);
+                registered = registrar.Register(&error, [this] { return WaitForStop(); });
+                if (stop_.load()) break;
                 if (!registered) {
                     std::cerr << "Scheduler optical registration unconfirmed: " << error << std::endl;
                     if (!registrar.reporting_only_peer()) {
-                        std::this_thread::sleep_for(std::chrono::milliseconds(interval_ms_));
                         continue;
                     }
                 }
             }
             if (!EnsureChannel(&channel)) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(interval_ms_));
                 continue;
             }
 
@@ -383,11 +382,8 @@ private:
                 zb::rpc::DiskHeartbeat* cache = request.add_disks();
                 cache->set_disk_id("hdd-cache");
                 cache->set_device_kind(zb::rpc::MANAGED_DEVICE_HDD);
-                const uint64_t capacity_images = inv.staging_capacity_images;
-                const uint64_t used_images = std::min(inv.staging_used_images, capacity_images);
-                cache->set_capacity_bytes(InventoryBytes(capacity_images, inventory_config_.volume_size_bytes, &bytes_valid));
-                cache->set_free_bytes(
-                    InventoryBytes(capacity_images - used_images, inventory_config_.volume_size_bytes, &bytes_valid));
+                cache->set_capacity_bytes(inv.staging_capacity_bytes);
+                cache->set_free_bytes(inv.staging_valid ? inv.staging_capacity_bytes - inv.staging_used_bytes : 0);
                 cache->set_is_healthy(inv.cache_healthy);
                 cache->set_health_source(inv.cache_healthy ? "software" : "unknown");
                 cache->set_read_bandwidth_bytes_per_sec(inventory_config_.cache_read_bytes_per_sec);
@@ -443,12 +439,10 @@ private:
                 else if (response.status().code() != zb::rpc::SCHED_OK) {
                     std::cerr << "Scheduler optical heartbeat rejected: " << response.status().message() << std::endl;
                     registered = false;
-                    std::this_thread::sleep_for(std::chrono::milliseconds(interval_ms_));
                     continue;
                 }
                 // 仅心跳观察端不提供受管权威，不消费其角色分配，也不确认指标窗口。
                 if (!registered) {
-                    std::this_thread::sleep_for(std::chrono::milliseconds(interval_ms_));
                     continue;
                 }
 
@@ -477,8 +471,6 @@ private:
                     std::cerr << "Scheduler library migration metrics report failed: " << metrics_error << std::endl;
                 }
             }
-
-            std::this_thread::sleep_for(std::chrono::milliseconds(interval_ms_));
         }
     }
 
@@ -496,6 +488,8 @@ private:
     zb::rpc::RegisterManagedNodeRequest registration_;
     zb::optical_node::OpticalStorageServiceImpl* service_{};
     std::atomic<bool> stop_{false};
+    std::mutex stop_mutex_;
+    std::condition_variable stop_cv_;
     std::thread thread_;
 };
 
@@ -519,11 +513,12 @@ zb::rpc::RegisterManagedNodeRequest BuildRegisterRequest(const zb::optical_node:
     spec->set_optical_load_latency_us(cfg.optical_load_latency_us);
     spec->set_optical_seek_latency_us(cfg.optical_seek_latency_us);
 
-    // hdd-cache：image_dir 总大小 = 镜像数上限 × 单卷镜像大小；单设备、不并发。
+    // hdd-cache 的静态容量与节点启动时使用同一换算规则。
     auto* cache = spec->add_device_groups();
     cache->set_name("hdd-cache");
     cache->set_kind(zb::rpc::MANAGED_DEVICE_HDD);
-    cache->set_device_capacity_bytes(cfg.capacity_in_images * cfg.volume_size_bytes);
+    cache->set_device_capacity_bytes(
+        optical_node_manager::ImageCapacityBytes(cfg.capacity_in_images, cfg.volume_size_bytes));
     cache->set_device_count(1);
     cache->set_max_concurrency(1);
     cache->set_per_device_bandwidth_bytes_per_sec(cfg.cache_read_bytes_per_sec);
@@ -566,7 +561,6 @@ zb::rpc::RegisterManagedNodeRequest BuildRegisterRequest(const zb::optical_node:
 // 从节点配置提取心跳设备清单所需的静态量。
 HeartbeatInventoryConfig BuildHeartbeatInventoryConfig(const zb::optical_node::OpticalNodeConfig& cfg) {
     HeartbeatInventoryConfig out;
-    out.volume_size_bytes = cfg.volume_size_bytes;
     out.disc_capacity_bytes = cfg.disc_capacity_bytes;
     out.cache_read_bytes_per_sec = cfg.cache_read_bytes_per_sec;
     out.cache_write_bytes_per_sec = cfg.cache_write_bytes_per_sec;
@@ -589,7 +583,10 @@ zb::rpc::NodeRole ParseRole(const std::string& role) {
 } // namespace
 
 int main(int argc, char* argv[]) {
+    google::SetCommandLineOptionWithMode("graceful_quit_on_sigterm", "true", google::SET_FLAGS_DEFAULT);
     google::ParseCommandLineFlags(&argc, &argv, true);
+    // brpc 首次查询时安装信号处理器，提前到启动归档引擎和开放端口之前。
+    (void)brpc::IsAskedToQuit();
 
     if (FLAGS_config.empty()) {
         std::cerr << "Missing --config, please specify config file path" << std::endl;
@@ -601,6 +598,11 @@ int main(int argc, char* argv[]) {
         zb::optical_node::OpticalNodeConfig::LoadFromFile(FLAGS_config, &config_error);
     if (!config_error.empty()) {
         std::cerr << "Failed to load config: " << config_error << std::endl;
+        return 1;
+    }
+    if (!optical_node_manager::ImageCapacityBytes(cfg.capacity_in_images, cfg.volume_size_bytes) ||
+        !optical_node_manager::ImageCapacityBytes(cfg.max_write_images, cfg.volume_size_bytes)) {
+        std::cerr << "Invalid image capacity or write limit (zero or byte conversion overflow)" << std::endl;
         return 1;
     }
 
@@ -662,7 +664,11 @@ int main(int argc, char* argv[]) {
 
     // 正常关机（SIGINT / SIGTERM 由 brpc 处理）：先停心跳上报，避免调度器在节点
     // 停止期间继续派发归档任务，再把归档引擎的运行期状态落盘，供下次启动恢复。
+    std::cerr << "Optical node shutdown phase=stop_reporter" << std::endl;
     reporter.Stop();
+    std::cerr << "Optical node shutdown phase=stop_storage" << std::endl;
     storage_service.Shutdown();
+    std::cerr << "Optical node shutdown phase=finished status="
+              << storage_service.GetArchiveStatusDetail() << std::endl;
     return 0;
 }

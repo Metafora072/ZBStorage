@@ -9,17 +9,17 @@
 物理光盘节点配置增加：
 
 ```ini
-SIMPLE_ARCHIVE_MDS_ENABLED=true
-MDS_ADDRESS=127.0.0.1:9000
-NODE_ID=optical-simple
-NODE_ADDRESS=127.0.0.1:9200
+OPTICAL_ARCHIVE_SIMPLE_MDS_ENABLED=true
+OPTICAL_NODE_MDS_ADDRESS=127.0.0.1:9000
+OPTICAL_NODE_ID=optical-simple
+OPTICAL_NODE_ADDRESS=127.0.0.1:9200
 ```
 
-`MDS_ADDRESS` 是已有配置项。新开关默认 false，保持原独立光盘测试的本地编号行为；
-启用时镜像/光盘编号来自 MDS，分配失败不会回退到本地编号。
+`OPTICAL_ARCHIVE_SIMPLE_MDS_ENABLED` 默认为 `false`，光盘节点在本地分配编号。
+启用后，节点向 `OPTICAL_NODE_MDS_ADDRESS` 指定的 MDS 申请镜像和光盘编号，分配失败不会回退到本地编号。
 MDS 和光盘节点必须同时升级：旧物理节点不识别空的结束标记。
-镜像容量及封装阈值继续由光盘节点的 VOLUME_SIZE_BYTES、SIZE_THRESHOLD 决定，
-光盘容量使用 DISC_CAPACITY_BYTES。MDS 不按原始文件大小提前划分镜像。
+光盘节点用 `OPTICAL_VOLUME_SIZE_BYTES` 限制单卷容量，临时盘预算为 `OPTICAL_VOLUME_PACK_FACTOR × OPTICAL_VOLUME_SIZE_BYTES`。
+光盘容量使用 `OPTICAL_DISC_CAPACITY_BYTES`。MDS 不按原始文件大小提前划分镜像。
 
 ## 四个 RPC
 

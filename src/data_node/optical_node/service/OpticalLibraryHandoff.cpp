@@ -8,7 +8,7 @@
 #include <brpc/channel.h>
 #include <brpc/controller.h>
 #include "common/rpc/HandoffFiles.h"
-#include <space_manager/sha256.h>
+#include <utils/sha256.h>
 
 namespace zb::optical_node {
 namespace fs = std::filesystem;
@@ -32,7 +32,7 @@ bool Matches(const fs::path& path, const zb::rpc::OpticalHandoffFile& file) {
     if (!fs::is_regular_file(fs::symlink_status(path, ec)) || ec ||
         fs::file_size(path, ec) != file.size() || ec) return false;
     std::string sha;
-    return space_manager::Sha256FileHex(path.string(), &sha) && sha == file.sha256();
+    return optical_node_manager::Sha256FileHex(path.string(), &sha) && sha == file.sha256();
 }
 } // namespace
 
@@ -162,7 +162,7 @@ void OpticalStorageServiceImpl::ManageLibraryHandoff(const zb::rpc::OpticalLibra
                 for (const auto& path : paths) {
                     auto* f = handoff_.add_files(); f->set_path(path); f->set_size(fs::file_size(root / path));
                     std::string sha;
-                    if (!space_manager::Sha256FileHex((root / path).string(), &sha)) { fail("source checksum failed"); return; }
+                    if (!optical_node_manager::Sha256FileHex((root / path).string(), &sha)) { fail("source checksum failed"); return; }
                     f->set_sha256(sha);
                 }
                 handoff_.set_manifest_id(zb::handoff::ManifestId(handoff_));

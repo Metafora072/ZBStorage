@@ -3,6 +3,7 @@
 #include <brpc/controller.h>
 #include <brpc/stream.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -178,11 +179,15 @@ void BrpcOpticalNodeService::GetArchiveImageFiles(google::protobuf::RpcControlle
             reply->mutable_status()->set_message(error);
             return;
         }
+        // 清单只列出读入口。先过滤前卷，再计算分页令牌，保持摘要与页内记录对应。
+        metadata.erase(std::remove_if(metadata.begin(), metadata.end(),
+                                      [](const auto& item) { return item.IsFrontFragment(); }),
+                       metadata.end());
         std::vector<zb::rpc::ArchiveImageFile> files;
         for (const auto& item : metadata) {
             auto& file = files.emplace_back();
             file.set_inode_id(item.inode_id);
-            file.set_size(item.file_size);
+            file.set_size(item.total_file_size);
             // 卷格式没有业务文件版本；不能用卷格式版本或默认值冒充。
             file.set_has_file_version(false);
         }

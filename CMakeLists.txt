@@ -25,6 +25,7 @@ find_package(Protobuf REQUIRED)
 find_package(GFLAGS REQUIRED)
 find_package(Threads REQUIRED)
 find_package(ZLIB REQUIRED)
+find_package(OpenSSL 1.1 REQUIRED COMPONENTS Crypto)
 if(UNIX)
     find_package(PkgConfig REQUIRED)
     pkg_check_modules(FUSE3 REQUIRED fuse3)
@@ -166,12 +167,23 @@ add_library(optical_node_manager STATIC
     src/data_node/optical_node/optical_node_manager/optical_node_manager.cpp
     src/data_node/optical_node/optical_node_manager/cd_manager_sim/cd_manager.cpp
     src/data_node/optical_node/optical_node_manager/space_manager/space_manager.cpp
-    src/data_node/optical_node/optical_node_manager/space_manager/sha256.cpp
+    src/data_node/optical_node/optical_node_manager/utils/sha256.cpp
     src/data_node/optical_node/optical_node_manager/volume_manager/volume_manager.cpp
     src/data_node/optical_node/optical_node_manager/volume_manager/serializer.cpp
     src/data_node/optical_node/optical_node_manager/volume_manager/compression_utils.cpp
     src/data_node/optical_node/optical_node_manager/volume_manager/error_codes.cpp
     src/data_node/optical_node/optical_node_manager/volume_manager/utils.cpp
+    src/data_node/optical_node/optical_node_manager/volume_manager/async_file_io.cpp
+    src/data_node/optical_node/optical_node_manager/volume_manager/async_read.cpp
+    src/data_node/optical_node/optical_node_manager/volume_manager/read_image_registry.cpp
+    src/data_node/optical_node/optical_node_manager/volume_manager/pack_selector.cpp
+    src/data_node/optical_node/optical_node_manager/volume_manager/prepared_file.cpp
+    src/data_node/optical_node/optical_node_manager/volume_manager/seal_scope.cpp
+    src/data_node/optical_node/optical_node_manager/volume_manager/slice_pipeline.cpp
+    src/data_node/optical_node/optical_node_manager/volume_manager/slice_read.cpp
+    src/data_node/optical_node/optical_node_manager/volume_manager/slice_volume_planner.cpp
+    src/data_node/optical_node/optical_node_manager/volume_manager/staging_sync.cpp
+    src/data_node/optical_node/optical_node_manager/volume_manager/volume_bundle.cpp
 )
 target_include_directories(optical_node_manager
     PUBLIC
@@ -182,8 +194,11 @@ target_include_directories(optical_node_manager
         ${CMAKE_CURRENT_BINARY_DIR}
 )
 target_link_libraries(optical_node_manager
-    PRIVATE
+    PUBLIC
         ZLIB::ZLIB
+        OpenSSL::Crypto
+    PRIVATE
+        zstd
         ${CMAKE_THREAD_LIBS_INIT}
         zb_proto
         brpc-static
@@ -1192,6 +1207,8 @@ if(UNIX)
         add_executable(client_optical_read_test EXCLUDE_FROM_ALL tests/client/client_optical_read_test.cpp)
         add_executable(optical_cache_lifetime_test EXCLUDE_FROM_ALL tests/client/optical_cache_lifetime_test.cpp)
         target_include_directories(optical_cache_lifetime_test PRIVATE
+            ${ZLIB_INCLUDE_DIRS}
+            ${OPENSSL_INCLUDE_DIR}
             ${CMAKE_CURRENT_SOURCE_DIR}/src/data_node/optical_node/optical_node_manager)
         target_link_libraries(optical_cache_lifetime_test PRIVATE Threads::Threads)
         target_include_directories(client_optical_read_test PRIVATE ${FUSE3_INCLUDE_DIRS} ${GFLAGS_INCLUDE_PATH})
@@ -1229,47 +1246,22 @@ if(BUILD_TESTING)
         tests/mds/simple_archive_optical_peer.cpp ${ZB_SIMPLE_OPTICAL_SOURCES})
     target_include_directories(simple_archive_optical_peer PRIVATE ${ZB_SIMPLE_OPTICAL_INCLUDES})
     target_link_libraries(simple_archive_optical_peer PRIVATE ${ZB_SIMPLE_OPTICAL_LIBS})
-    add_executable(optical_node_archive_integration_test EXCLUDE_FROM_ALL
-        tests/optical_node/optical_node_archive_integration_test.cpp
+    # 光盘节点单模块全量测试，显式构建。通过回环 brpc 连接生产读客户端，无需 FUSE。
+    add_executable(optical_node_full_test EXCLUDE_FROM_ALL
+        tests/optical_node/optical_node_full_test.cpp
+        tests/optical_node/optical_node_runtime_state_codec_test.cpp
         tests/optical_node/fake_services.cpp
         tests/optical_node/fake_client.cpp
         tests/optical_node/fake_real_node_data.cpp
-        src/common/metrics/NodeMetricsCollector.cpp
-        src/data_node/optical_node/config/OpticalNodeConfig.cpp
-        src/data_node/optical_node/service/OpticalStorageServiceImpl.cpp
-        src/data_node/optical_node/service/OpticalLibraryHandoff.cpp
-        src/data_node/optical_node/service/BrpcOpticalNodeService.cpp
-        src/data_node/optical_node/service/ReadEventSessionRegistry.cpp
-    )
-    target_include_directories(optical_node_archive_integration_test
-        PRIVATE
-            ${CMAKE_CURRENT_SOURCE_DIR}/src
-            ${CMAKE_CURRENT_SOURCE_DIR}/src/data_node/optical_node/service
-            ${ZBSTORAGE_BRPC_INCLUDE_DIRS}
-            ${GFLAGS_INCLUDE_PATH}
-            ${CMAKE_CURRENT_BINARY_DIR}
-    )
-    target_link_libraries(optical_node_archive_integration_test
-        PRIVATE
-            optical_node_manager
-            zb_proto
-            brpc-static
-            ${GFLAGS_LIBRARY}
-            ${CMAKE_THREAD_LIBS_INIT}
-    )
-    if(BRPC_DYNAMIC_LIB)
-        target_link_libraries(optical_node_archive_integration_test PRIVATE ${BRPC_DYNAMIC_LIB})
-    endif()
-    # 综合用例内含「节点上报」测试点：会 fork/exec 真 optical_node_server 子进程，故建立构建依赖。
-    add_dependencies(optical_node_archive_integration_test optical_node_server)
-
-    add_executable(optical_node_runtime_state_codec_test EXCLUDE_FROM_ALL
-        tests/optical_node/optical_node_runtime_state_codec_test.cpp
-    )
-    target_include_directories(optical_node_runtime_state_codec_test
-        PRIVATE
-            ${CMAKE_CURRENT_SOURCE_DIR}/src/data_node/optical_node/optical_node_manager
-    )
+        src/client/optical/OpticalReadClient.cpp
+        src/client/metrics/IoLatency.cpp
+        ${ZB_SIMPLE_OPTICAL_SOURCES})
+    target_include_directories(optical_node_full_test PRIVATE ${ZB_SIMPLE_OPTICAL_INCLUDES})
+    target_link_libraries(optical_node_full_test PRIVATE ${ZB_SIMPLE_OPTICAL_LIBS})
+    target_link_options(optical_node_full_test PRIVATE -Wl,--wrap=pread)
+    target_compile_definitions(optical_node_full_test PRIVATE
+        OPTICAL_SERVER_PATH="$<TARGET_FILE:optical_node_server>")
+    add_dependencies(optical_node_full_test optical_node_server)
 endif()
 
 option(ZB_BUILD_LHM_BRIDGE "Build isolated experimental LHM inode bridge" OFF)

@@ -302,7 +302,7 @@ root_path 必须为目录，结果不包含根自身。`Next(max_entries)` 的�
 
 返回 `acknowledged_files`、`acknowledged_batches`、`attempted_batches`、`last_batch_may_be_accepted` 和 status。成功仅表示元数据下发受理，不代表镜像或刻录完成。后片失败保留前片进度，不回滚、不自动重试。最后发送结束标记以触发未满镜像/光盘处理；空目录不发送。上游超时应覆盖整个同步发送过程，超时不能解释成远端未执行。
 
-光盘节点启用 `SIMPLE_ARCHIVE_MDS_ENABLED=true` 并配置 `MDS_ADDRESS` 后调用：
+光盘节点启用 `OPTICAL_ARCHIVE_SIMPLE_MDS_ENABLED=true` 并配置 `OPTICAL_NODE_MDS_ADDRESS` 后调用：
 
 | RPC | 请求 | 返回/作用 |
 |---|---|---|
@@ -311,7 +311,7 @@ root_path 必须为目录，结果不包含根自身。`Next(max_entries)` 的�
 | ReportFilesPackedToImage | node_id、image_id、inode_ids | status、updated_files；写镜像 ID 和 IMAGE_READY |
 | ReportImagesBurnedToDisc | node_id、disc_id、image_ids | status、updated_files；写光盘 ID 和 ARCHIVED |
 
-容量由光盘节点 `VOLUME_SIZE_BYTES`、`SIZE_THRESHOLD`、`DISC_CAPACITY_BYTES` 控制，不是 TSV 或 SendSubtreeArchive 参数。ID 分配仅保证当前单 MDS 进程范围；归档期间文件不变，采用单任务模型。没有镜像到 inode 的反向索引，光盘回报通过根目录扫描匹配镜像。不会自动切换客户端读路由或删除热副本。错误返回的 updated_files 可能非零，表示部分回写已经完成。
+光盘节点通过 `OPTICAL_VOLUME_SIZE_BYTES` 和 `OPTICAL_DISC_CAPACITY_BYTES` 设置单卷与单盘容量，通过 `OPTICAL_VOLUME_PACK_FACTOR` 设置临时盘预算倍率。TSV 和 SendSubtreeArchive 无需传入这些参数。ID 分配仅保证当前单 MDS 进程范围；归档期间文件不变，采用单任务模型。没有镜像到 inode 的反向索引，光盘回报通过根目录扫描匹配镜像。不会自动切换客户端读路由或删除热副本。错误返回的 updated_files 可能非零，表示部分回写已经完成。
 
 ## 7. 错误与排查
 

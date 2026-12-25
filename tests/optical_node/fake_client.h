@@ -6,8 +6,7 @@
 //      SubscribeReadEvents（附带 Stream 接收 ReadReady 通知）
 //      → PrepareRead → （收到 ReadReady）→ AcquireReadSession
 //      → ReadPreparedFile → ReleaseReadSession → ReleasePreparedRead。
-// 当前光节点不调用任何 MDS RPC（volume_id/disk_id 本地递增、打包汇报走控制台），
-// 因此 MDS 侧不需要真的 server，只以客户端形态驱动。
+// 归档回调由 fake_services.h 中的 FakeMdsService 独立接收。
 
 #include <brpc/channel.h>
 #include <brpc/controller.h>
@@ -30,7 +29,8 @@ public:
     // 下发一批归档文件元数据；返回 false 时 *error 带传输/状态错误详情。
     bool SendBatch(uint64_t batch_id,
                    const std::vector<zb::rpc::ArchiveFile>& files,
-                   std::string* error);
+                   std::string* error,
+                   bool end_of_batch = false);
 
 private:
     brpc::Channel channel_;

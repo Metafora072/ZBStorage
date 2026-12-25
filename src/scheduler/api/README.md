@@ -53,7 +53,7 @@ RegisterManagedNode 可以用于显式配置节点；已有真实节点也保留
 | `configured_disc_count` | 静态计划盘数；`local_disc_count` 为现有模型运行态的盘数，二者均不是实体盘片传感器读数 |
 | `accepts_archive_writes` | 独立的光盘归档能力；CMS 仍检查就绪、健康、读写模式、功率及 80% 暂存区水位；不打开普通副本放置 |
 
-设备 `health_source=software/model/unknown` 区分软件可用性、模型可用性和未知；不声称 SMART、光驱或坏盘硬件诊断。现有模型不支持零盘及实体盘片迁出，`TOTAL_DISC_COUNT=0` 显式报错，不再伪报 1000 片，也不放松零盘退役约束。
+设备 `health_source=software/model/unknown` 区分软件可用性、模型可用性和未知；不声称 SMART、光驱或坏盘硬件诊断。现有模型不支持零盘及实体盘片迁出，`OPTICAL_LIBRARY_TOTAL_DISC_COUNT=0` 显式报错，不再伪报 1000 片，也不放松零盘退役约束。
 
 光驱额定带宽未显式配置时，由既有读盘/刻录 MB/s 参数换算为 bytes/s；显式 `DRIVE_*_BYTES_PER_SEC` 保留为额定上限，需要部署方与所用模型对齐。已有目录若保存了旧的不同属性，不自动覆盖；升级时使用一致配置或通过既有节点替换流程建立新身份。
 
@@ -206,7 +206,7 @@ curl -sS -H 'Content-Type: application/json' \
 
 MDS `CommitOpticalLibraryHandoff(record, commit)` 验证双方 CMS 身份、代际、地址、源排空状态与目标就绪，并回查源冻结清单、目标持久接收收据。`commit=false` 只查询同一清单是否已提交。提交后同步持久化整库节点映射；普通 inode、冷 Archive 目录和 Masstree 的位置解析均应用该映射，盘/镜像 ID 不变，不重写冷页面或改变其导入算法。失效代际不能自动变成新实例上的位置。零引用验证同时检查普通 inode 与冷目录，不以 Scheduler 自报计数代替 MDS。
 
-源 `HANDOFF_RELEASE` 只能向其部署配置 `MDS_ADDRESS` 查询精确提交结果，未提交不得清理。成功后将旧活动目录移动到 `.handoff-retired/` 隔离保留，重建不再加载它们；不会不可恢复删除数据。源上报交接后的空活动库存后，仍执行 CMS 零引用、配置的停止执行器和通用退役门禁。**必须配置真实停止命令**；空命令不能作为物理节点停止确认。文件化光盘库进程停止不代表已测得服务器电源断电。
+源 `HANDOFF_RELEASE` 只能向其部署配置 `OPTICAL_NODE_MDS_ADDRESS` 查询精确提交结果，未提交不得清理。成功后将旧活动目录移动到 `.handoff-retired/` 隔离保留，重建不再加载它们；不会不可恢复删除数据。源上报交接后的空活动库存后，仍执行 CMS 零引用、配置的停止执行器和通用退役门禁。**必须配置真实停止命令**；空命令不能作为物理节点停止确认。文件化光盘库进程停止不代表已测得服务器电源断电。
 
 配套 `MdsService.CommitPhysicalOpticalArchive` 用于**已处于排空中的真实磁盘源**完成归档位置确认，复用 `ModelOpticalArchiveRequest/Reply` 的字段，但不接受模型后端：检查持久源写栅栏、真实源文件版本/大小、分片实际字节摘要、真实介质流式解压摘要、归档租约与 inode CAS。它不是正常在线归档自动回报或客户端光盘写协议，也不会替调用方发起磁盘退役。真实清单查询的 `digest_inode_id` 默认 0，不读载荷；显式指定时仅计算该 inode 的 `payload_sha256`，仍不伪造卷格式中不存在的文件版本。
 

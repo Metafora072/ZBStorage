@@ -33,11 +33,20 @@ def stop(process):
 
 
 def optical_config(cluster, node_id="reporting-optical"):
-    return {"NODE_ID": node_id, "NODE_ADDRESS": "", "SCHEDULER_ADDR": cluster.scheduler,
-            "HEARTBEAT_INTERVAL_MS": 100, "ARCHIVE_ROOT": cluster.output / node_id,
-            "VOLUME_SIZE_BYTES": 10485760, "CAPACITY_IN_IMAGES": 4, "AVAILABLE_ID_COUNT": 1,
-            "DRIVE_COUNT": 3, "TOTAL_DISC_COUNT": 10, "INSTANCE_GENERATION": 7,
-            "POWER_PEAK_MILLIWATTS": 777000}
+    return {
+        "OPTICAL_NODE_ID": node_id,
+        "OPTICAL_NODE_ADDRESS": "",
+        "OPTICAL_NODE_SCHEDULER_ADDRESS": cluster.scheduler,
+        "OPTICAL_NODE_HEARTBEAT_INTERVAL_MS": 100,
+        "OPTICAL_ARCHIVE_ROOT": cluster.output / node_id,
+        "OPTICAL_ARCHIVE_AVAILABLE_ID_COUNT": 1,
+        "OPTICAL_VOLUME_SIZE_BYTES": 10485760,
+        "OPTICAL_SPACE_CAPACITY_IN_IMAGES": 4,
+        "OPTICAL_LIBRARY_DRIVE_COUNT": 3,
+        "OPTICAL_LIBRARY_TOTAL_DISC_COUNT": 10,
+        "OPTICAL_PROFILE_INSTANCE_GENERATION": 7,
+        "OPTICAL_PROFILE_POWER_PEAK_MILLIWATTS": 777000,
+    }
 
 
 def ready(rpc, node_id="reporting-optical"):
@@ -164,12 +173,12 @@ def receive_and_restore(build):
             "node"]["optical_library"].get("collection_error", ""))
         wait_for(lambda: not rpc.call("GetManagedNode", node_id="reporting-optical")["node"]["readiness"].get("metadata_ready", False))
         wait_for(lambda: cms_gate(cluster, False))
-        bad = dict(optical_config(cluster), TOTAL_DISC_COUNT=0, NODE_ID="zero-disc")
+        bad = dict(optical_config(cluster), OPTICAL_LIBRARY_TOTAL_DISC_COUNT=0, OPTICAL_NODE_ID="zero-disc")
         try:
             cluster.start("zero-disc", "optical_node_server", bad)
             raise AssertionError("zero-disc configuration silently accepted")
         except ValueError as error:
-            assert "TOTAL_DISC_COUNT=0 is unsupported" in str(error)
+            assert "OPTICAL_LIBRARY_TOTAL_DISC_COUNT=0 is unsupported" in str(error)
         rpc.close()
         print("真实 Scheduler 重启后的质量信息及分路去重恢复: PASS", flush=True)
         print("恢复异常如实上报、零盘配置不伪报 1000 片: PASS", flush=True)
@@ -194,8 +203,8 @@ def delayed_registration(build):
             assert int(node["spec"]["instance_generation"]) == 7
             assert int(node["spec"]["power"]["peak_milliwatts"]) == 777000
             assert next(g for g in node["spec"]["device_groups"] if g["name"] == "optical-drive")["device_count"] == 3
-            conflict = dict(optical_config(cluster), INSTANCE_GENERATION=8,
-                            ARCHIVE_ROOT=cluster.output / "conflict-private")
+            conflict = dict(optical_config(cluster), OPTICAL_PROFILE_INSTANCE_GENERATION=8,
+                            OPTICAL_ARCHIVE_ROOT=cluster.output / "conflict-private")
             cluster.start("conflict", "optical_node_server", conflict)
             wait_for(lambda: subprocess.run(["rg", "-q", "operator reconciliation required",
                      str(cluster.output / "conflict.log")], stdout=subprocess.DEVNULL).returncode == 0)
@@ -215,12 +224,22 @@ def archive_inventory(build, external_root=None):
     else:
         output = result_dir("archive-inventory")
     with LocalCluster(output, build, node_count=1) as cluster:
-        config = dict(optical_config(cluster), VOLUME_SIZE_BYTES=1024, SIZE_THRESHOLD=0.001,
-                      CAPACITY_IN_IMAGES=8, MAX_WRITE_IMAGES=4, DISC_CAPACITY_BYTES=8192,
-                      STANDARD_IMAGES_PER_DISC=1, DISC_BLOCK_SIZE_BYTES=4096,
-                      BURN_FIXED_SECONDS=0.001, DRIVE_LOAD_SECONDS=0.001,
-                      DRIVE_EJECT_SECONDS=0.001, GRASP_SECONDS=0.001,
-                      ARM_SPEED_X=1000000, ARM_SPEED_Y=1000000, ARM_SPEED_Z=1000000)
+        config = dict(
+            optical_config(cluster),
+            OPTICAL_VOLUME_SIZE_BYTES=1024,
+            OPTICAL_SPACE_CAPACITY_IN_IMAGES=8,
+            OPTICAL_ARCHIVE_MAX_WRITE_IMAGES=4,
+            OPTICAL_DISC_CAPACITY_BYTES=8192,
+            OPTICAL_DISC_STANDARD_IMAGE_COUNT=1,
+            OPTICAL_DISC_BLOCK_SIZE_BYTES=4096,
+            OPTICAL_LIBRARY_BURN_FIXED_SECONDS=0.001,
+            OPTICAL_LIBRARY_DRIVE_LOAD_SECONDS=0.001,
+            OPTICAL_LIBRARY_DRIVE_EJECT_SECONDS=0.001,
+            OPTICAL_LIBRARY_GRASP_SECONDS=0.001,
+            OPTICAL_LIBRARY_ARM_SPEED_X=1000000,
+            OPTICAL_LIBRARY_ARM_SPEED_Y=1000000,
+            OPTICAL_LIBRARY_ARM_SPEED_Z=1000000,
+        )
         endpoint = cluster.start("reporting-optical", "optical_node_server", config)
         rpc = Rpc(cluster.scheduler, "SchedulerService")
         wait_for(lambda: ready(rpc))
@@ -240,9 +259,11 @@ def archive_inventory(build, external_root=None):
                 batch.append({"inode_id": item["inode_id"], "size": 4096,
                               "object_unit_size": 4194304, "target_node_id": item["node_id"],
                               "target_disk_id": item["disk_id"]})
-            # 使用已有容量触发封盘，不改光盘负责人尾批/封盘业务。
-            accepted = raw(endpoint, "OpticalNodeService", "SendArchiveMetadata", batch_id=1, files=batch)
-            assert accepted["status"].get("code", "MDS_OK") == "MDS_OK"
+            # 每个文件独立结束一批，确保清单分页有多个镜像。
+            for batch_id, entry in enumerate(batch, 1):
+                accepted = raw(endpoint, "OpticalNodeService", "SendArchiveMetadata",
+                               batch_id=batch_id, files=[entry], end_of_batch=True)
+                assert accepted["status"].get("code", "MDS_OK") == "MDS_OK"
             wait_for(lambda: len(images().get("images", [])) >= 2)
             page = raw(endpoint, "OpticalNodeService", "ListArchiveImages", **query, limit=1)
             assert page.get("has_more") and len(page["images"]) == 1

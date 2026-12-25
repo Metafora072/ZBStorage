@@ -67,15 +67,26 @@ def run(build, external_root):
     print(f"私有外存目录（不提交）: {output}", flush=True)
     with HandoffCluster(output, build, node_count=1) as cluster:
         scheduler = Rpc(cluster.scheduler, "SchedulerService")
-        config = dict(optical_config(cluster, SOURCE), MDS_ADDRESS=cluster.mds,
-                      VOLUME_SIZE_BYTES=1024, SIZE_THRESHOLD=0.001, CAPACITY_IN_IMAGES=8,
-                      MAX_WRITE_IMAGES=4, DISC_CAPACITY_BYTES=8192, STANDARD_IMAGES_PER_DISC=1,
-                      DISC_BLOCK_SIZE_BYTES=4096, BURN_FIXED_SECONDS=0.001,
-                      DRIVE_LOAD_SECONDS=0.001, DRIVE_EJECT_SECONDS=0.001, GRASP_SECONDS=0.001,
-                      ARM_SPEED_X=1000000, ARM_SPEED_Y=1000000, ARM_SPEED_Z=1000000)
+        config = dict(
+            optical_config(cluster, SOURCE),
+            OPTICAL_NODE_MDS_ADDRESS=cluster.mds,
+            OPTICAL_VOLUME_SIZE_BYTES=64 * 1024,
+            OPTICAL_SPACE_CAPACITY_IN_IMAGES=8,
+            OPTICAL_ARCHIVE_MAX_WRITE_IMAGES=4,
+            OPTICAL_DISC_CAPACITY_BYTES=1024 * 1024,
+            OPTICAL_DISC_STANDARD_IMAGE_COUNT=1,
+            OPTICAL_DISC_BLOCK_SIZE_BYTES=4096,
+            OPTICAL_LIBRARY_BURN_FIXED_SECONDS=0.001,
+            OPTICAL_LIBRARY_DRIVE_LOAD_SECONDS=0.001,
+            OPTICAL_LIBRARY_DRIVE_EJECT_SECONDS=0.001,
+            OPTICAL_LIBRARY_GRASP_SECONDS=0.001,
+            OPTICAL_LIBRARY_ARM_SPEED_X=1000000,
+            OPTICAL_LIBRARY_ARM_SPEED_Y=1000000,
+            OPTICAL_LIBRARY_ARM_SPEED_Z=1000000,
+        )
         src = cluster.start(SOURCE, "optical_node_server", config)
         source_process = cluster.processes[-1]
-        destination = dict(config, NODE_ID=TARGET, ARCHIVE_ROOT=output / TARGET)
+        destination = dict(config, OPTICAL_NODE_ID=TARGET, OPTICAL_ARCHIVE_ROOT=output / TARGET)
         dst = cluster.start(TARGET, "optical_node_server", destination)
         wait_for(lambda: ready(scheduler, SOURCE) and ready(scheduler, TARGET))
         batch, by_inode = [], {}
@@ -89,8 +100,10 @@ def run(build, external_root):
                 batch.append({"inode_id": item["inode_id"], "size": 4096, "object_unit_size": 4194304,
                               "target_node_id": item["node_id"], "target_disk_id": item["disk_id"]})
                 by_inode[str(item["inode_id"])] = name
-        accepted = raw(src, "OpticalNodeService", "SendArchiveMetadata", batch_id=1, files=batch)
-        assert accepted["status"].get("code", "MDS_OK") == "MDS_OK"
+        for batch_id, entry in enumerate(batch, 1):
+            accepted = raw(src, "OpticalNodeService", "SendArchiveMetadata",
+                           batch_id=batch_id, files=[entry], end_of_batch=True)
+            assert accepted["status"].get("code", "MDS_OK") == "MDS_OK"
         identity = dict(node_id=SOURCE, instance_generation=7)
         def images():
             return raw(src, "OpticalNodeService", "ListArchiveImages", **identity).get("images", [])
@@ -195,8 +208,8 @@ def run(build, external_root):
             assert files.mds.call("GetFileLocation", inode_id=inode)["location"]["optical_location"]["node_id"] == TARGET
         print("Scheduler 强杀续传、MDS 权威映射与接收库重启后原路径读取: PASS", flush=True)
         successor = TARGET + "-next"
-        cluster.start(successor, "optical_node_server", dict(destination, NODE_ID=successor,
-                      ARCHIVE_ROOT=output / successor))
+        cluster.start(successor, "optical_node_server", dict(
+            destination, OPTICAL_NODE_ID=successor, OPTICAL_ARCHIVE_ROOT=output / successor))
         wait_for(lambda: ready(scheduler, successor))
         scheduler.call("RemoveManagedNode", node_id=TARGET, request_ts_ms=time.time_ns() // 1000000)
         wait_for(lambda: scheduler.call("GetManagedNode", node_id=TARGET)["node"].get("lifecycle") ==

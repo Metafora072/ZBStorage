@@ -30,5 +30,6 @@ start_with_log virtual_node "${DATA_HOST}" "${VIRTUAL_PORT}" "${LOG_DIR}" "${PID
 if [[ "${ENABLE_OPTICAL_NODE}" == "true" ]]; then
   require_multi_host_bin "${BUILD_DIR}/optical_node_server"
   start_with_log optical_node "${DATA_HOST}" "${OPTICAL_PORT}" "${LOG_DIR}" "${PID_DIR}" \
-    "${BUILD_DIR}/optical_node_server" --config="${ROLE_DIR}/optical_node.conf" --port="${OPTICAL_PORT}"
+    "${BUILD_DIR}/optical_node_server" --config="${ROLE_DIR}/optical_node.conf" --port="${OPTICAL_PORT}" \
+    --graceful_quit_on_sigterm=true
 fi

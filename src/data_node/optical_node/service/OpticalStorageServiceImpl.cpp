@@ -1,6 +1,7 @@
 #include "OpticalStorageServiceImpl.h"
 
 #include <cctype>
+#include <chrono>
 #include <mutex>
 #include "common/rpc/HandoffFiles.h"
 
@@ -28,6 +29,21 @@ bool ExtractTrailingSeq(const std::string& value, std::string* seq) {
     }
     *seq = value.substr(begin, end - begin);
     return true;
+}
+
+volumemanager::VolumeManagerOptions BuildVolumeManagerOptions(const OpticalNodeConfig& cfg) {
+    volumemanager::VolumeManagerOptions options;
+    options.volume_size = cfg.volume_size_bytes;
+    options.pack_factor = cfg.pack_factor;
+    options.max_raw_cache_bytes = cfg.max_raw_cache_bytes;
+    options.slices.slice_bytes = cfg.slice_bytes;
+    options.slices.threshold_bytes = cfg.slice_threshold_bytes;
+    options.write_worker_thread_count = cfg.write_worker_thread_count;
+    options.read_worker_thread_count = cfg.read_worker_thread_count;
+    options.read_slice_window = cfg.read_slice_window;
+    options.read_processing_bytes = cfg.read_processing_bytes;
+    options.read_index_cache_bytes = cfg.read_index_cache_bytes;
+    return options;
 }
 
 // 从节点配置逐项构建光盘库/模拟参数（原 cd_manager 内写死的常量现全部外部化）。
@@ -66,10 +82,11 @@ void OpticalStorageServiceImpl::ResetHandoffEngine() {
     // 与进程重启一致地创建新引擎，再走既有 Run 重建。不能在已 Shutdown
     // 的旧引擎上直接 Run：其消费者队列已 Close，会静默丢弃新准备任务。
     optical_node_manager_ = std::make_unique<optical_node_manager::OpticalNodeManager>(
-        config.volume_size_bytes, config.size_threshold, config.archive_root,
+        BuildVolumeManagerOptions(config), config.archive_root,
         config.capacity_in_images, config.available_id_count, config.disc_capacity_bytes,
         config.standard_images_per_disc, config.disc_block_size_bytes, config.max_write_images,
-        config.scheduler_addr, BuildCDManagerConfig(config));
+        config.scheduler_addr, BuildCDManagerConfig(config),
+        std::chrono::seconds(config.read_session_idle_timeout_seconds));
     if (config.simple_archive_mds_enabled)
         optical_node_manager_->ConfigureArchiveMds(config.mds_address, config.node_id, config.node_address);
     optical_node_manager_->SetPreparedFileReadyCallback(
@@ -191,8 +208,7 @@ volumemanager::ErrorCode OpticalStorageServiceImpl::ReadPreparedFile(
         uint64_t read_handle, uint64_t offset, uint64_t size, std::string* out,
         optical_node_manager::ReadPreparedFileResult* result) {
     std::shared_lock<zb::rpc_support::FiberSharedMutex> gate(handoff_mu_);
-    // 缓存命中路径记账：区间读由本地 image/ 镜像（HDD 缓存）提供，成功时累计实际返回字节。
-    // 需要回读光盘时的镜像加载另行计入 disc 采集器（见 OnCDReadComplete）。
+    // 区间读累计 PreparedFile 实际返回字节。调卷由 FinishCDRead 单独计入光驱。
     auto operation = metrics_cache_hit_.Start(zb::metrics::OperationKind::kRead);
     const volumemanager::ErrorCode ret =
         optical_node_manager_->ReadPreparedFile(read_handle, offset, size, out, result);

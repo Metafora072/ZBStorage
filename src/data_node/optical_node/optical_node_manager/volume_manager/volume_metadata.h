@@ -1,8 +1,10 @@
 #pragma once
 
+#include "compression_utils.h"
 #include <cstdint>
-#include <ctime>
 #include <string>
+#include <functional>
+#include <vector>
 
 /**
  * @file volume_metadata.h
@@ -13,16 +15,17 @@ namespace volumemanager {
 
 // 魔数标识 "VIMG"
 constexpr uint64_t MAGIC_NUMBER = 0x56494D47ULL;
-// 当前卷镜像格式版本号（v2：卷内偏移/大小字段由 32 位扩宽为 64 位）
-constexpr uint32_t CURRENT_VERSION = 2;
+// V4 文件记录包含分片定位信息和上层提供的原始归档字节。
+constexpr uint32_t CURRENT_VERSION = 4;
+// 卷镜像头固定大小（字节），须与 Serializer::SerializeVolumeMetadata 的写入顺序一致
+constexpr uint32_t VOLUME_METADATA_SIZE = 8 + 4 + 8 + 8 + 4 + 4 + 4 + 4 + 8 + 8 + 4;
+// V4 固定字段 + 全局元数据、卷表的两个字节长度前缀。
+constexpr uint32_t FILE_METADATA_FIXED_SIZE = 5 * 8 + 3 + 8 + 2 * 4;
+constexpr uint32_t FILE_METADATA_BASE_SIZE = FILE_METADATA_FIXED_SIZE + 2 * sizeof(uint32_t);
 // 非法卷镜像ID
 constexpr uint64_t INVALID_VOLUME_ID = 0ULL;
 // 非法inode ID
 constexpr uint64_t INVALID_INODE_ID = 0ULL;
-// 卷镜像头固定大小（字节），须与 SerializeVolumeMetadata 的写入顺序一致
-constexpr uint32_t VOLUME_METADATA_SIZE = 8 + 4 + 8 + 8 + 8 + 8 + 8 + 8 + 8 + 8 + 4;
-// 文件元数据固定部分大小（字节），即两个字符串之前的定长字段
-constexpr uint32_t FILE_METADATA_FIXED_SIZE = 8 + 8 + 8 + 8 + 8 + 4 + sizeof(time_t) + 1 + 1;
 
 /**
  * @brief 卷镜像元数据结构
@@ -32,10 +35,10 @@ struct VolumeMetadata {
     uint32_t version;              // 卷镜像格式版本号
     uint64_t volume_id;           // 全局唯一的卷镜像ID
     uint64_t volume_size;         // 卷镜像总大小
-    uint64_t metadata_offset;     // 元数据区偏移
-    uint64_t metadata_size;        // 元数据区大小
-    uint64_t directory_offset;     // 目录数据区偏移
-    uint64_t directory_size;       // 目录数据区大小
+    uint32_t metadata_offset;     // 元数据区偏移
+    uint32_t metadata_size;        // 元数据区大小
+    uint32_t directory_offset;     // 目录数据区偏移
+    uint32_t directory_size;       // 目录数据区大小
     uint64_t user_data_offset;     // 用户数据区偏移
     uint64_t user_data_size;       // 用户数据区大小
     uint32_t file_count;           // 文件数量
@@ -57,35 +60,37 @@ struct VolumeMetadata {
         , file_count(0) {}
 };
 
-/**
- * @brief 文件元数据结构（Linux文件系统标准元数据）
- */
-struct FileMetadata {
-    uint64_t inode_id;               // 全局唯一的inode ID
-    uint64_t file_size;              // 原始文件大小
-    uint64_t compressed_size;         // 压缩后文件大小
-    uint64_t volume_id;               // 所属的卷镜像ID，未封装时为非法值
-    uint64_t offset_in_volume;       // 在卷镜像中的偏移量，未封装时无意义
-    std::string file_name;           // 原始文件名（不含路径）
-    std::string compressed_file_name;  // 压缩文件名
-    uint32_t file_mode;              // 文件权限和类型信息（st_mode）
-    time_t last_modified;            // 最后修改时间（st_mtime）
-    bool is_directory;               // 是否为目录
-    bool is_compressed;              // 是否为压缩文件
+// 解压和定位只使用这些字段。全局元数据不参与文件读取。
+struct FileRecord {
+    uint64_t inode_id = INVALID_INODE_ID;
+    uint64_t file_size = 0;          // 本卷分片的原始字节数
+    uint64_t compressed_size = 0;
+    uint64_t volume_id = INVALID_VOLUME_ID;
+    uint64_t offset_in_volume = 0;   // 压缩数据的卷内绝对偏移
+    bool is_directory = false;
+    bool is_compressed = false;
+    CompressionAlgorithm compression_algorithm = CompressionAlgorithm::ZSTD;
+    uint64_t total_file_size = 0;
+    uint32_t slice_start = 0;
+    uint32_t slice_end = 0;          // 排他上界
+    std::vector<uint64_t> volume_table; // 跨卷尾部按文件顺序保存全部卷号
 
-    /**
-     * @brief 构造函数，初始化默认值
-     */
-    FileMetadata()
-        : inode_id(INVALID_INODE_ID)
-        , file_size(0)
-        , compressed_size(0)
-        , volume_id(INVALID_VOLUME_ID)
-        , offset_in_volume(0)
-        , file_mode(0)
-        , last_modified(0)
-        , is_directory(false)
-        , is_compressed(false) {}
+    // 完整文件和跨卷尾卷都是读入口，跨卷前卷只推进分片进度。
+    bool IsFrontFragment() const { return file_size < total_file_size && volume_table.empty(); }
 };
+
+struct FileMetadata : FileRecord {
+    std::string global_metadata;     // 上层提供的任意字节，可为空，原样归档
+};
+
+// 读镜像索引只记录全局元数据的位置，GetFileMetadata 按需读取。
+struct FileIndex : FileRecord {
+    uint32_t global_offset = 0;
+    uint32_t global_size = 0;
+};
+
+inline std::string FileIdName(uint64_t volume_id, uint64_t inode_id) {
+    return "v" + std::to_string(volume_id) + "_i" + std::to_string(inode_id);
+}
 
 } // namespace volumemanager
